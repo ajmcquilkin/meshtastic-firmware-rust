@@ -30,11 +30,11 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 | Rule | Enforced by |
 |---|---|
 | Core crates do not use `std` | The `thumbv7em-none-eabihf` check in `scripts/verify.sh` |
-| No `unsafe`, `panic!`, `todo!`, or `unimplemented!` | `[workspace.lints]` in `Cargo.toml` |
-| No `unwrap`, `expect`, or slice indexing outside tests | `[workspace.lints]` in `Cargo.toml`. `clippy.toml` exempts `#[test]` functions and `#[cfg(test)]` modules, but not plain helper functions in `tests/` |
-| No `#[allow]`. `#[expect(..., reason = "...")]` only on the item or expression, never `#![expect]` | clippy `allow_attributes` and `allow_attributes_without_reason`. Name each new `#[expect]` in the PR body |
-| No expect or allow on `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in core production code | Review. Refactor to `.get()`, a match, or `Result`. Test exemptions stay in `clippy.toml` only |
+| No `unsafe`, `panic!`, `todo!`, or `unimplemented!` in production | `scripts/verify.sh` production clippy (`--lib --bins`) uses `-F`, so these cannot be `#[expect]`ed |
+| No `unwrap`, `expect`, or slice indexing outside tests | Production clippy `-F`. `clippy.toml` exempts `#[test]` / `#[cfg(test)]` on the `--tests` pass, but not plain helpers in `tests/` |
+| No `#[allow]`. `#[expect(..., reason = "...")]` only on the item or expression, never `#![expect]` | Production `-F clippy::allow_attributes` and `-D clippy::allow_attributes_without_reason`. Name each new `#[expect]` in the PR body |
+| No expect or allow on `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in core production code | Production `-F` in `scripts/verify.sh`. Refactor to `.get()`, a match, or `Result`. Test exemptions stay in `clippy.toml` only. If generated code needs `#[allow]`, isolate it in its own crate; do not weaken the core `-F` gate |
 | Every workspace crate declares `[lints]` | cargo's `missing_lints_inheritance` warning, which `CARGO_BUILD_WARNINGS=deny` makes an error |
-| Code is formatted and has no warnings | `cargo fmt --check` and `cargo clippy -- -D warnings` |
+| Code is formatted and has no warnings | `cargo fmt --check` and the two clippy passes in `scripts/verify.sh` |
 | `Cargo.lock` matches the manifests | `--locked` in `scripts/verify.sh` |
 | Core crates do no I/O, use bounded memory, and prove wire changes with golden vectors | Review only, guided by `.cursor/rules/no-std-core.mdc` |

@@ -229,7 +229,9 @@ impl Header {
     }
 }
 
-/// On-air bytes. Payload is immutable. Relays use [`Frame::relay_copy`].
+/// On-air bytes. Payload is ciphertext and is never rewritten.
+/// Relays call [`Frame::decrement_hop_limit`] and [`Frame::set_relay`] (or [`Frame::relay_copy`]
+/// when hop_limit should stay as-is).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     bytes: [u8; MAX_FRAME],
@@ -287,11 +289,45 @@ impl Frame {
             return Some(*self);
         }
         let mut out = *self;
-        let next = RelayByte::to_wire(next_hop);
-        let relay_b = relay.get();
-        *out.bytes.get_mut(14)? = next;
-        *out.bytes.get_mut(15)? = relay_b;
+        if !out.set_relay(relay, next_hop) {
+            return None;
+        }
         Some(out)
+    }
+
+    /// Decrements bits 0..2 of the flags byte. Other flag bits and the payload are left alone.
+    /// Returns the new hop_limit, or `None` when it is already 0 (frame unchanged).
+    pub fn decrement_hop_limit(&mut self) -> Option<Hops> {
+        let flags = self.bytes.get_mut(12)?;
+        let next = (*flags & HOP_LIMIT_MASK).checked_sub(1)?;
+        *flags = (*flags & !HOP_LIMIT_MASK) | (next & HOP_LIMIT_MASK);
+        Some(Hops::from_bits(next))
+    }
+
+    /// Writes `next_hop` and `relay_node` over header bytes 14 and 15. Payload is left alone.
+    /// Returns `false` and leaves the bytes unchanged when `hop_start` is 0.
+    pub fn set_relay(&mut self, relay: RelayByte, next_hop: Option<RelayByte>) -> bool {
+        let Some(&flags) = self.bytes.get(12) else {
+            return false;
+        };
+        if Hops::from_bits(flags >> HOP_START_SHIFT).as_u8() == 0 {
+            return false;
+        }
+        match self.bytes.get_mut(14..16) {
+            Some([next_slot, relay_slot]) => {
+                *next_slot = RelayByte::to_wire(next_hop);
+                *relay_slot = relay.get();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Decrements hop_limit and stamps relayer bytes. Payload is not rewritten.
+    pub fn relay_mutate(&mut self, relay: RelayByte, next_hop: Option<RelayByte>) -> Option<Hops> {
+        let hops = self.decrement_hop_limit()?;
+        let _ = self.set_relay(relay, next_hop);
+        Some(hops)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -626,5 +662,273 @@ mod tests {
         let got = frame.header().expect("header");
         assert!(got.want_ack);
         assert!(got.via_mqtt);
+    }
+
+    /// Independent packer matching meshtastic/firmware@30ff12ee `PacketHeader`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Field order matches RadioInterface.h PacketHeader plus payload."
+    )]
+    fn pack_cpp(
+        to: u32,
+        from: u32,
+        id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        want_ack: bool,
+        via_mqtt: bool,
+        channel: u8,
+        next_hop: u8,
+        relay: u8,
+        payload: &[u8],
+    ) -> ([u8; MAX_FRAME], usize) {
+        let mut flags = hop_limit & HOP_LIMIT_MASK;
+        if want_ack {
+            flags |= WANT_ACK_BIT;
+        }
+        if via_mqtt {
+            flags |= VIA_MQTT_BIT;
+        }
+        flags |= (hop_start & HOP_LIMIT_MASK) << HOP_START_SHIFT;
+        let mut out = [0u8; MAX_FRAME];
+        out[0..4].copy_from_slice(&to.to_le_bytes());
+        out[4..8].copy_from_slice(&from.to_le_bytes());
+        out[8..12].copy_from_slice(&id.to_le_bytes());
+        out[12] = flags;
+        out[13] = channel;
+        out[14] = next_hop;
+        out[15] = relay;
+        let total = HEADER_LEN + payload.len();
+        out[HEADER_LEN..total].copy_from_slice(payload);
+        (out, total)
+    }
+
+    #[test]
+    fn golden_broadcast_empty_matches_upstream_30ff12ee() {
+        let header = sample_header();
+        let frame = Frame::new(&header, &[]).expect("frame");
+        let (packed, n) = pack_cpp(u32::MAX, 0x1234_5678, 1, 3, 3, false, false, 8, 0, 0, &[]);
+        let expected = [
+            0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x63, 0x08,
+            0x00, 0x00,
+        ];
+        assert_eq!(&packed[..n], expected.as_slice());
+        assert_eq!(frame.as_bytes(), expected.as_slice());
+        let mut encoded = [0u8; HEADER_LEN];
+        assert_eq!(header.encode(&mut encoded), Ok(HEADER_LEN));
+        assert_eq!(encoded.as_slice(), expected.as_slice());
+        assert_eq!(Frame::parse(&expected).expect("parse"), frame);
+    }
+
+    #[test]
+    fn golden_want_ack_via_mqtt_and_relay_bytes() {
+        let mut header = sample_header();
+        header.want_ack = true;
+        header.via_mqtt = true;
+        header.next_hop = RelayByte::from_wire(0xAB);
+        header.relay_node = RelayByte::from_wire(0xCD);
+        let payload = b"hi";
+        let frame = Frame::new(&header, payload).expect("frame");
+        let (packed, n) = pack_cpp(
+            u32::MAX,
+            0x1234_5678,
+            1,
+            3,
+            3,
+            true,
+            true,
+            8,
+            0xAB,
+            0xCD,
+            payload,
+        );
+        let expected = [
+            0xff, 0xff, 0xff, 0xff, 0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x7b, 0x08,
+            0xab, 0xcd, b'h', b'i',
+        ];
+        assert_eq!(&packed[..n], expected.as_slice());
+        assert_eq!(frame.as_bytes(), expected.as_slice());
+        assert_eq!(frame.payload(), payload);
+    }
+
+    #[test]
+    fn golden_unicast_le_layout_and_max_hops() {
+        let from = NodeNum::new(0x0102_0304).expect("from");
+        let header = Header {
+            to: Destination::from_u32(0x0a0b_0c0d),
+            from,
+            id: PacketId::new(0x89ab_cdef),
+            hop_limit: Hops::MAX,
+            hop_start: Hops::MAX,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let frame = Frame::new(&header, b"x").expect("frame");
+        let (packed, n) = pack_cpp(
+            0x0a0b_0c0d,
+            0x0102_0304,
+            0x89ab_cdef,
+            7,
+            7,
+            false,
+            false,
+            0,
+            0,
+            0,
+            b"x",
+        );
+        let expected = [
+            0x0d, 0x0c, 0x0b, 0x0a, 0x04, 0x03, 0x02, 0x01, 0xef, 0xcd, 0xab, 0x89, 0xe7, 0x00,
+            0x00, 0x00, b'x',
+        ];
+        assert_eq!(&packed[..n], expected.as_slice());
+        assert_eq!(frame.as_bytes(), expected.as_slice());
+        let got = frame.header().expect("header");
+        assert_eq!(got.to.as_u32(), 0x0a0b_0c0d);
+        assert_eq!(got.from.get(), 0x0102_0304);
+        assert_eq!(got.id.map(PacketId::get), Some(0x89ab_cdef));
+        assert_eq!(got.hop_limit, Hops::MAX);
+        assert_eq!(got.hop_start, Hops::MAX);
+    }
+
+    #[test]
+    fn parse_rejects_every_truncated_length() {
+        let mut raw = [0u8; HEADER_LEN];
+        raw[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        raw[12] = 3 | (3 << 5);
+        for n in 0..HEADER_LEN {
+            assert_eq!(
+                Frame::parse(&raw[..n]),
+                Err(WireError::Truncated),
+                "len {n}"
+            );
+        }
+        assert!(Frame::parse(&raw).is_ok());
+    }
+
+    #[test]
+    fn payload_zero_max_and_oversize() {
+        let header = sample_header();
+        let empty = Frame::new(&header, &[]).expect("empty");
+        assert_eq!(empty.len(), HEADER_LEN);
+        assert_eq!(empty.payload(), b"");
+        assert_eq!(Frame::parse(empty.as_bytes()).expect("parse"), empty);
+
+        let max = [0x5au8; MAX_PAYLOAD];
+        let full = Frame::new(&header, &max).expect("max");
+        assert_eq!(full.len(), MAX_FRAME);
+        assert_eq!(full.payload(), max.as_slice());
+        assert_eq!(Frame::parse(full.as_bytes()).expect("parse"), full);
+
+        let over = [0u8; MAX_PAYLOAD + 1];
+        assert_eq!(Frame::new(&header, &over), Err(WireError::TooLong));
+        assert_eq!(Frame::parse(&[0u8; MAX_FRAME + 1]), Err(WireError::TooLong));
+        assert_eq!(Frame::parse(&[0u8; 256]), Err(WireError::TooLong));
+    }
+
+    #[test]
+    fn hop_limit_and_hop_start_bitpack_all_legal_pairs() {
+        for hop_start in 0..=7 {
+            for hop_limit in 0..=7 {
+                let mut header = sample_header();
+                header.hop_start = Hops::new(hop_start).expect("start");
+                header.hop_limit = Hops::new(hop_limit).expect("limit");
+                if hop_start < hop_limit {
+                    assert_eq!(Frame::new(&header, &[]), Err(WireError::Hops));
+                    continue;
+                }
+                let frame = Frame::new(&header, &[]).expect("frame");
+                let flags = frame.as_bytes().get(12).copied().expect("flags");
+                assert_eq!(flags & HOP_LIMIT_MASK, hop_limit);
+                assert_eq!(flags >> HOP_START_SHIFT, hop_start);
+                assert_eq!(flags & WANT_ACK_BIT, 0);
+                assert_eq!(flags & VIA_MQTT_BIT, 0);
+                let got = frame.header().expect("header");
+                assert_eq!(got.hop_limit.as_u8(), hop_limit);
+                assert_eq!(got.hop_start.as_u8(), hop_start);
+            }
+        }
+    }
+
+    #[test]
+    fn header_encode_rejects_short_buffer_and_leaves_tail() {
+        let header = sample_header();
+        let mut short = [0u8; 15];
+        assert_eq!(header.encode(&mut short), Err(WireError::Truncated));
+        let mut buf = [0xaau8; 20];
+        assert_eq!(header.encode(&mut buf), Ok(HEADER_LEN));
+        assert_eq!(&buf[HEADER_LEN..], &[0xaa; 4]);
+    }
+
+    #[test]
+    fn decrement_hop_limit_preserves_other_flags_and_payload() {
+        let mut header = sample_header();
+        header.want_ack = true;
+        header.via_mqtt = true;
+        header.hop_limit = Hops::new(2).expect("hops");
+        header.hop_start = Hops::DEFAULT;
+        let payload = b"ctext";
+        let mut frame = Frame::new(&header, payload).expect("frame");
+        let before_flags = frame.as_bytes().get(12).copied().expect("flags");
+        assert_eq!(
+            frame.decrement_hop_limit(),
+            Some(Hops::new(1).expect("one"))
+        );
+        let after = frame.as_bytes().get(12).copied().expect("flags");
+        assert_eq!(after & HOP_LIMIT_MASK, 1);
+        assert_eq!(after & !HOP_LIMIT_MASK, before_flags & !HOP_LIMIT_MASK);
+        assert_eq!(frame.payload(), payload);
+        assert_eq!(frame.header().expect("header").hop_start, Hops::DEFAULT);
+        assert!(frame.header().expect("header").want_ack);
+        assert!(frame.header().expect("header").via_mqtt);
+
+        assert_eq!(frame.decrement_hop_limit(), Some(Hops::ZERO));
+        let zeroed = frame;
+        assert_eq!(frame.decrement_hop_limit(), None);
+        assert_eq!(frame, zeroed);
+        assert_eq!(frame.header().expect("header").hop_limit, Hops::ZERO);
+    }
+
+    #[test]
+    fn set_relay_and_relay_mutate_do_not_rewrite_payload() {
+        let header = sample_header();
+        let payload = [0x3cu8; 17];
+        let mut frame = Frame::new(&header, &payload).expect("frame");
+        let relay = RelayByte::from_wire(0x11).expect("relay");
+        let next = RelayByte::from_wire(0x22);
+        assert!(frame.set_relay(relay, next));
+        assert_eq!(frame.payload(), payload.as_slice());
+        assert_eq!(frame.as_bytes().get(14).copied(), Some(0x22));
+        assert_eq!(frame.as_bytes().get(15).copied(), Some(0x11));
+
+        let remaining = frame.relay_mutate(relay, None).expect("mutate");
+        assert_eq!(remaining.as_u8(), Hops::DEFAULT.as_u8() - 1);
+        assert_eq!(frame.payload(), payload.as_slice());
+        assert_eq!(frame.as_bytes().get(14).copied(), Some(0));
+        assert_eq!(frame.as_bytes().get(15).copied(), Some(0x11));
+        assert_eq!(
+            frame.header().expect("header").hop_limit.as_u8(),
+            Hops::DEFAULT.as_u8() - 1
+        );
+    }
+
+    #[test]
+    fn relay_mutate_is_none_at_zero_hops() {
+        let mut header = sample_header();
+        header.hop_limit = Hops::ZERO;
+        header.hop_start = Hops::ZERO;
+        let mut frame = Frame::new(&header, b"x").expect("frame");
+        let before = frame;
+        let relay = RelayByte::from_wire(0xAB).expect("relay");
+        assert_eq!(frame.relay_mutate(relay, None), None);
+        assert_eq!(frame, before);
+        assert!(!frame.set_relay(relay, None));
+        assert_eq!(frame.as_bytes().get(14).copied(), Some(0));
+        assert_eq!(frame.as_bytes().get(15).copied(), Some(0));
     }
 }
