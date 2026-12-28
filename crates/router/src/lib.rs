@@ -200,7 +200,15 @@ impl<const HISTORY: usize> Router<HISTORY> {
         if let Some(prev) = self.history.find(from, pid) {
             if hop > prev.hop {
                 self.history.record(from, pid, hop);
-                if !self.queue.replace_if_higher_hops(from, pid, *frame, hop) {
+                let mut relayed = *frame;
+                let replaced = match relayed.relay_mutate(self.self_num.relay_byte(), None) {
+                    Some(hops) => {
+                        self.queue
+                            .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
+                    }
+                    None => false,
+                };
+                if !replaced {
                     self.enqueue_relay(now, frame, snr, class, false, rng);
                 }
             } else if originator_retry && !self.queue.contains(from, pid) {
@@ -468,18 +476,27 @@ mod tests {
     }
 
     fn frame_from(from: u32, id: u32, hop: u8) -> Frame {
-        let hop = Hops::new(hop).expect("hop");
+        frame_hops(from, id, hop, hop, None)
+    }
+
+    fn frame_hops(
+        from: u32,
+        id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        relay_node: Option<RelayByte>,
+    ) -> Frame {
         let header = Header {
             to: Destination::BROADCAST,
             from: node(from),
             id: PacketId::new(id),
-            hop_limit: hop,
-            hop_start: hop,
+            hop_limit: Hops::new(hop_limit).expect("hop_limit"),
+            hop_start: Hops::new(hop_start).expect("hop_start"),
             want_ack: false,
             via_mqtt: false,
             channel: ChannelHash::new(8),
             next_hop: None,
-            relay_node: None,
+            relay_node,
         };
         Frame::new(&header, b"x").expect("frame")
     }
@@ -557,6 +574,33 @@ mod tests {
                 &mut rng
             ),
             Receipt::Heard
+        );
+        assert_eq!(r.queued(), 1);
+        let due_at = r.next_wake().expect("wake");
+        let tx = r.transmit_due(due_at).expect("due");
+        let h = tx.header().expect("header");
+        assert_eq!(h.hop_limit.as_u8(), 2);
+        assert_eq!(h.hop_start.as_u8(), 3);
+        assert_eq!(h.from, node(2));
+        assert_eq!(h.relay_node, Some(node(1).relay_byte()));
+        assert_eq!(tx.payload(), b"x");
+    }
+
+    #[test]
+    fn higher_hop_copy_replaces_queued_relay_after_mutate() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let now = Instant::ZERO;
+        let first = frame_hops(2, 11, 2, 3, RelayByte::from_wire(0xAA));
+        assert_eq!(
+            r.hear(now, &first, Snr::from_db(-10), TxClass::text(), &mut rng),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 1);
+        let later = frame_hops(2, 11, 3, 3, None);
+        assert_eq!(
+            r.hear(now, &later, Snr::from_db(-4), TxClass::text(), &mut rng),
+            Receipt::Duplicate
         );
         assert_eq!(r.queued(), 1);
         let due_at = r.next_wake().expect("wake");
