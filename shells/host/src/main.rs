@@ -68,10 +68,11 @@ fn start() -> Result<(), HostError> {
 }
 
 async fn run_host(cfg: Config) -> Result<(), HostError> {
+    let multicast = !cfg.groups.is_empty();
     let mut radio =
-        UdpVirtualRadio::bind(cfg.bind, Vec::new(), cfg.group, cfg.node_num, cfg.snr).await?;
+        UdpVirtualRadio::bind(cfg.bind, Vec::new(), cfg.groups, cfg.node_num, cfg.snr).await?;
     let bound = radio.local_addr();
-    if cfg.group.is_none() {
+    if !multicast {
         mesh_host::args::parse_loopback(&bound.to_string())?;
     }
     if let Some(path) = &cfg.write_bind {

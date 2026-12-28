@@ -42,3 +42,28 @@ jobs:
           git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
           python3 scripts/pr_expect.py
       - run: ./scripts/verify.sh
+
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Install Rust
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build mesh-host
+        run: cargo build -p mesh-host --locked
+      - name: meshtasticd UDP MeshPacket interop
+        run: ./scripts/interop.sh
+      - name: Upload UDP capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshtasticd-udp-capture
+          path: target/interop-udp-capture.hex
+          if-no-files-found: ignore

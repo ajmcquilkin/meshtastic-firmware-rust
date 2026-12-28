@@ -19,4 +19,4 @@ Zero-hardware proofs for the `#![no_std]` core, the discrete-event simulator, an
 
 - [Static no_std gate](./static-gate.md) — `./scripts/verify.sh` and thumb cross-check.
 - [Simulated managed flood](./sim-topology.md) — `shells/sim` topology suite.
-- [UDP virtual mesh](./udp-virtual-mesh.md) — live 3-process `mesh-host` chain over localhost UDP.
+- [UDP virtual mesh](./udp-virtual-mesh.md) — live 3-process `mesh-host` chain over localhost UDP, plus Docker `meshtasticd` MeshPacket interop.

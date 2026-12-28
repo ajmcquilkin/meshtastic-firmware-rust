@@ -214,6 +214,77 @@ mod tests {
         );
     }
 
+    /// `meshtastic.Data` `portnum=TEXT_MESSAGE_APP` payload `hello` `bitfield=Some(0)`.
+    const DATA_HELLO_BITFIELD0: &[u8] = &[
+        0x08, 0x01, 0x12, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x48, 0x00,
+    ];
+    const LONGFAST_HELLO_FROM: u32 = 0x1234_5678;
+    const LONGFAST_HELLO_ID: u32 = 1;
+    const LONGFAST_HELLO_CT: &[u8] = &[
+        0xE7, 0x7A, 0x51, 0x9D, 0x3C, 0x49, 0x10, 0x09, 0x85, 0xCB, 0x40,
+    ];
+
+    #[test]
+    fn longfast_aq_encrypts_data_hello_bitfield0() {
+        let mut buf = DATA_HELLO_BITFIELD0.to_vec();
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0, &mut buf)
+            .expect("crypt");
+        assert_eq!(buf, LONGFAST_HELLO_CT);
+        let iv = init_nonce(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0);
+        assert_eq!(
+            openssl_ctr(&DEFAULT_PSK, &iv, DATA_HELLO_BITFIELD0),
+            LONGFAST_HELLO_CT
+        );
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0, &mut buf)
+            .expect("decrypt");
+        assert_eq!(buf, DATA_HELLO_BITFIELD0);
+    }
+
+    /// Live LongFast/`AQ==` ciphertext from `meshtastic/meshtasticd:beta`
+    /// digest `sha256:23e92b1331a3a471eaef0c63cbca4365ca40b3111a9781cfdbe5a5114e5773d4`
+    /// (Actions run 52403948858). `Data` is `TEXT_MESSAGE_APP` + `bitfield=Some(0)`.
+    const LIVE_D_FROM: u32 = 0x0507_5360;
+    const LIVE_D_ID: u32 = 0x49E8_03E5;
+    const LIVE_D_CT: &[u8] = &[
+        0x35, 0x5E, 0x70, 0xBD, 0xEF, 0xA3, 0xDE, 0x84, 0x8B, 0xC3, 0x5F, 0x93,
+    ];
+    const LIVE_D_PT: &[u8] = &[
+        0x08, 0x01, 0x12, 0x06, b'f', b'r', b'o', b'm', b'-', b'd', 0x48, 0x00,
+    ];
+    const LIVE_HOST_FROM: u32 = 10;
+    const LIVE_HOST_ID: u32 = 0x765F_1800;
+    const LIVE_HOST_CT: &[u8] = &[
+        0x10, 0x15, 0x52, 0x93, 0x69, 0xD8, 0x3D, 0xBB, 0x54, 0xD7, 0x64, 0xE7, 0xD3, 0xB0, 0x73,
+    ];
+    const LIVE_HOST_PT: &[u8] = &[
+        0x08, 0x01, 0x12, 0x09, b'f', b'r', b'o', b'm', b'-', b'h', b'o', b's', b't', 0x48, 0x00,
+    ];
+
+    #[test]
+    fn live_meshtasticd_longfast_aq_text_decrypts() {
+        let mut d = LIVE_D_CT.to_vec();
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LIVE_D_ID, LIVE_D_FROM, 0, &mut d)
+            .expect("d");
+        assert_eq!(d, LIVE_D_PT);
+        let iv = init_nonce(LIVE_D_ID, LIVE_D_FROM, 0);
+        assert_eq!(openssl_ctr(&DEFAULT_PSK, &iv, LIVE_D_PT), LIVE_D_CT);
+
+        let mut h = LIVE_HOST_CT.to_vec();
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LIVE_HOST_ID, LIVE_HOST_FROM, 0, &mut h)
+            .expect("h");
+        assert_eq!(h, LIVE_HOST_PT);
+        let iv = init_nonce(LIVE_HOST_ID, LIVE_HOST_FROM, 0);
+        assert_eq!(openssl_ctr(&DEFAULT_PSK, &iv, LIVE_HOST_PT), LIVE_HOST_CT);
+    }
+
     #[test]
     fn empty_buffer_is_ok() {
         let cipher = MeshtasticAesCtr::new(&DEFAULT_PSK).expect("psk");

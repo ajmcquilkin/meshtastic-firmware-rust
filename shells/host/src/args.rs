@@ -8,6 +8,8 @@ use mesh_wire::Hops;
 
 pub const DEFAULT_MULTICAST: SocketAddr =
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 69), 4403));
+pub const SCOPED_MULTICAST: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 0, 0, 69), 4403));
 
 pub const USAGE: &str = "\
 mesh-host — UDP virtual-radio Meshtastic node
@@ -21,8 +23,8 @@ Options:
   --peer <addr>          Unicast peer 127.0.0.1:port (repeatable). Optional ,snr_db
   --peer-file <path>     Wait for a file containing a --peer address
   --write-bind <path>    Write the bound address after bind
-  --group <addr>         IPv4 multicast group (default with --multicast: 224.0.0.69:4403)
-  --multicast            Join 224.0.0.69:4403 (meshtasticd UDP group)
+  --group <addr>         IPv4 multicast group (overrides --multicast defaults)
+  --multicast            Join 224.0.0.69:4403 and 239.0.0.69:4403 (meshtasticd UDP)
   --channel <name>       Channel name (default LongFast)
   --psk <base64>         Channel PSK (default AQ==)
   --snr <db>             Simulated SNR in dB for peers without an override (default 0)
@@ -45,7 +47,7 @@ pub struct Config {
     pub peers: Vec<PeerSpec>,
     pub peer_files: Vec<PathBuf>,
     pub write_bind: Option<PathBuf>,
-    pub group: Option<SocketAddr>,
+    pub groups: Vec<SocketAddr>,
     pub channel: String,
     pub psk: Vec<u8>,
     pub snr: Snr,
@@ -91,7 +93,8 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
     let mut peers = Vec::new();
     let mut peer_files = Vec::new();
     let mut write_bind = None;
-    let mut group = None;
+    let mut groups = Vec::new();
+    let mut multicast = false;
     let mut channel = String::from("LongFast");
     let mut psk = decode_base64("AQ==")?;
     let mut hop_limit = Hops::DEFAULT;
@@ -127,12 +130,10 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
             }
             "--group" => {
                 let v = next_val(&mut args, "--group")?;
-                group = Some(parse_multicast(&v)?);
+                groups = vec![parse_multicast(&v)?];
             }
             "--multicast" => {
-                if group.is_none() {
-                    group = Some(DEFAULT_MULTICAST);
-                }
+                multicast = true;
             }
             "--channel" => {
                 channel = next_val(&mut args, "--channel")?;
@@ -160,7 +161,10 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
         }
     }
 
-    if let Some(g) = group
+    if groups.is_empty() && multicast {
+        groups = vec![DEFAULT_MULTICAST, SCOPED_MULTICAST];
+    }
+    if let Some(g) = groups.first()
         && !bind_set
     {
         bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, g.port()));
@@ -173,7 +177,7 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
         peers,
         peer_files,
         write_bind,
-        group,
+        groups,
         channel,
         psk,
         snr,
@@ -304,7 +308,7 @@ mod tests {
     #[test]
     fn multicast_flag_sets_default_group_and_bind() {
         let cfg = parse(&["--node-num".into(), "10".into(), "--multicast".into()]).expect("cfg");
-        assert_eq!(cfg.group, Some(DEFAULT_MULTICAST));
+        assert_eq!(cfg.groups, vec![DEFAULT_MULTICAST, SCOPED_MULTICAST]);
         assert_eq!(cfg.bind.port(), 4403);
         assert!(cfg.bind.ip().is_unspecified());
     }
@@ -314,11 +318,13 @@ mod tests {
         let cfg = parse(&[
             "--node-num".into(),
             "10".into(),
+            "--multicast".into(),
             "--group".into(),
-            "224.0.0.69:4500".into(),
+            "239.0.0.69:4500".into(),
         ])
         .expect("cfg");
         assert_eq!(cfg.bind.port(), 4500);
-        assert_eq!(cfg.group.map(|g| g.port()), Some(4500));
+        assert_eq!(cfg.groups.len(), 1);
+        assert_eq!(cfg.groups.first().map(|g| g.port()), Some(4500));
     }
 }
