@@ -2,9 +2,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod run;
+
 use mesh_node::{Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, PacketId};
+
+pub use run::run_node;
 
 pub trait Radio {
     type Error;
