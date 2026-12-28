@@ -12,7 +12,7 @@ Zero-hardware proofs for the `#![no_std]` core, the discrete-event simulator, an
 ## Driving conventions
 
 - Static/sim proof is cargo output and exit codes.
-- Host proof is stderr `bound 127.0.0.1:<port>` plus stdout JSON lines (`event=sent` / `event=rx`).
+- Host proof is stderr `bound <addr>` plus stdout JSON lines (`event=sent` / `event=rx`).
 - Treat flag names as literal: `--channel LongFast`, `--psk AQ==`, `--bind 127.0.0.1:0`.
 
 ## Features

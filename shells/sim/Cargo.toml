@@ -5,11 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-mesh-crypto = { path = "../../crates/crypto" }
-mesh-data = { path = "../../crates/data" }
-mesh-node = { path = "../../crates/node" }
-mesh-router = { path = "../../crates/router" }
-mesh-wire = { path = "../../crates/wire" }
+mesh-crypto = { path = "../../core/crypto" }
+mesh-data = { path = "../../core/data" }
+mesh-node = { path = "../../core/node" }
+mesh-router = { path = "../../core/router" }
+mesh-wire = { path = "../../core/wire" }
 
 [lints]
 workspace = true

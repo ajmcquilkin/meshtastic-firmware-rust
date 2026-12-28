@@ -21,7 +21,7 @@ set -x
 cargo fmt --all --check
 cargo clippy --locked --workspace --lib --bins -- "${PROD_CLIPPY[@]}"
 cargo clippy --locked --workspace --tests -- -D warnings
-for crate in mesh-wire mesh-data mesh-crypto mesh-router mesh-node mesh-driver; do
+for crate in mesh-wire mesh-data mesh-crypto mesh-router mesh-node mesh-shell-shared; do
   cargo check --locked -p "$crate" --no-default-features
   cargo check --locked -p "$crate" --no-default-features --target thumbv7em-none-eabihf
 done

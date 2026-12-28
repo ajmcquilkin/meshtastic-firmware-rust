@@ -1,6 +1,6 @@
 # UDP virtual mesh
 
-`mesh-host` binds localhost UDP, runs `mesh_driver::run_node` on a Tokio `LocalSet`, and floods AES-CTR LongFast text. A three-process chain is the live proof.
+`mesh-host` binds UDP, runs `mesh_shell_shared::run` on a Tokio `LocalSet`, and floods AES-CTR LongFast text. Unicast `--peer` is the isolated 3-process chain. `--multicast` / `--group 224.0.0.69:4403` is the meshtasticd group with self-echo filtering.
 
 ## Sub-features
 
@@ -8,6 +8,7 @@
 - `host-send` `--send` / stdin JSON `{"send":"…"}` originates broadcast text.
 - `host-rx` stdout JSON `{"event":"rx","from":…,"text":"…"}` after decrypt.
 - `host-relay` B forwards ciphertext so C hears a packet C is not UDP-peered to A for.
+- `host-mcast` two processes on one `--group` deliver; the sender does not `event=rx` its own frame.
 
 ## How to get to it (user POV)
 
@@ -30,6 +31,6 @@ Preconditions:
 ## Gotchas
 
 - Peer files must exist before a node originates; the binary waits up to 8s then exits.
-- UDP datagrams are `snr_byte || frame`, not a MeshPacket protobuf. This does not interop with `meshtasticd` multicast.
+- UDP datagrams are `snr_byte || frame`, not a MeshPacket protobuf.
 - `--psk AQ==` is short-index 1 (default LongFast). A different PSK on C yields no `event=rx` text.
 - Kill by spawned pid. Relays keep running until SIGTERM even after stdin EOF.

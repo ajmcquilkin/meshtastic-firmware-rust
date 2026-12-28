@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
 use mesh_data::{Data, PortNum};
-use mesh_driver::ClientInterface;
 use mesh_node::{Delivery, Outgoing, PacketId, SendError};
+use mesh_shell_shared::ClientInterface;
 use mesh_wire::{Destination, Hops};
 use tokio::io::{AsyncBufReadExt, BufReader, Stdin};
 

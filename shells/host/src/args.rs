@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -6,18 +6,23 @@ use mesh_node::NodeNum;
 use mesh_router::Snr;
 use mesh_wire::Hops;
 
+pub const DEFAULT_MULTICAST: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 69), 4403));
+
 pub const USAGE: &str = "\
-mesh-host — localhost UDP virtual-radio Meshtastic node
+mesh-host — UDP virtual-radio Meshtastic node
 
 Usage:
   mesh-host --node-num <n> [options]
 
 Options:
   --node-num <u32>       Node number (required; not 0 or 4294967295)
-  --bind <addr>          Bind address (default 127.0.0.1:0)
-  --peer <addr>          Peer 127.0.0.1:port (repeatable). Optional ,snr_db
+  --bind <addr>          Bind address (default 127.0.0.1:0; 0.0.0.0:<port> with --group)
+  --peer <addr>          Unicast peer 127.0.0.1:port (repeatable). Optional ,snr_db
   --peer-file <path>     Wait for a file containing a --peer address
   --write-bind <path>    Write the bound address after bind
+  --group <addr>         IPv4 multicast group (default with --multicast: 224.0.0.69:4403)
+  --multicast            Join 224.0.0.69:4403 (meshtasticd UDP group)
   --channel <name>       Channel name (default LongFast)
   --psk <base64>         Channel PSK (default AQ==)
   --snr <db>             Simulated SNR in dB for peers without an override (default 0)
@@ -40,6 +45,7 @@ pub struct Config {
     pub peers: Vec<PeerSpec>,
     pub peer_files: Vec<PathBuf>,
     pub write_bind: Option<PathBuf>,
+    pub group: Option<SocketAddr>,
     pub channel: String,
     pub psk: Vec<u8>,
     pub snr: Snr,
@@ -80,10 +86,12 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
     }
 
     let mut node_num = None;
-    let mut bind = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let mut bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut bind_set = false;
     let mut peers = Vec::new();
     let mut peer_files = Vec::new();
     let mut write_bind = None;
+    let mut group = None;
     let mut channel = String::from("LongFast");
     let mut psk = decode_base64("AQ==")?;
     let mut hop_limit = Hops::DEFAULT;
@@ -102,7 +110,8 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
             }
             "--bind" => {
                 let v = next_val(&mut args, "--bind")?;
-                bind = parse_loopback(&v)?;
+                bind = parse_bind(&v)?;
+                bind_set = true;
             }
             "--peer" => {
                 let v = next_val(&mut args, "--peer")?;
@@ -115,6 +124,15 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
             "--write-bind" => {
                 let v = next_val(&mut args, "--write-bind")?;
                 write_bind = Some(PathBuf::from(v));
+            }
+            "--group" => {
+                let v = next_val(&mut args, "--group")?;
+                group = Some(parse_multicast(&v)?);
+            }
+            "--multicast" => {
+                if group.is_none() {
+                    group = Some(DEFAULT_MULTICAST);
+                }
             }
             "--channel" => {
                 channel = next_val(&mut args, "--channel")?;
@@ -142,6 +160,12 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
         }
     }
 
+    if let Some(g) = group
+        && !bind_set
+    {
+        bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, g.port()));
+    }
+
     let node_num = node_num.ok_or(ArgsError::Usage("missing --node-num"))?;
     Ok(Config {
         node_num,
@@ -149,6 +173,7 @@ pub fn parse(args: &[String]) -> Result<Config, ArgsError> {
         peers,
         peer_files,
         write_bind,
+        group,
         channel,
         psk,
         snr,
@@ -181,14 +206,27 @@ fn parse_i8(v: &str, flag: &'static str) -> Result<i8, ArgsError> {
         .map_err(|_| ArgsError::Msg(format!("invalid {flag}: {v}")))
 }
 
-pub fn parse_loopback(v: &str) -> Result<SocketAddr, ArgsError> {
+pub fn parse_bind(v: &str) -> Result<SocketAddr, ArgsError> {
     let addr =
         SocketAddr::from_str(v).map_err(|_| ArgsError::Msg(format!("invalid address: {v}")))?;
+    if !addr.ip().is_ipv4() {
+        return Err(ArgsError::Usage("bind must be IPv4"));
+    }
+    Ok(addr)
+}
+
+pub fn parse_loopback(v: &str) -> Result<SocketAddr, ArgsError> {
+    let addr = parse_bind(v)?;
     if !addr.ip().is_loopback() {
         return Err(ArgsError::Usage("bind/peer must be a loopback address"));
     }
-    if !addr.ip().is_ipv4() {
-        return Err(ArgsError::Usage("bind/peer must be IPv4"));
+    Ok(addr)
+}
+
+pub fn parse_multicast(v: &str) -> Result<SocketAddr, ArgsError> {
+    let addr = parse_bind(v)?;
+    if !addr.ip().is_multicast() {
+        return Err(ArgsError::Usage("group must be an IPv4 multicast address"));
     }
     Ok(addr)
 }
@@ -261,5 +299,26 @@ mod tests {
         let p = parse_peer("127.0.0.1:9,-8", Snr::from_db(0)).expect("peer");
         assert_eq!(p.snr, Snr::from_db(-8));
         assert_eq!(p.addr.port(), 9);
+    }
+
+    #[test]
+    fn multicast_flag_sets_default_group_and_bind() {
+        let cfg = parse(&["--node-num".into(), "10".into(), "--multicast".into()]).expect("cfg");
+        assert_eq!(cfg.group, Some(DEFAULT_MULTICAST));
+        assert_eq!(cfg.bind.port(), 4403);
+        assert!(cfg.bind.ip().is_unspecified());
+    }
+
+    #[test]
+    fn group_override() {
+        let cfg = parse(&[
+            "--node-num".into(),
+            "10".into(),
+            "--group".into(),
+            "224.0.0.69:4500".into(),
+        ])
+        .expect("cfg");
+        assert_eq!(cfg.bind.port(), 4500);
+        assert_eq!(cfg.group.map(|g| g.port()), Some(4500));
     }
 }

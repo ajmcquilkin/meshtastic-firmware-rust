@@ -15,7 +15,7 @@ From the repo root. First cargo invocation on a new VM installs `rust-toolchain.
 ./scripts/verify.sh
 ```
 
-That is the whole CI gate. It formats, forbids production panics/unwraps/`#[allow]`, cross-checks the six `#![no_std]` crates for `thumbv7em-none-eabihf --no-default-features`, and runs workspace tests (sim e2e + `mesh-host` 3-process chain).
+That is the whole CI gate. It formats, forbids production panics/unwraps/`#[allow]`, cross-checks the six `#![no_std]` crates (`core/*` plus `shells/shared`) for `thumbv7em-none-eabihf --no-default-features`, and runs workspace tests (sim e2e + `mesh-host` 3-process chain).
 
 Ready: the script exits 0. Teardown: none; it does not leave processes.
 
@@ -23,21 +23,22 @@ For a live CLI drive (not covered by a single `verify.sh` invocation once you wa
 
 ```bash
 cargo build -p mesh-host --locked
-# each node binds 127.0.0.1:0 and prints `bound 127.0.0.1:<port>` on stderr
+# unicast: each node binds 127.0.0.1:0 and prints `bound 127.0.0.1:<port>` on stderr
+# multicast: `--multicast` or `--group 224.0.0.69:4403`
 ```
 
-Ready: stderr contains `bound 127.0.0.1:` and `--write-bind` file is non-empty. Isolate concurrent runs with distinct `--write-bind` / `--peer-file` paths under a fresh temp dir.
+Ready: stderr contains `bound ` and `--write-bind` file is non-empty. Isolate concurrent runs with distinct `--write-bind` / `--peer-file` paths under a fresh temp dir, or a unique `--group` port.
 
 ## Doctor
 
 ```bash
 cargo metadata --locked --format-version 1 >/dev/null
-cargo check -p mesh-driver --no-default-features --target thumbv7em-none-eabihf
+cargo check -p mesh-shell-shared --no-default-features --target thumbv7em-none-eabihf
 cargo test -p mesh-sim --locked -- --list
 cargo test -p mesh-host --locked -- --list
 ```
 
-Expect `mesh-driver` to check for thumb, `mesh-sim` to list seven e2e tests, `mesh-host` to list `three_process_chain_relays_encrypted_longfast_text`. If `mesh-host` is missing from workspace members, stop; the host shell is not on this revision.
+Expect `mesh-shell-shared` to check for thumb, `mesh-sim` to list e2e + determinism + random tests, `mesh-host` to list `three_process_chain_relays_encrypted_longfast_text`. If `mesh-host` is missing from workspace members, stop; the host shell is not on this revision.
 
 ## Drive
 
@@ -54,7 +55,7 @@ Do not drive a `mesh-host` you did not start. Kill by pid of the children you sp
 ## Evidence
 
 - `./scripts/verify.sh` transcript, exit 0.
-- Sim: named tests in `shells/sim/tests/e2e.rs` (chain hop decrement, diamond bound TX, wrong PSK, determinism).
+- Sim: named tests in `shells/sim/tests/` (chain hop decrement, diamond bound TX, hidden node, random topologies, `determinism.rs`).
 - Live: `mesh-host` stdout JSON `event=rx` with the exact text, plus each node's `--write-bind` file showing `127.0.0.1:<ephemeral>`.
 - Capture action (the `--send` / test spawn) and the resulting C line, not only “process still running”.
 - Keep proof under `/tmp/mesh-verify-$RUN_ID/` (bind files, stdout logs). Cleanup must not delete that directory.

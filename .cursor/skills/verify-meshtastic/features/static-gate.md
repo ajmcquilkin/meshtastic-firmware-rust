@@ -1,12 +1,12 @@
 # Static no_std gate
 
-The CI script proves format, production Clippy forbids, host+thumb builds of every core crate, and the workspace test suite.
+The CI script proves format, production Clippy forbids, host+thumb builds of every core crate plus `mesh-shell-shared`, and the workspace test suite.
 
 ## Sub-features
 
 - `fmt-clippy` fails on unformatted code or any warning.
 - `prod-forbid` forbids unwrap/panic/`#[allow]` in `--lib --bins`.
-- `thumb-core` builds the six core crates for `thumbv7em-none-eabihf --no-default-features`.
+- `thumb-core` builds `mesh-wire mesh-data mesh-crypto mesh-router mesh-node mesh-shell-shared` for `thumbv7em-none-eabihf --no-default-features`.
 - `workspace-tests` runs sim e2e and the host chain.
 
 ## How to get to it (user POV)
@@ -20,8 +20,8 @@ Preconditions:
 - Repo root, network enough for the first toolchain install, no extra env required.
 
 - **Full gate.** Run `./scripts/verify.sh`. Exit code `0`. Output includes `cargo fmt`, two clippy passes, six crates checked twice (host + thumb), then `cargo test --locked --workspace`.
-- **Thumb-only recheck.** Run `cargo check -p mesh-driver --locked --no-default-features --target thumbv7em-none-eabihf`. Exit `0`.
-- **Proof.** Save the script transcript. Confirm `mesh-wire mesh-data mesh-crypto mesh-router mesh-node mesh-driver` each appear with `--target thumbv7em-none-eabihf`. `shells/host` must not be in that loop.
+- **Thumb-only recheck.** Run `cargo check -p mesh-shell-shared --locked --no-default-features --target thumbv7em-none-eabihf`. Exit `0`.
+- **Proof.** Save the script transcript. Confirm `mesh-wire mesh-data mesh-crypto mesh-router mesh-node mesh-shell-shared` each appear with `--target thumbv7em-none-eabihf`. `shells/host` must not be in that loop.
 
 ## Gotchas
 

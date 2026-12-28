@@ -170,38 +170,34 @@ fn corrupted_and_truncated_frames_are_dropped() {
 }
 
 #[test]
-fn one_seed_gives_one_history() {
-    fn run(seed: u32) -> Vec<(u32, u32, u32, u8)> {
-        let mut sim = Sim::new(seed);
-        let a = n(0x0A);
-        let b = n(0x0B);
-        let c = n(0x0C);
-        let ia = sim.add_node(a, seed ^ 1, &[1]).expect("a");
-        let ib = sim.add_node(b, seed ^ 2, &[1]).expect("b");
-        let ic = sim.add_node(c, seed ^ 3, &[1]).expect("c");
-        sim.link(ia, ib, Snr::from_db(-4), 0, 0);
-        sim.link(ib, ic, Snr::from_db(-4), 0, 0);
-        sim.send_text(
-            ia,
-            Instant::ZERO,
-            Destination::BROADCAST,
-            Hops::DEFAULT,
-            b"det",
-        )
-        .expect("send");
-        sim.run_until(Instant::from_millis(20_000));
-        sim.txs
-            .iter()
-            .map(|t| {
-                (
-                    t.sender.get(),
-                    t.header.from.get(),
-                    mesh_sim::PacketId::to_wire(t.header.id),
-                    t.header.hop_limit.as_u8(),
-                )
-            })
-            .collect()
-    }
-    assert_eq!(run(0x1111_2222), run(0x1111_2222));
-    assert_ne!(run(0x1111_2222), run(0x3333_4444));
+fn hidden_node_cannot_hear_across_the_gap() {
+    let mut sim = Sim::new(0x0ADD_0001);
+    let a = n(0xA0);
+    let b = n(0xB0);
+    let c = n(0xC0);
+    let ia = sim.add_node(a, 10, &[1]).expect("a");
+    let ib = sim.add_node(b, 20, &[1]).expect("b");
+    let ic = sim.add_node(c, 30, &[1]).expect("c");
+    sim.link(ia, ib, Snr::from_db(0), 0, 0);
+    sim.link(ib, ic, Snr::from_db(0), 0, 0);
+    sim.send_text(
+        ia,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::ZERO,
+        b"from-a",
+    )
+    .expect("a");
+    sim.send_text(
+        ic,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::ZERO,
+        b"from-c",
+    )
+    .expect("c");
+    sim.run_until(Instant::from_millis(10_000));
+    assert_eq!(sim.deliveries_for(c).count(), 0);
+    assert_eq!(sim.deliveries_for(a).count(), 0);
+    assert!(sim.deliveries_for(b).count() <= 2);
 }

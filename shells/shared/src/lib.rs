@@ -1,14 +1,15 @@
-//! Async radio, clock, and client shell. The discrete-event simulator does not use this crate.
+//! Shared `#![no_std]` async shell: radio/clock/client traits, select-pump, contracts.
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod contract;
 mod run;
 
 use mesh_node::{Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, PacketId};
 
-pub use run::run_node;
+pub use run::run;
 
 pub trait Radio {
     type Error;
@@ -20,7 +21,7 @@ pub trait Radio {
     )]
     async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error>;
 
-    /// Cancel-safe.
+    /// Cancel-safe: dropping the future must not lose a later datagram.
     #[expect(
         async_fn_in_trait,
         reason = "Embassy's executor is not Send. Host and Embassy share one async fn signature."

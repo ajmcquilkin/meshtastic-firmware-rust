@@ -4,9 +4,10 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 
 ## Layout
 
-- `crates/*` is the core. Every crate here must build for `thumbv7em-none-eabihf`. Core crates never depend on a shell.
-- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node` <- `mesh-driver`. `mesh-router` never sees plaintext. `mesh-driver` is the only crate with `async fn`.
-- `shells/sim` is the host discrete-event simulator. `shells/host` is the async localhost UDP virtual-radio (`mesh-host`). Both are workspace members.
+- `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. Core never depends on a shell, never uses `async fn`, and never does I/O.
+- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext.
+- `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), and `contract` trait invariants. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
+- `shells/sim` is the host discrete-event multi-node simulator. `shells/host` is the async UDP shell (`mesh-host`): unicast peers and multicast `224.0.0.69:4403`. Each shell uses matching per-interface modules (`radio.rs`, `clock.rs`, `rng.rs`, `node_store.rs`, `client.rs`).
 - `shells/rak4631` is the future nRF52840 firmware. The root `Cargo.toml` excludes it because it cannot build for the host. It needs its own `Cargo.lock` and `[lints]` table.
 
 ## Verify

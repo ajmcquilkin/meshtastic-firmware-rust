@@ -1,105 +1,33 @@
 //! Deterministic discrete-event multi-node virtual RF simulator.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+mod client;
+mod clock;
+mod node_store;
+mod radio;
+mod rng;
 
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Outgoing, RamNodeStore, Signal};
-use mesh_router::{Modem, Rng};
+use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Outgoing, Rng, Signal};
+use mesh_router::Modem;
 
+pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
 pub use mesh_data::{Data, PortNum};
 pub use mesh_node::{Instant, MAX_FRAME, MAX_PAYLOAD, SendError, Snr};
 pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
+pub use node_store::{STORE, SimStore};
+pub use radio::Link;
+pub use rng::XorShift32;
 
-const STORE: usize = 16;
+use clock::{EventClock, Kind};
+use radio::Medium;
+
 const EVENT_CAP: u64 = 50_000;
 
-pub struct XorShift32(u32);
-
-impl XorShift32 {
-    pub fn new(seed: u32) -> Self {
-        Self(seed | 1)
-    }
-}
-
-impl Rng for XorShift32 {
-    fn next_u32(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        x
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Link {
-    pub peer: usize,
-    pub snr: Snr,
-    pub loss_percent: u8,
-    pub delay_ms: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct LoggedDelivery {
-    pub node: NodeNum,
-    pub header: Header,
-    pub plaintext: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-pub struct LoggedTx {
-    pub sender: NodeNum,
-    pub header: Header,
-}
-
-struct HeapEvent {
-    at: Instant,
-    seq: u64,
-    kind: Kind,
-}
-
-impl PartialEq for HeapEvent {
-    fn eq(&self, other: &Self) -> bool {
-        self.at == other.at && self.seq == other.seq
-    }
-}
-
-impl Eq for HeapEvent {}
-
-impl PartialOrd for HeapEvent {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapEvent {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.at.cmp(&self.at).then(other.seq.cmp(&self.seq))
-    }
-}
-
-enum Kind {
-    Wake(usize),
-    TxDone {
-        sender: usize,
-        bytes: Vec<u8>,
-    },
-    Rx {
-        node: usize,
-        bytes: Vec<u8>,
-        snr: Snr,
-    },
-}
-
-type SimNode = Node<ChannelCipher, RamNodeStore<STORE>, XorShift32>;
+type SimNode = Node<ChannelCipher, SimStore, XorShift32>;
 
 pub struct Sim {
     nodes: Vec<SimNode>,
-    links: Vec<Vec<Link>>,
-    heap: BinaryHeap<HeapEvent>,
-    seq: u64,
-    loss_rng: XorShift32,
+    radio: Medium,
+    clock: EventClock,
     pub deliveries: Vec<LoggedDelivery>,
     pub txs: Vec<LoggedTx>,
     events: u64,
@@ -109,10 +37,8 @@ impl Sim {
     pub fn new(seed: u32) -> Self {
         Self {
             nodes: Vec::new(),
-            links: Vec::new(),
-            heap: BinaryHeap::new(),
-            seq: 0,
-            loss_rng: XorShift32::new(seed ^ 0xA5A5_A5A5),
+            radio: Medium::new(seed),
+            clock: EventClock::new(),
             deliveries: Vec::new(),
             txs: Vec::new(),
             events: 0,
@@ -130,39 +56,25 @@ impl Sim {
             num,
             Modem::LONG_FAST,
             cipher,
-            RamNodeStore::new(),
+            SimStore::new(),
             XorShift32::new(seed),
         );
         let idx = self.nodes.len();
         self.nodes.push(node);
-        self.links.push(Vec::new());
+        self.radio.add_node();
         Ok(idx)
     }
 
     pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
-        if a == b {
-            return;
-        }
-        if let Some(list) = self.links.get_mut(a) {
-            list.push(Link {
-                peer: b,
-                snr,
-                loss_percent,
-                delay_ms,
-            });
-        }
-        if let Some(list) = self.links.get_mut(b) {
-            list.push(Link {
-                peer: a,
-                snr,
-                loss_percent,
-                delay_ms,
-            });
-        }
+        self.radio.link(a, b, snr, loss_percent, delay_ms);
     }
 
     pub fn node(&self, i: usize) -> Option<&SimNode> {
         self.nodes.get(i)
+    }
+
+    pub fn collisions(&self) -> u64 {
+        self.radio.collisions
     }
 
     pub fn send_text(
@@ -199,9 +111,9 @@ impl Sim {
     }
 
     pub fn run_until(&mut self, until: Instant) {
-        while let Some(ev) = self.heap.pop() {
+        while let Some(ev) = self.clock.pop() {
             if ev.at > until {
-                self.heap.push(ev);
+                self.clock.push(ev.at, ev.kind);
                 break;
             }
             self.events = self.events.saturating_add(1);
@@ -234,33 +146,48 @@ impl Sim {
         self.deliveries.iter().filter(move |d| d.node == num)
     }
 
+    pub fn trace(&self) -> Vec<(u64, u32, u32, u8)> {
+        self.txs
+            .iter()
+            .map(|t| {
+                (
+                    t.at.as_millis(),
+                    t.sender.get(),
+                    PacketId::to_wire(t.header.id),
+                    t.header.hop_limit.as_u8(),
+                )
+            })
+            .collect()
+    }
+
     fn spread(&mut self, sender: usize, now: Instant, bytes: &[u8]) {
-        let Some(links) = self.links.get(sender).cloned() else {
-            return;
-        };
-        for link in links {
-            if link.loss_percent > 0
-                && self.loss_rng.next_u32() % 100 < u32::from(link.loss_percent)
-            {
+        let air = self
+            .nodes
+            .get(sender)
+            .map(|n| n.modem().airtime_ms(bytes.len()))
+            .unwrap_or(0);
+        let start = Instant::from_millis(now.as_millis().saturating_sub(u64::from(air)));
+        for offer in self.radio.spread(sender, start, now) {
+            if offer.collided {
                 continue;
             }
-            let at = now.saturating_add_millis(link.delay_ms);
-            if link.delay_ms == 0 {
+            let at = now.saturating_add_millis(offer.delay_ms);
+            if offer.delay_ms == 0 {
                 self.apply(
-                    link.peer,
+                    offer.peer,
                     at,
                     Event::Received {
                         bytes,
-                        signal: Signal { snr: link.snr },
+                        signal: Signal { snr: offer.snr },
                     },
                 );
             } else {
-                self.push(
+                self.clock.push(
                     at,
                     Kind::Rx {
-                        node: link.peer,
+                        node: offer.peer,
                         bytes: bytes.to_vec(),
-                        snr: link.snr,
+                        snr: offer.snr,
                     },
                 );
             }
@@ -308,11 +235,20 @@ impl Sim {
                 header,
                 sender,
             } => {
+                if self.radio.cad_busy(i, now) {
+                    self.apply(i, now, Event::ChannelBusy);
+                    return;
+                }
                 if let Some(header) = header {
-                    self.txs.push(LoggedTx { sender, header });
+                    self.txs.push(LoggedTx {
+                        at: now,
+                        sender,
+                        header,
+                    });
                 }
                 let done_at = now.saturating_add_millis(u64::from(air));
-                self.push(done_at, Kind::TxDone { sender: i, bytes });
+                self.radio.begin_tx(i, now, done_at);
+                self.clock.push(done_at, Kind::TxDone { sender: i, bytes });
             }
             Pending::Deliver {
                 header,
@@ -320,6 +256,7 @@ impl Sim {
                 node,
             } => {
                 self.deliveries.push(LoggedDelivery {
+                    at: now,
                     node,
                     header,
                     plaintext,
@@ -337,32 +274,54 @@ impl Sim {
         if let Some(w) = node.next_wake()
             && w >= now
         {
-            self.push(w, Kind::Wake(i));
+            self.clock.push(w, Kind::Wake(i));
         }
     }
-
-    fn push(&mut self, at: Instant, kind: Kind) {
-        self.seq = self.seq.saturating_add(1);
-        self.heap.push(HeapEvent {
-            at,
-            seq: self.seq,
-            kind,
-        });
-    }
-}
-
-pub fn decode_text(plaintext: &[u8]) -> Option<&[u8]> {
-    let data = Data::decode(plaintext).ok()?;
-    if data.portnum != PortNum::TEXT_MESSAGE_APP {
-        return None;
-    }
-    Some(data.payload)
 }
 
 pub fn relay_byte(num: NodeNum) -> RelayByte {
     num.relay_byte()
 }
 
-pub fn parse_frame(bytes: &[u8]) -> Option<Frame> {
-    Frame::parse(bytes).ok()
+pub fn random_topology(seed: u32, n: usize) -> Sim {
+    let mut rng = XorShift32::new(seed);
+    let mut sim = Sim::new(seed);
+    let mut pos: Vec<(u32, u32)> = Vec::new();
+    for i in 0..n {
+        let x = rng.next_u32() % 100;
+        let y = rng.next_u32() % 100;
+        pos.push((x, y));
+        let num = NodeNum::new((i as u32).saturating_add(1)).unwrap_or(NodeNum::ONE);
+        let _ = sim.add_node(num, seed ^ (i as u32).wrapping_mul(0x9E37_79B9), &[1]);
+    }
+    for a in 0..n {
+        for b in (a + 1)..n {
+            let Some(&(ax, ay)) = pos.get(a) else {
+                continue;
+            };
+            let Some(&(bx, by)) = pos.get(b) else {
+                continue;
+            };
+            let dx = ax.abs_diff(bx);
+            let dy = ay.abs_diff(by);
+            let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            if dist2 > 50 * 50 {
+                continue;
+            }
+            let dist = integer_sqrt(dist2);
+            let snr_db = i8::try_from(12i32.saturating_sub((dist / 4) as i32)).unwrap_or(0);
+            sim.link(a, b, Snr::from_db(snr_db), 0, 0);
+        }
+    }
+    sim
+}
+
+fn integer_sqrt(n: u32) -> u32 {
+    let mut x = n;
+    let mut y = x.saturating_add(1) / 2;
+    while y < x {
+        x = y;
+        y = x.saturating_add(n / x.max(1)) / 2;
+    }
+    x
 }
