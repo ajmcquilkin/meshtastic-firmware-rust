@@ -55,8 +55,17 @@ def node_num(value: object) -> int | None:
     return None
 
 
+TEXT_PORTS = {1, "TEXT_MESSAGE_APP", "TEXT_MESSAGE"}
+
+
 def packet_text(packet: dict) -> tuple[int | None, str | None]:
     decoded = packet.get("decoded") or {}
+    port = decoded.get("portnum")
+    from_num = node_num(packet.get("from"))
+    if from_num is None:
+        from_num = node_num(packet.get("fromId"))
+    if port not in TEXT_PORTS:
+        return from_num, None
     text = decoded.get("text")
     if not text:
         payload = decoded.get("payload")
@@ -67,9 +76,6 @@ def packet_text(packet: dict) -> tuple[int | None, str | None]:
                 text = None
         elif isinstance(payload, str):
             text = payload
-    from_num = node_num(packet.get("from"))
-    if from_num is None:
-        from_num = node_num(packet.get("fromId"))
     return from_num, text
 
 
@@ -150,28 +156,28 @@ def main() -> int:
         iface.sendText(args.msg_d, wantAck=False)
         print(f"SENT {args.msg_d!r}", flush=True)
         time.sleep(2.0)
+        return 0
     finally:
         stop.set()
         try:
-            iface.close()
+            if iface is not None:
+                iface.close()
         except Exception:
             pass
         try:
             sock.close()
         except OSError:
             pass
-
-    with open(args.capture, "w", encoding="utf-8") as fh:
         joined = ",".join(groups)
-        fh.write(f"# meshtasticd UDP MeshPacket capture groups={joined} port={args.port}\n")
-        fh.write(
-            "# 224.0.0.69:4403 is 2.6/2.7 and current develop; "
-            "239.0.0.69:4403 is firmware 30ff12ee\n"
-        )
-        for i, pkt in enumerate(packets):
-            fh.write(f"{i:03d} {pkt.hex()}\n")
-            print(f"UDP {i:03d} {pkt.hex()}", flush=True)
-    return 0
+        with open(args.capture, "w", encoding="utf-8") as fh:
+            fh.write(f"# meshtasticd UDP MeshPacket capture groups={joined} port={args.port}\n")
+            fh.write(
+                "# 224.0.0.69:4403 is 2.6/2.7 and current develop; "
+                "239.0.0.69:4403 is firmware 30ff12ee\n"
+            )
+            for i, pkt in enumerate(packets):
+                fh.write(f"{i:03d} {pkt.hex()}\n")
+                print(f"UDP {i:03d} {pkt.hex()}", flush=True)
 
 
 if __name__ == "__main__":
