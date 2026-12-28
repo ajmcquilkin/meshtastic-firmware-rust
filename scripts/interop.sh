@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# Goldens in core/ were captured from this tag; digest sha256:23e92b1331a3a471eaef0c63cbca4365ca40b3111a9781cfdbe5a5114e5773d4
 IMAGE="${MESHTASTICD_IMAGE:-meshtastic/meshtasticd:beta}"
 HOST_BIN="${MESH_HOST:-target/debug/mesh-host}"
 WORKDIR="${INTEROP_WORKDIR:-$(mktemp -d /tmp/mesh-interop-XXXXXX)}"
