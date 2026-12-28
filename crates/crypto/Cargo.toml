@@ -4,5 +4,11 @@ version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+aes = { version = "0.8.4", default-features = false }
+ctr = { version = "0.9.2", default-features = false }
+mesh-wire = { path = "../wire" }
+zeroize = { version = "1.8.2", default-features = false, features = ["derive"] }
+
 [lints]
 workspace = true
