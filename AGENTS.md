@@ -29,7 +29,8 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 | Rule | Enforced by |
 |---|---|
 | Core crates do not use `std` | The `thumbv7em-none-eabihf` check in `scripts/verify.sh` |
-| No `unsafe`, `unwrap`, `expect`, `panic!`, `todo!`, or `unimplemented!` | `[workspace.lints]` in `Cargo.toml` |
+| No `unsafe`, `panic!`, `todo!`, or `unimplemented!` | `[workspace.lints]` in `Cargo.toml` |
+| No `unwrap`, `expect`, or slice indexing outside tests | `[workspace.lints]` in `Cargo.toml`. `clippy.toml` exempts `#[test]` functions and `#[cfg(test)]` modules, but not plain helper functions in `tests/` |
 | Every workspace crate declares `[lints]` | cargo's `missing_lints_inheritance` warning, which `CARGO_BUILD_WARNINGS=deny` makes an error |
 | Code is formatted and has no warnings | `cargo fmt --check` and `cargo clippy -- -D warnings` |
 | `Cargo.lock` matches the manifests | `--locked` in `scripts/verify.sh` |

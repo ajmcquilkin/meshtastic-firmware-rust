@@ -12,6 +12,7 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 expect_used = "deny"
+indexing_slicing = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
