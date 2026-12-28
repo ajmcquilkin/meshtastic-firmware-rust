@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/wire",
+    "crates/data",
+    "crates/crypto",
+    "crates/router",
+    "crates/node",
+    "crates/driver",
+]
 exclude = ["shells/rak4631"]
 
 [workspace.package]
