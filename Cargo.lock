@@ -109,6 +109,8 @@ dependencies = [
 name = "mesh-node"
 version = "0.0.0"
 dependencies = [
+ "mesh-crypto",
+ "mesh-data",
  "mesh-router",
  "mesh-wire",
 ]
@@ -117,6 +119,17 @@ dependencies = [
 name = "mesh-router"
 version = "0.0.0"
 dependencies = [
+ "mesh-wire",
+]
+
+[[package]]
+name = "mesh-sim"
+version = "0.0.0"
+dependencies = [
+ "mesh-crypto",
+ "mesh-data",
+ "mesh-node",
+ "mesh-router",
  "mesh-wire",
 ]
 

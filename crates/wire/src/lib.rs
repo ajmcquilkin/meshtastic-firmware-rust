@@ -23,6 +23,8 @@ const HOP_START_SHIFT: u8 = 5;
 pub struct NodeNum(NonZeroU32);
 
 impl NodeNum {
+    pub const ONE: Self = Self(NonZeroU32::MIN);
+
     /// Returns `None` when `n` is 0 or `u32::MAX`.
     pub const fn new(n: u32) -> Option<Self> {
         if n == u32::MAX {
@@ -477,6 +479,7 @@ mod tests {
         assert_eq!(NodeNum::new(0), None);
         assert_eq!(NodeNum::new(u32::MAX), None);
         assert_eq!(NodeNum::new(1).map(NodeNum::get), Some(1));
+        assert_eq!(NodeNum::ONE.get(), 1);
         assert_eq!(
             NodeNum::new(0xFFFF_FFFE).map(NodeNum::get),
             Some(0xFFFF_FFFE)

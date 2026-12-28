@@ -7,6 +7,7 @@ members = [
     "crates/router",
     "crates/node",
     "crates/driver",
+    "shells/sim",
 ]
 exclude = ["shells/rak4631"]
 
