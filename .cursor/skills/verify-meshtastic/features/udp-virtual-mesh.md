@@ -1,6 +1,6 @@
 # UDP virtual mesh
 
-`mesh-host` binds UDP, runs `mesh_shell_shared::run` on a Tokio `LocalSet`, and floods AES-CTR LongFast text. Unicast `--peer` is the isolated 3-process chain. `--multicast` / `--group 224.0.0.69:4403` is the meshtasticd group with self-echo filtering.
+`mesh-host` binds UDP, runs `mesh_shell_shared::run` on a Tokio `LocalSet`, and floods AES-CTR LongFast text as protobuf `meshtastic.MeshPacket` (encrypted payload). Unicast `--peer` is the isolated 3-process chain. `--multicast` joins `224.0.0.69:4403` and `239.0.0.69:4403` (meshtasticd) with self-echo filtering by `from`.
 
 ## Sub-features
 
@@ -9,6 +9,7 @@
 - `host-rx` stdout JSON `{"event":"rx","from":…,"text":"…"}` after decrypt.
 - `host-relay` B forwards ciphertext so C hears a packet C is not UDP-peered to A for.
 - `host-mcast` two processes on one `--group` deliver; the sender does not `event=rx` its own frame.
+- `host-meshtasticd` Docker `meshtastic/meshtasticd:beta` `--sim` + `EnableUDP` exchanges LongFast/`AQ==` text both ways (`./scripts/interop.sh`).
 
 ## How to get to it (user POV)
 
@@ -31,6 +32,7 @@ Preconditions:
 ## Gotchas
 
 - Peer files must exist before a node originates; the binary waits up to 8s then exits.
-- UDP datagrams are `snr_byte || frame`, not a MeshPacket protobuf.
+- UDP datagrams are nanopb `MeshPacket` with `encrypted` (firmware `30ff12ee` `UdpMulticastHandler.h`). `decoded` is ignored on RX. Groups: `224.0.0.69:4403` (2.6/2.7, current `develop`) and `239.0.0.69:4403` (`30ff12ee`).
+- meshtasticd needs `Config.EnableUDP: true` (or `network.enabled_protocols` UDP_BROADCAST) and a LoRa region before it will TX.
 - `--psk AQ==` is short-index 1 (default LongFast). A different PSK on C yields no `event=rx` text.
 - Kill by spawned pid. Relays keep running until SIGTERM even after stdin EOF.

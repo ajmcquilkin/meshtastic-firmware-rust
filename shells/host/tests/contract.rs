@@ -84,7 +84,7 @@ fn host_radio_cancel_safety_contract() {
         let mut radio = mesh_host::radio::UdpVirtualRadio::bind(
             "127.0.0.1:0".parse().expect("bind"),
             Vec::new(),
-            None,
+            Vec::new(),
             NodeNum::new(10).expect("n"),
             mesh_router::Snr::from_db(0),
         )

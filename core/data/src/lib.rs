@@ -1,17 +1,19 @@
-//! Hand-written `meshtastic.Data` protobuf codec.
+//! Hand-written `meshtastic.Data` and `meshtastic.MeshPacket` protobuf codecs.
 //!
-//! Encode matches nanopb 0.4.9.3. `bitfield` is proto3 `optional` and
-//! preserves [`Some(0)`].
+//! Encode matches nanopb 0.4.9.3. `Data.bitfield` is proto3 `optional` and
+//! preserves [`Some(0)`]. `MeshPacket` matches firmware `30ff12ee` UDP multicast.
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod packet;
+mod pb;
+
+pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
+
+use pb::{Reader, WIRE_32, WIRE_LEN, WIRE_VARINT, Writer};
+
 /// Maximum `Data.payload` length in bytes.
 pub const MAX_PAYLOAD: usize = 237;
-
-const WIRE_VARINT: u32 = 0;
-const WIRE_64: u32 = 1;
-const WIRE_LEN: u32 = 2;
-const WIRE_32: u32 = 5;
 
 /// `meshtastic.PortNum`. Unknown values decode as [`PortNum::Unknown`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -83,7 +85,7 @@ pub struct Data<'a> {
 
 impl<'a> Data<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader { buf: bytes, pos: 0 };
+        let mut r = Reader::new(bytes);
         let mut portnum = PortNum::UnknownApp;
         let mut payload: &[u8] = &[];
         let mut want_response = false;
@@ -94,7 +96,7 @@ impl<'a> Data<'a> {
         let mut emoji = 0;
         let mut bitfield = None;
 
-        while r.pos < r.buf.len() {
+        while !r.at_end() {
             let tag = r.varint32()?;
             let field = tag >> 3;
             let wire = tag & 7;
@@ -136,7 +138,7 @@ impl<'a> Data<'a> {
         if self.payload.len() > MAX_PAYLOAD {
             return Err(EncodeError::PayloadTooLong);
         }
-        let mut w = Writer { buf: out, pos: 0 };
+        let mut w = Writer::new(out);
         if self.portnum.as_u32() != 0 {
             w.key(1, WIRE_VARINT)?;
             w.varint32(self.portnum.as_u32())?;
@@ -175,7 +177,7 @@ impl<'a> Data<'a> {
             w.key(9, WIRE_VARINT)?;
             w.varint32(bits)?;
         }
-        Ok(w.pos)
+        Ok(w.pos())
     }
 }
 
@@ -210,147 +212,6 @@ pub enum DecodeError {
 pub enum EncodeError {
     BufferFull,
     PayloadTooLong,
-}
-
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        let b = *self.buf.get(self.pos).ok_or(DecodeError::Truncated)?;
-        self.pos = self.pos.checked_add(1).ok_or(DecodeError::Truncated)?;
-        Ok(b)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
-        let slice = self.buf.get(self.pos..end).ok_or(DecodeError::Truncated)?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn take_len(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        let end = self.pos.checked_add(n).ok_or(DecodeError::LengthOverflow)?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or(DecodeError::LengthOverflow)?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn varint32(&mut self) -> Result<u32, DecodeError> {
-        let mut result = 0u32;
-        let mut shift = 0u32;
-        for _ in 0..4 {
-            let b = self.read_u8()?;
-            result |= u32::from(b & 0x7F) << shift;
-            if b & 0x80 == 0 {
-                return Ok(result);
-            }
-            shift += 7;
-        }
-        let b = self.read_u8()?;
-        if b > 0x0F {
-            return Err(DecodeError::OverlongVarint);
-        }
-        Ok(result | (u32::from(b) << 28))
-    }
-
-    fn skip_varint(&mut self) -> Result<(), DecodeError> {
-        for n in 0..10 {
-            let b = self.read_u8()?;
-            if b & 0x80 == 0 {
-                if n == 9 && b > 1 {
-                    return Err(DecodeError::OverlongVarint);
-                }
-                return Ok(());
-            }
-        }
-        Err(DecodeError::OverlongVarint)
-    }
-
-    fn fixed32(&mut self) -> Result<u32, DecodeError> {
-        let bytes = self.take(4)?;
-        let arr: [u8; 4] = bytes.try_into().map_err(|_| DecodeError::Truncated)?;
-        Ok(u32::from_le_bytes(arr))
-    }
-
-    fn skip_field(&mut self, wire: u32) -> Result<(), DecodeError> {
-        match wire {
-            WIRE_VARINT => self.skip_varint(),
-            WIRE_64 => {
-                let _ = self.take(8)?;
-                Ok(())
-            }
-            WIRE_LEN => {
-                let len = self.varint32()?;
-                let n = usize::try_from(len).map_err(|_| DecodeError::LengthOverflow)?;
-                let _ = self.take_len(n)?;
-                Ok(())
-            }
-            WIRE_32 => {
-                let _ = self.take(4)?;
-                Ok(())
-            }
-            3 | 4 | 6 | 7 => Err(DecodeError::BadWireType),
-            _ => Err(DecodeError::BadWireType),
-        }
-    }
-}
-
-struct Writer<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl Writer<'_> {
-    fn write_u8(&mut self, b: u8) -> Result<(), EncodeError> {
-        *self.buf.get_mut(self.pos).ok_or(EncodeError::BufferFull)? = b;
-        self.pos = self.pos.checked_add(1).ok_or(EncodeError::BufferFull)?;
-        Ok(())
-    }
-
-    fn write_slice(&mut self, src: &[u8]) -> Result<(), EncodeError> {
-        let end = self
-            .pos
-            .checked_add(src.len())
-            .ok_or(EncodeError::BufferFull)?;
-        let dst = self
-            .buf
-            .get_mut(self.pos..end)
-            .ok_or(EncodeError::BufferFull)?;
-        if dst.len() != src.len() {
-            return Err(EncodeError::BufferFull);
-        }
-        dst.copy_from_slice(src);
-        self.pos = end;
-        Ok(())
-    }
-
-    fn varint32(&mut self, mut v: u32) -> Result<(), EncodeError> {
-        loop {
-            let mut b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            self.write_u8(b)?;
-            if v == 0 {
-                return Ok(());
-            }
-        }
-    }
-
-    fn key(&mut self, field: u32, wire: u32) -> Result<(), EncodeError> {
-        self.varint32((field << 3) | wire)
-    }
-
-    fn fixed32(&mut self, v: u32) -> Result<(), EncodeError> {
-        self.write_slice(&v.to_le_bytes())
-    }
 }
 
 #[cfg(test)]

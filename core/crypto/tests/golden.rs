@@ -214,6 +214,36 @@ mod tests {
         );
     }
 
+    /// `meshtastic.Data` `portnum=TEXT_MESSAGE_APP` payload `hello` `bitfield=Some(0)`.
+    const DATA_HELLO_BITFIELD0: &[u8] = &[
+        0x08, 0x01, 0x12, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x48, 0x00,
+    ];
+    const LONGFAST_HELLO_FROM: u32 = 0x1234_5678;
+    const LONGFAST_HELLO_ID: u32 = 1;
+    const LONGFAST_HELLO_CT: &[u8] = &[
+        0xE7, 0x7A, 0x51, 0x9D, 0x3C, 0x49, 0x10, 0x09, 0x85, 0xCB, 0x40,
+    ];
+
+    #[test]
+    fn longfast_aq_encrypts_data_hello_bitfield0() {
+        let mut buf = DATA_HELLO_BITFIELD0.to_vec();
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0, &mut buf)
+            .expect("crypt");
+        assert_eq!(buf, LONGFAST_HELLO_CT);
+        let iv = init_nonce(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0);
+        assert_eq!(
+            openssl_ctr(&DEFAULT_PSK, &iv, DATA_HELLO_BITFIELD0),
+            LONGFAST_HELLO_CT
+        );
+        MeshtasticAesCtr::new(&[0x01])
+            .expect("psk")
+            .crypt_in_place(LONGFAST_HELLO_ID, LONGFAST_HELLO_FROM, 0, &mut buf)
+            .expect("decrypt");
+        assert_eq!(buf, DATA_HELLO_BITFIELD0);
+    }
+
     #[test]
     fn empty_buffer_is_ok() {
         let cipher = MeshtasticAesCtr::new(&DEFAULT_PSK).expect("psk");

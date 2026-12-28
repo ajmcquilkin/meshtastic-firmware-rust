@@ -98,7 +98,7 @@ fn group_port() -> u16 {
 #[test]
 fn multicast_delivers_and_filters_self_echo() -> Result<(), String> {
     let port = group_port();
-    let group = format!("224.0.0.69:{port}");
+    let group = format!("239.0.0.69:{port}");
     let mut b = spawn_host(&[
         "--node-num",
         "20",
