@@ -1,0 +1,72 @@
+---
+name: verify-meshtastic
+description: Zero-hardware verification for meshtastic-firmware-rust: fmt/clippy/no_std gate, shells/sim topology tests, and live localhost UDP mesh-host chain. Use after protocol, sim, or host-shell changes.
+---
+
+# verify-meshtastic
+
+Drive this repo without radios. Proof is command output plus exit codes, never a compile-only pass.
+
+## Launch
+
+From the repo root. First cargo invocation on a new VM installs `rust-toolchain.toml` (`1.101.0` + `thumbv7em-none-eabihf`).
+
+```bash
+./scripts/verify.sh
+```
+
+That is the whole CI gate. It formats, forbids production panics/unwraps/`#[allow]`, cross-checks the six `#![no_std]` crates for `thumbv7em-none-eabihf --no-default-features`, and runs workspace tests (sim e2e + `mesh-host` 3-process chain).
+
+Ready: the script exits 0. Teardown: none; it does not leave processes.
+
+For a live CLI drive (not covered by a single `verify.sh` invocation once you want a long-running node):
+
+```bash
+cargo build -p mesh-host --locked
+# each node binds 127.0.0.1:0 and prints `bound 127.0.0.1:<port>` on stderr
+```
+
+Ready: stderr contains `bound 127.0.0.1:` and `--write-bind` file is non-empty. Isolate concurrent runs with distinct `--write-bind` / `--peer-file` paths under a fresh temp dir.
+
+## Doctor
+
+```bash
+cargo metadata --locked --format-version 1 >/dev/null
+cargo check -p mesh-driver --no-default-features --target thumbv7em-none-eabihf
+cargo test -p mesh-sim --locked -- --list
+cargo test -p mesh-host --locked -- --list
+```
+
+Expect `mesh-driver` to check for thumb, `mesh-sim` to list seven e2e tests, `mesh-host` to list `three_process_chain_relays_encrypted_longfast_text`. If `mesh-host` is missing from workspace members, stop; the host shell is not on this revision.
+
+## Drive
+
+Harness is cargo + `mesh-host` stdio (JSON lines on stdout, `bound …` on stderr). No browser.
+
+1. Static gate: `./scripts/verify.sh`
+2. Sim topologies only: `cargo test -p mesh-sim --locked -- --nocapture`
+3. Live UDP chain only: `cargo test -p mesh-host --test chain --locked -- --nocapture --exact three_process_chain_relays_encrypted_longfast_text`
+
+Interactive three-node chain (same topology as the test): bind three processes on `127.0.0.1:0`, write bind files, pass `--peer-file` so A↔B↔C. A uses `--send hello --channel LongFast --psk AQ==`. C stdout must contain `{"event":"rx",…,"text":"hello"}` with `"from"` equal to A's `--node-num`.
+
+Do not drive a `mesh-host` you did not start. Kill by pid of the children you spawned, never by process name.
+
+## Evidence
+
+- `./scripts/verify.sh` transcript, exit 0.
+- Sim: named tests in `shells/sim/tests/e2e.rs` (chain hop decrement, diamond bound TX, wrong PSK, determinism).
+- Live: `mesh-host` stdout JSON `event=rx` with the exact text, plus each node's `--write-bind` file showing `127.0.0.1:<ephemeral>`.
+- Capture action (the `--send` / test spawn) and the resulting C line, not only “process still running”.
+- Keep proof under `/tmp/mesh-verify-$RUN_ID/` (bind files, stdout logs). Cleanup must not delete that directory.
+
+## Cleanup
+
+Kill only the `mesh-host` pids this run spawned (`kill $PID`, then `wait`). Remove this run’s temp bind dir if it is not the evidence dir. Never `pkill mesh-host`.
+
+## Helpers
+
+None. Use `./scripts/verify.sh` and `cargo test -p mesh-host --test chain`.
+
+## Feature map
+
+See [features/README.md](features/README.md). Upkeep: `/maintain-verification-skill` after CLI, sim, or routing changes.

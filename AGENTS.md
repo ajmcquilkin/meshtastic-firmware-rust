@@ -6,7 +6,7 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 
 - `crates/*` is the core. Every crate here must build for `thumbv7em-none-eabihf`. Core crates never depend on a shell.
 - Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node` <- `mesh-driver`. `mesh-router` never sees plaintext. `mesh-driver` is the only crate with `async fn`.
-- `shells/sim` is the host discrete-event simulator (workspace member). `shells/host` is a future host program; add it to `members` in the root `Cargo.toml` in the PR that creates it, because cargo rejects a member path that does not exist.
+- `shells/sim` is the host discrete-event simulator. `shells/host` is the async localhost UDP virtual-radio (`mesh-host`). Both are workspace members.
 - `shells/rak4631` is the future nRF52840 firmware. The root `Cargo.toml` excludes it because it cannot build for the host. It needs its own `Cargo.lock` and `[lints]` table.
 
 ## Verify
