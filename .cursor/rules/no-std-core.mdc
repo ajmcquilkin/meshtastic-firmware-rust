@@ -8,3 +8,6 @@ alwaysApply: false
 - Give every queue, table, and buffer a `heapless` type and a named capacity constant. Decide what happens when it is full (drop, evict, or return an error), and test that case.
 - Do not add `extern crate alloc`. It compiles for `thumbv7em-none-eabihf`, so `scripts/verify.sh` does not catch it.
 - A change to wire framing, crypto, or a codec needs a golden vector from the upstream Meshtastic C++ firmware. Record the upstream commit beside the fixture. A round-trip test alone passes when the encoder and decoder share a bug.
+- Do not write `#[allow(...)]`. Use `#[expect(..., reason = "...")]` on the single item or expression. Never `#![expect(...)]` on a crate or module. The reason must state the proven invariant.
+- Do not expect or allow `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in `#![no_std]` production code. Refactor to `.get()`, a match, or `Result`. Test exemptions live only in `clippy.toml`.
+- Name every new production `#[expect]` in the PR body.
