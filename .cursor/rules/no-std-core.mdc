@@ -1,0 +1,10 @@
+---
+description: Core crate rules that the compiler and clippy cannot check
+globs: crates/**
+alwaysApply: false
+---
+- Core code takes events and returns effects. A shell does the I/O.
+- Read time from the `Clock` trait and randomness from the `Rng` trait. The same events, clock readings, and seed must produce the same effects.
+- Give every queue, table, and buffer a `heapless` type and a named capacity constant. Decide what happens when it is full (drop, evict, or return an error), and test that case.
+- Do not add `extern crate alloc`. It compiles for `thumbv7em-none-eabihf`, so `scripts/verify.sh` does not catch it.
+- A change to wire framing, crypto, or a codec needs a golden vector from the upstream Meshtastic C++ firmware. Record the upstream commit beside the fixture. A round-trip test alone passes when the encoder and decoder share a bug.
