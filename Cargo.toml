@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/wire",
-    "crates/data",
-    "crates/crypto",
-    "crates/router",
-    "crates/node",
-    "crates/driver",
+    "core/wire",
+    "core/data",
+    "core/crypto",
+    "core/router",
+    "core/node",
+    "shells/shared",
     "shells/sim",
     "shells/host",
 ]
