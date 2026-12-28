@@ -1,0 +1,13 @@
+[package]
+name = "mesh-driver"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesh-node = { path = "../node" }
+mesh-router = { path = "../router" }
+mesh-wire = { path = "../wire" }
+
+[lints]
+workspace = true

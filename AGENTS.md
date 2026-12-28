@@ -5,6 +5,7 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 ## Layout
 
 - `crates/*` is the core. Every crate here must build for `thumbv7em-none-eabihf`. Core crates never depend on a shell.
+- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node` <- `mesh-driver`. `mesh-router` never sees plaintext. `mesh-driver` is the only crate with `async fn`.
 - `shells/sim` and `shells/host` are host programs. Neither exists yet. Add each one to `members` in the root `Cargo.toml` in the PR that creates it, because cargo rejects a member path that does not exist.
 - `shells/rak4631` is the future nRF52840 firmware. The root `Cargo.toml` excludes it because it cannot build for the host. It needs its own `Cargo.lock` and `[lints]` table.
 
@@ -31,6 +32,8 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 | Core crates do not use `std` | The `thumbv7em-none-eabihf` check in `scripts/verify.sh` |
 | No `unsafe`, `panic!`, `todo!`, or `unimplemented!` | `[workspace.lints]` in `Cargo.toml` |
 | No `unwrap`, `expect`, or slice indexing outside tests | `[workspace.lints]` in `Cargo.toml`. `clippy.toml` exempts `#[test]` functions and `#[cfg(test)]` modules, but not plain helper functions in `tests/` |
+| No `#[allow]`. `#[expect(..., reason = "...")]` only on the item or expression, never `#![expect]` | clippy `allow_attributes` and `allow_attributes_without_reason`. Name each new `#[expect]` in the PR body |
+| No expect or allow on `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in core production code | Review. Refactor to `.get()`, a match, or `Result`. Test exemptions stay in `clippy.toml` only |
 | Every workspace crate declares `[lints]` | cargo's `missing_lints_inheritance` warning, which `CARGO_BUILD_WARNINGS=deny` makes an error |
 | Code is formatted and has no warnings | `cargo fmt --check` and `cargo clippy -- -D warnings` |
 | `Cargo.lock` matches the manifests | `--locked` in `scripts/verify.sh` |
