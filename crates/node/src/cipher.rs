@@ -47,6 +47,11 @@ impl PayloadBuf {
         self.buf.get(..usize::from(self.len)).unwrap_or(&[])
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let len = usize::from(self.len);
+        self.buf.get_mut(..len).unwrap_or(&mut [])
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -124,6 +129,73 @@ impl Cipher for NoopCipher {
         _payload: &mut PayloadBuf,
     ) -> Result<ChannelHash, SealError> {
         Ok(ChannelHash::new(0))
+    }
+}
+
+/// Channel PSK wrapping [`mesh_crypto::MeshtasticAesCtr`].
+pub struct ChannelCipher {
+    inner: mesh_crypto::MeshtasticAesCtr,
+    hash: ChannelHash,
+}
+
+impl ChannelCipher {
+    pub fn psk(name: &str, psk: &[u8]) -> Result<Self, mesh_crypto::PskError> {
+        let inner = mesh_crypto::MeshtasticAesCtr::new(psk)?;
+        let hash = mesh_crypto::channel_hash(name, inner.key().as_bytes());
+        Ok(Self { inner, hash })
+    }
+
+    pub fn hash(&self) -> ChannelHash {
+        self.hash
+    }
+}
+
+impl Cipher for ChannelCipher {
+    fn open(
+        &mut self,
+        header: &Header,
+        sealed: &[u8],
+        _sender: Option<&NodeRecord>,
+        plain: &mut PayloadBuf,
+        is_valid: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<KeySlot> {
+        use mesh_crypto::InPlaceCrypt;
+        use mesh_wire::PacketId;
+        plain.fill_from_slice(sealed).ok()?;
+        self.inner
+            .crypt_in_place(
+                PacketId::to_wire(header.id),
+                header.from.get(),
+                0,
+                plain.as_mut_slice(),
+            )
+            .ok()?;
+        if is_valid(plain.as_slice()) {
+            Some(KeySlot::Channel(0))
+        } else {
+            None
+        }
+    }
+
+    fn seal(
+        &mut self,
+        _key: KeySlot,
+        header: &Header,
+        _recipient: Option<&NodeRecord>,
+        salt: u32,
+        payload: &mut PayloadBuf,
+    ) -> Result<ChannelHash, SealError> {
+        use mesh_crypto::InPlaceCrypt;
+        use mesh_wire::PacketId;
+        self.inner
+            .crypt_in_place(
+                PacketId::to_wire(header.id),
+                header.from.get(),
+                salt,
+                payload.as_mut_slice(),
+            )
+            .map_err(|_| SealError::Key)?;
+        Ok(self.hash)
     }
 }
 

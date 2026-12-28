@@ -1,14 +1,23 @@
-//! Managed-flood router signature.
+//! Managed-flood router: history, TX queue, opaque seen, SNR backoff.
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod history;
+mod modem;
+mod queue;
 mod time;
 
-use core::marker::PhantomData;
 use core::num::NonZeroU8;
 
-use mesh_wire::Frame;
+use mesh_wire::{Frame, NodeNum};
 
+use history::{History, OpaqueSeen};
+use queue::{TxQueue, TxSlot};
+
+pub use modem::{
+    CLIENT_RELAY_OFFSET_SLOTS, CW_MAX, CW_MIN, SNR_MAP_MAX_DB, SNR_MAP_MIN_DB, UTIL_BINS,
+    UTIL_WINDOW_MS, cw_from_snr, cw_from_util_percent, map_i32, pow2_cw,
+};
 pub use time::{Instant, Snr};
 
 /// Floor for `Router` history. Below this, `Router::new` fails to compile.
@@ -73,87 +82,384 @@ pub struct Modem {
 }
 
 impl Modem {
-    /// LongFast SX126x. Slot time is 44 ms.
+    /// LongFast SX126x. Slot time is 44 ms (`cad_symbols = 4`).
     pub const LONG_FAST: Self = Self {
         spreading_factor: 11,
         bandwidth_hz: 250_000,
         coding_rate: 5,
         preamble_symbols: 8,
-        cad_symbols: 2,
+        cad_symbols: 4,
     };
+
+    /// `(max(2.25, cad+0.5))*Ts + 7.6 ms`, truncated. LongFast SX126x is 44.
+    pub fn slot_time_ms(&self) -> u32 {
+        let sf = u32::from(self.spreading_factor);
+        let Some(sym) = 1u32.checked_shl(sf) else {
+            return 44;
+        };
+        let bw = if self.bandwidth_hz == 0 {
+            1
+        } else {
+            self.bandwidth_hz
+        };
+        let cad = u32::from(self.cad_symbols);
+        let cad_quarters = cad.saturating_mul(4).saturating_add(2).max(9);
+        let num = u64::from(cad_quarters) * u64::from(sym) * 1_000_000;
+        let den = 4u64 * u64::from(bw);
+        let cad_usec = num.checked_div(den).unwrap_or(0);
+        let total_usec = cad_usec.saturating_add(7_600);
+        u32::try_from(total_usec / 1_000).unwrap_or(u32::MAX)
+    }
+
+    pub fn airtime_ms(&self, frame_len: usize) -> u32 {
+        let slot = self.slot_time_ms();
+        let chunks = u32::try_from(frame_len / 16).unwrap_or(u32::MAX);
+        slot.saturating_mul(2u32.saturating_add(chunks))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Receipt {
     Ignored,
     Heard,
+    Duplicate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
+#[derive(Clone, Copy)]
+struct AirSample {
+    at: u64,
+    ms: u32,
+}
+
 pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
-    _history: PhantomData<[u8; HISTORY]>,
+    self_num: NodeNum,
+    modem: Modem,
+    history: History<HISTORY>,
+    opaque: OpaqueSeen,
+    queue: TxQueue,
+    transmit_at: Option<Instant>,
+    air: [AirSample; UTIL_BINS],
+    air_head: usize,
 }
 
 impl<const HISTORY: usize> Router<HISTORY> {
-    pub const fn new() -> Self {
+    pub const fn new(self_num: NodeNum, modem: Modem) -> Self {
         const {
             assert!(HISTORY >= MIN_HISTORY, "HISTORY must be >= 100");
         }
         Self {
-            _history: PhantomData,
+            self_num,
+            modem,
+            history: History::new(),
+            opaque: OpaqueSeen::new(),
+            queue: TxQueue::new(),
+            transmit_at: None,
+            air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
+            air_head: 0,
         }
+    }
+
+    pub fn self_num(&self) -> NodeNum {
+        self.self_num
+    }
+
+    pub fn modem(&self) -> Modem {
+        self.modem
     }
 
     pub fn hear(
         &mut self,
-        _now: Instant,
-        _frame: &Frame,
-        _snr: Snr,
-        _class: TxClass,
-        _rng: &mut impl Rng,
+        now: Instant,
+        frame: &Frame,
+        snr: Snr,
+        class: TxClass,
+        rng: &mut impl Rng,
     ) -> Receipt {
-        Receipt::Ignored
+        self.reroll_front(now, rng);
+        let Ok(header) = frame.header() else {
+            return Receipt::Ignored;
+        };
+        let Some(id) = header.id else {
+            return Receipt::Ignored;
+        };
+        if header.to.is_no_lora() {
+            return Receipt::Ignored;
+        }
+        if header.from == self.self_num {
+            return Receipt::Ignored;
+        }
+        let from = header.from.get();
+        let pid = id.get();
+        let hop = header.hop_limit.as_u8();
+        let originator_retry =
+            header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
+
+        if let Some(prev) = self.history.find(from, pid) {
+            if hop > prev.hop {
+                self.history.record(from, pid, hop);
+                let mut relayed = *frame;
+                let replaced = match relayed.relay_mutate(self.self_num.relay_byte(), None) {
+                    Some(hops) => {
+                        self.queue
+                            .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
+                    }
+                    None => false,
+                };
+                if !replaced {
+                    self.enqueue_relay(now, frame, snr, class, false, rng);
+                }
+            } else if originator_retry && !self.queue.contains(from, pid) {
+                self.enqueue_relay(now, frame, snr, class, false, rng);
+            } else if !originator_retry {
+                let _ = self.queue.note_dupe(from, pid);
+                if self.queue.is_empty() {
+                    self.transmit_at = None;
+                }
+            }
+            return Receipt::Duplicate;
+        }
+
+        self.history.record(from, pid, hop);
+        self.enqueue_relay(now, frame, snr, class, false, rng);
+        Receipt::Heard
     }
 
-    pub fn hear_opaque(&mut self, _now: Instant, _frame: &Frame, _snr: Snr, _rng: &mut impl Rng) {}
+    pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
+        self.reroll_front(now, rng);
+        let Ok(header) = frame.header() else {
+            return;
+        };
+        let Some(id) = header.id else {
+            return;
+        };
+        if header.to.is_no_lora() || header.from == self.self_num {
+            return;
+        }
+        let from = header.from.get();
+        let pid = id.get();
+        let originator_retry =
+            header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
+        if self.opaque.contains(from, pid) && !originator_retry {
+            return;
+        }
+        if !self.opaque.contains(from, pid) {
+            self.opaque.record(from, pid);
+        }
+        self.enqueue_relay(now, frame, snr, TxClass::once(Priority::DEFAULT), true, rng);
+    }
 
     pub fn originate(
         &mut self,
-        _now: Instant,
-        _frame: Frame,
-        _priority: Priority,
-        _rng: &mut impl Rng,
+        now: Instant,
+        frame: Frame,
+        priority: Priority,
+        rng: &mut impl Rng,
     ) -> Result<(), QueueFull> {
+        let Ok(header) = frame.header() else {
+            return Err(QueueFull);
+        };
+        if let Some(id) = header.id {
+            self.history
+                .record(header.from.get(), id.get(), header.hop_limit.as_u8());
+        }
+        let had_front = self.queue.best_waiting().is_some();
+        let slot = TxSlot {
+            frame,
+            from: header.from.get(),
+            id: header.id.map(mesh_wire::PacketId::get).unwrap_or(0),
+            hop_limit: header.hop_limit.as_u8(),
+            priority,
+            cancel_after: 1,
+            heard: 0,
+            is_relay: false,
+            never_cancel: true,
+            snr: Snr::from_db(0),
+            seq: 0,
+            on_air: false,
+        };
+        self.queue.push(slot).map_err(|()| QueueFull)?;
+        if !had_front {
+            let delay = self.local_delay(now, rng);
+            self.transmit_at = Some(now.saturating_add_millis(delay));
+        }
         Ok(())
     }
 
-    pub fn transmit_due(&mut self, _now: Instant) -> Option<&Frame> {
-        None
+    pub fn transmit_due(&mut self, now: Instant) -> Option<&Frame> {
+        let at = self.transmit_at?;
+        self.queue.take_due(now, at)
     }
 
-    pub fn transmit_done(&mut self, _now: Instant, _rng: &mut impl Rng) {}
+    pub fn transmit_done(&mut self, now: Instant, rng: &mut impl Rng) {
+        if let Some(done) = self.queue.finish_on_air() {
+            self.channel_was_used(now, done.frame.len(), rng);
+        }
+        self.schedule_front(now, rng);
+    }
 
-    pub fn channel_busy(&mut self, _now: Instant, _rng: &mut impl Rng) {}
+    pub fn channel_busy(&mut self, now: Instant, rng: &mut impl Rng) {
+        let _ = self.queue.cancel_on_air();
+        self.reroll_front(now, rng);
+    }
 
-    pub fn channel_was_used(&mut self, _now: Instant, _len: usize, _rng: &mut impl Rng) {}
+    pub fn channel_was_used(&mut self, now: Instant, len: usize, _rng: &mut impl Rng) {
+        let ms = self.modem.airtime_ms(len);
+        if let Some(slot) = self.air.get_mut(self.air_head) {
+            *slot = AirSample {
+                at: now.as_millis(),
+                ms,
+            };
+        }
+        self.air_head = match self.air_head.checked_add(1) {
+            Some(h) if h < UTIL_BINS => h,
+            _ => 0,
+        };
+    }
 
     pub fn next_wake(&self) -> Option<Instant> {
-        None
+        if self.queue.on_air() {
+            return None;
+        }
+        self.transmit_at
+            .filter(|_| self.queue.best_waiting().is_some())
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn enqueue_relay(
+        &mut self,
+        now: Instant,
+        frame: &Frame,
+        snr: Snr,
+        class: TxClass,
+        never_cancel: bool,
+        rng: &mut impl Rng,
+    ) {
+        let Ok(header) = frame.header() else {
+            return;
+        };
+        if header.hop_limit.as_u8() == 0 {
+            return;
+        }
+        if header.to.as_u32() == self.self_num.get() {
+            return;
+        }
+        if header.to.is_no_lora() {
+            return;
+        }
+        let Some(id) = header.id else {
+            return;
+        };
+        if self.queue.contains(header.from.get(), id.get()) {
+            return;
+        }
+        let mut relayed = *frame;
+        if relayed
+            .relay_mutate(self.self_num.relay_byte(), None)
+            .is_none()
+        {
+            return;
+        }
+        let hop = relayed.header().map(|h| h.hop_limit.as_u8()).unwrap_or(0);
+        let had_front = self.queue.best_waiting().is_some();
+        let slot = TxSlot {
+            frame: relayed,
+            from: header.from.get(),
+            id: id.get(),
+            hop_limit: hop,
+            priority: class.priority,
+            cancel_after: class.cancel_after.get(),
+            heard: 0,
+            is_relay: true,
+            never_cancel,
+            snr,
+            seq: 0,
+            on_air: false,
+        };
+        if self.queue.push(slot).is_err() {
+            return;
+        }
+        if !had_front {
+            let delay = self.relay_delay(snr, rng);
+            self.transmit_at = Some(now.saturating_add_millis(delay));
+        }
+    }
+
+    fn local_delay(&self, now: Instant, rng: &mut impl Rng) -> u64 {
+        let cw = cw_from_util_percent(self.util_percent(now));
+        let slots = modem::random_below(rng, pow2_cw(cw));
+        u64::from(slots) * u64::from(self.modem.slot_time_ms())
+    }
+
+    fn relay_delay(&self, snr: Snr, rng: &mut impl Rng) -> u64 {
+        let cw = cw_from_snr(snr);
+        let extra = modem::random_below(rng, pow2_cw(cw));
+        u64::from(CLIENT_RELAY_OFFSET_SLOTS.saturating_add(extra))
+            * u64::from(self.modem.slot_time_ms())
+    }
+
+    fn reroll_front(&mut self, now: Instant, rng: &mut impl Rng) {
+        if self.queue.on_air() {
+            return;
+        }
+        let Some(front) = self.queue.best_waiting() else {
+            self.transmit_at = None;
+            return;
+        };
+        let delay = if front.is_relay {
+            self.relay_delay(front.snr, rng)
+        } else {
+            self.local_delay(now, rng)
+        };
+        self.transmit_at = Some(now.saturating_add_millis(delay));
+    }
+
+    fn schedule_front(&mut self, now: Instant, rng: &mut impl Rng) {
+        if self.queue.on_air() {
+            return;
+        }
+        let Some(front) = self.queue.best_waiting() else {
+            self.transmit_at = None;
+            return;
+        };
+        let delay = if front.is_relay {
+            self.relay_delay(front.snr, rng)
+        } else {
+            self.local_delay(now, rng)
+        };
+        self.transmit_at = Some(now.saturating_add_millis(delay));
+    }
+
+    fn util_percent(&self, now: Instant) -> u8 {
+        let now_ms = now.as_millis();
+        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
+        let mut used: u64 = 0;
+        for sample in self.air.iter() {
+            if sample.ms == 0 || sample.at < start {
+                continue;
+            }
+            used = used.saturating_add(u64::from(sample.ms));
+        }
+        let pct = used.saturating_mul(100) / UTIL_WINDOW_MS;
+        u8::try_from(pct.min(100)).unwrap_or(100)
     }
 }
 
 impl<const HISTORY: usize> Default for Router<HISTORY> {
     fn default() -> Self {
-        Self::new()
+        Self::new(NodeNum::ONE, Modem::LONG_FAST)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_wire::{ChannelHash, Destination, Header, Hops, NodeNum, PacketId};
+    use mesh_wire::{ChannelHash, Destination, Header, Hops, PacketId, RelayByte};
 
     struct Seq(u32);
 
@@ -165,20 +471,38 @@ mod tests {
         }
     }
 
-    fn frame() -> Frame {
+    fn node(n: u32) -> NodeNum {
+        NodeNum::new(n).expect("node")
+    }
+
+    fn frame_from(from: u32, id: u32, hop: u8) -> Frame {
+        frame_hops(from, id, hop, hop, None)
+    }
+
+    fn frame_hops(
+        from: u32,
+        id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        relay_node: Option<RelayByte>,
+    ) -> Frame {
         let header = Header {
             to: Destination::BROADCAST,
-            from: NodeNum::new(2).expect("node"),
-            id: PacketId::new(1),
-            hop_limit: Hops::DEFAULT,
-            hop_start: Hops::DEFAULT,
+            from: node(from),
+            id: PacketId::new(id),
+            hop_limit: Hops::new(hop_limit).expect("hop_limit"),
+            hop_start: Hops::new(hop_start).expect("hop_start"),
             want_ack: false,
             via_mqtt: false,
             channel: ChannelHash::new(8),
             next_hop: None,
-            relay_node: None,
+            relay_node,
         };
         Frame::new(&header, b"x").expect("frame")
+    }
+
+    fn router() -> Router<DEFAULT_HISTORY> {
+        Router::new(node(1), Modem::LONG_FAST)
     }
 
     #[test]
@@ -200,6 +524,15 @@ mod tests {
     }
 
     #[test]
+    fn snr_window_matches_unclamped_c_map() {
+        assert_eq!(Snr::from_db(-20).window(), 3);
+        assert_eq!(Snr::from_db(10).window(), 8);
+        assert_eq!(Snr::from_db(0).window(), 6);
+        assert_eq!(Snr::from_db(-32).window(), 1);
+        assert_eq!(Snr::from_db(40).window(), 11);
+    }
+
+    #[test]
     fn priority_constants_match_upstream() {
         assert_eq!(Priority::DEFAULT.as_u8(), 64);
         assert_eq!(Priority::RELIABLE.as_u8(), 70);
@@ -218,33 +551,213 @@ mod tests {
     }
 
     #[test]
-    fn long_fast_modem_fields_are_set() {
+    fn long_fast_modem_fields_and_slot_time() {
         let m = Modem::LONG_FAST;
         assert_eq!(m.spreading_factor, 11);
         assert_eq!(m.bandwidth_hz, 250_000);
         assert_eq!(m.coding_rate, 5);
+        assert_eq!(m.cad_symbols, 4);
+        assert_eq!(m.slot_time_ms(), 44);
     }
 
     #[test]
-    fn router_default_history_constructs_and_stubs() {
-        let mut router = Router::<DEFAULT_HISTORY>::new();
+    fn hear_enqueues_relay_and_decrements_hops() {
+        let mut r = router();
         let mut rng = Seq(1);
-        let now = Instant::from_millis(0);
-        let f = frame();
+        let f = frame_from(2, 7, 3);
         assert_eq!(
-            router.hear(now, &f, Snr::from_db(0), TxClass::text(), &mut rng),
+            r.hear(
+                Instant::from_millis(0),
+                &f,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 1);
+        let due_at = r.next_wake().expect("wake");
+        let tx = r.transmit_due(due_at).expect("due");
+        let h = tx.header().expect("header");
+        assert_eq!(h.hop_limit.as_u8(), 2);
+        assert_eq!(h.hop_start.as_u8(), 3);
+        assert_eq!(h.from, node(2));
+        assert_eq!(h.relay_node, Some(node(1).relay_byte()));
+        assert_eq!(tx.payload(), b"x");
+    }
+
+    #[test]
+    fn higher_hop_copy_replaces_queued_relay_after_mutate() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let now = Instant::ZERO;
+        let first = frame_hops(2, 11, 2, 3, RelayByte::from_wire(0xAA));
+        assert_eq!(
+            r.hear(now, &first, Snr::from_db(-10), TxClass::text(), &mut rng),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 1);
+        let later = frame_hops(2, 11, 3, 3, None);
+        assert_eq!(
+            r.hear(now, &later, Snr::from_db(-4), TxClass::text(), &mut rng),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 1);
+        let due_at = r.next_wake().expect("wake");
+        let tx = r.transmit_due(due_at).expect("due");
+        let h = tx.header().expect("header");
+        assert_eq!(h.hop_limit.as_u8(), 2);
+        assert_eq!(h.hop_start.as_u8(), 3);
+        assert_eq!(h.from, node(2));
+        assert_eq!(h.relay_node, Some(node(1).relay_byte()));
+        assert_eq!(tx.payload(), b"x");
+    }
+
+    #[test]
+    fn hop_limit_zero_is_not_relayed() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 1, 0);
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &f,
+                Snr::from_db(0),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 0);
+        assert!(r.next_wake().is_none());
+    }
+
+    #[test]
+    fn duplicate_id_zero_never_records() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: node(2),
+            id: None,
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        };
+        let f = Frame::new(&header, b"x").expect("frame");
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &f,
+                Snr::from_db(0),
+                TxClass::text(),
+                &mut rng
+            ),
             Receipt::Ignored
         );
-        router.hear_opaque(now, &f, Snr::from_db(0), &mut rng);
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn text_survives_one_dupe_then_cancels() {
+        let mut r = router();
+        let mut rng = Seq(3);
+        let f = frame_from(2, 9, 3);
+        let now = Instant::ZERO;
         assert_eq!(
-            router.originate(now, f, Priority::DEFAULT, &mut rng),
+            r.hear(now, &f, Snr::from_db(-5), TxClass::text(), &mut rng),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 1);
+        let mut relay = f;
+        let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
+        assert_eq!(
+            r.hear(now, &relay, Snr::from_db(0), TxClass::text(), &mut rng),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 1);
+        let mut relay2 = f;
+        let _ = relay2.relay_mutate(RelayByte::from_wire(0xBB).expect("r"), None);
+        assert_eq!(
+            r.hear(now, &relay2, Snr::from_db(0), TxClass::text(), &mut rng),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn once_cancels_on_first_dupe() {
+        let mut r = router();
+        let mut rng = Seq(3);
+        let f = frame_from(2, 9, 3);
+        let class = TxClass::once(Priority::DEFAULT);
+        assert_eq!(
+            r.hear(Instant::ZERO, &f, Snr::from_db(-5), class, &mut rng),
+            Receipt::Heard
+        );
+        let mut relay = f;
+        let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
+        assert_eq!(
+            r.hear(Instant::ZERO, &relay, Snr::from_db(0), class, &mut rng),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn opaque_does_not_cancel() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 4, 3);
+        r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+        assert_eq!(r.queued(), 1);
+        let mut relay = f;
+        let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
+        r.hear_opaque(Instant::ZERO, &relay, Snr::from_db(0), &mut rng);
+        assert_eq!(r.queued(), 1);
+    }
+
+    #[test]
+    fn originate_records_and_schedules() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(1, 3, 3);
+        assert_eq!(
+            r.originate(Instant::ZERO, f, Priority::DEFAULT, &mut rng),
             Ok(())
         );
-        assert!(router.transmit_due(now).is_none());
-        router.transmit_done(now, &mut rng);
-        router.channel_busy(now, &mut rng);
-        router.channel_was_used(now, 16, &mut rng);
-        assert!(router.next_wake().is_none());
+        assert!(r.next_wake().is_some());
+        assert_eq!(r.queued(), 1);
+    }
+
+    #[test]
+    fn queue_full_is_reported() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        for i in 1..=TX_QUEUE {
+            let f = frame_from(1, u32::try_from(i).expect("id"), 3);
+            assert_eq!(
+                r.originate(Instant::ZERO, f, Priority::DEFAULT, &mut rng),
+                Ok(())
+            );
+        }
+        let f = frame_from(1, 99, 3);
+        assert_eq!(
+            r.originate(Instant::ZERO, f, Priority::DEFAULT, &mut rng),
+            Err(QueueFull)
+        );
+    }
+
+    #[test]
+    fn relay_delay_uses_sixteen_slot_offset() {
+        let r = router();
+        let mut rng = Seq(0);
+        let delay = r.relay_delay(Snr::from_db(-20), &mut rng);
+        assert_eq!(delay, u64::from(CLIENT_RELAY_OFFSET_SLOTS) * 44);
     }
 
     #[test]
@@ -255,5 +768,35 @@ mod tests {
         let mut rng = Seq(9);
         assert_eq!(draw(&mut rng), 9);
         assert_eq!(draw(&mut rng), 10);
+    }
+
+    #[test]
+    fn to_us_is_not_relayed() {
+        let mut r = Router::<DEFAULT_HISTORY>::new(node(5), Modem::LONG_FAST);
+        let mut rng = Seq(1);
+        let header = Header {
+            to: Destination::from(node(5)),
+            from: node(2),
+            id: PacketId::new(1),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        };
+        let f = Frame::new(&header, b"x").expect("frame");
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &f,
+                Snr::from_db(0),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        assert_eq!(r.queued(), 0);
     }
 }

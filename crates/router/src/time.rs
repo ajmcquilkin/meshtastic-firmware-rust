@@ -34,4 +34,10 @@ impl Snr {
     pub const fn quarter_db(self) -> i8 {
         self.0
     }
+
+    /// Unclamped C `map(snr_db, -20, 10, 3, 8)`.
+    pub const fn window(self) -> i32 {
+        let db = (self.0 as i32) / 4;
+        crate::modem::map_i32(db, -20, 10, 3, 8)
+    }
 }
