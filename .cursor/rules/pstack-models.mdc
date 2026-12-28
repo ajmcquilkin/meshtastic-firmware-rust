@@ -3,16 +3,16 @@ description: pstack per-role model choices (overrides skill defaults)
 alwaysApply: true
 ---
 # pstack model configuration for meshtastic-firmware-rust.
-# Cloud workers using CreateAgent map effort via model_options (e.g. model: "grok-4.6", model_options: {"effort": "high"} or model: "gemini-4-neon", model_options: {"reasoning_effort": "medium"}).
-# Note: grok-4.5 is not listed in CreateAgent on this VM; using grok-4.6 (effort: high) as the closest available Grok implementer (grok-4.7 is also available).
+# 100% first-party models (grok-4.6, speed: default) across all roles. Never use xhigh or fast mode. Always ask Adam explicitly before using any third-party model.
+# Cloud workers using CreateAgent map effort via model_options (e.g. model: "grok-4.6", model_options: {"effort": "high", "speed": "default"}).
 # defaults: 3
-# budget: cost-conscious
-feature, refactoring: grok-4.6 (effort: high)
-bug-fix: grok-4.6 (effort: high)
-perf-issue: grok-4.6 (effort: high)
-hillclimb: grok-4.6 (effort: high)
-judgment and prose: gemini-4-neon (reasoning_effort: medium)
-arena runners: grok-4.6 (effort: high), gemini-4-neon (reasoning_effort: medium)
-arena cross-judge pool: gemini-4-neon (reasoning_effort: medium), grok-4.6 (effort: high)
-swarm workers: gemini-4-neon (reasoning_effort: medium)
-interrogate reviewers: grok-4.6 (effort: high), gemini-4-neon (reasoning_effort: medium)
+# budget: first-party-only
+feature, refactoring: grok-4.6 (effort: high, speed: default)
+bug-fix: grok-4.6 (effort: high, speed: default)
+perf-issue: grok-4.6 (effort: high, speed: default)
+hillclimb: grok-4.6 (effort: high, speed: default)
+judgment and prose: grok-4.6 (effort: low, speed: default)
+swarm workers: grok-4.6 (effort: low, speed: default)
+arena runners: grok-4.6 (effort: high, speed: default)
+arena cross-judge pool: grok-4.6 (effort: low, speed: default)
+interrogate reviewers: grok-4.6 (effort: high, speed: default)
