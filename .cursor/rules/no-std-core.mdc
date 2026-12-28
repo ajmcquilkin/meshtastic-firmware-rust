@@ -1,9 +1,9 @@
 ---
 description: Core crate rules that the compiler and clippy cannot check
-globs: core/**
+globs: core/**,shells/shared/**
 alwaysApply: false
 ---
-- Core code takes events and returns effects. A shell does the I/O.
+- Core code takes events and returns effects. A shell does the I/O. `shells/shared` is the async pump and traits, not protocol logic.
 - Read time from the `Clock` trait and randomness from the `Rng` trait. The same events, clock readings, and seed must produce the same effects.
 - Give every queue, table, and buffer a `heapless` type and a named capacity constant. Decide what happens when it is full (drop, evict, or return an error), and test that case.
 - Do not add `extern crate alloc`. It compiles for `thumbv7em-none-eabihf`, so `scripts/verify.sh` does not catch it.
@@ -12,4 +12,4 @@ alwaysApply: false
 - Do not expect or allow `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in `#![no_std]` production code. `scripts/verify.sh` forbids those lints with `-F` on `--lib --bins`, so `#[expect]` cannot suppress them. Refactor to `.get()`, a match, or `Result`. Test exemptions live only in `clippy.toml`.
 - If a generated-code crate (for example micropb output) needs `#[allow(...)]`, put it in its own crate. Do not weaken the core crates' `-F` clippy gate.
 - Name every new production `#[expect]` in the PR body.
-- `core/` never depends on `shells/` or any other path outside `core/` plus approved `#![no_std]` crates (`aes`, `ctr`, `zeroize`).
+- `core/` never depends on `shells/` or any other path outside `core/` plus approved `#![no_std]` crates (`aes`, `cipher`, `ctr`, `zeroize`).

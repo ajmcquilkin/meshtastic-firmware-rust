@@ -4,15 +4,16 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 
 ## Layout
 
-- `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. Core never depends on a shell, never uses `async fn`, and never does I/O.
-- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext.
-- `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), and `contract` trait invariants. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
-- `shells/sim` is the host discrete-event multi-node simulator. `shells/host` is the async UDP shell (`mesh-host`): unicast peers and multicast `224.0.0.69:4403`. Each shell uses matching per-interface modules (`radio.rs`, `clock.rs`, `rng.rs`, `node_store.rs`, `client.rs`).
+- `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. Core never depends on a shell, never uses `async`, and never does I/O. `scripts/verify.sh` discovers crates via `core/*/Cargo.toml` (no hardcoded package list).
+- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext (`mesh-data` / `mesh-crypto`). `mesh-wire` and `mesh-data` have no workspace deps.
+- `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), and `contract` trait invariants. Never name this `driver`. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
+- `shells/sim` and `shells/host` use matching per-interface modules: `radio.rs`, `clock.rs`, `rng.rs`, `node_store.rs`, `client.rs`. Sim is the discrete-event multi-node host. Host (`mesh-host`) is async UDP: unicast peers and multicast `224.0.0.69:4403`.
+- Contract tests: invariants relied on by `core/node` or `shells/shared` live in `shells/shared/src/contract.rs`. Transport/chip-specific invariants stay in that shell's tests.
 - `shells/rak4631` is the future nRF52840 firmware. The root `Cargo.toml` excludes it because it cannot build for the host. It needs its own `Cargo.lock` and `[lints]` table.
 
 ## Verify
 
-Run `./scripts/verify.sh` before you push. CI runs the same script on every PR. The first cargo command on a new VM installs the toolchain that `rust-toolchain.toml` pins.
+Run `./scripts/verify.sh` before you push. CI runs the same script on every PR, plus the PR-body `#[expect(` check and a soft commit-identity warning. The first cargo command on a new VM installs the toolchain that `rust-toolchain.toml` pins.
 
 ## Cloud VM notes
 
@@ -30,12 +31,18 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 
 | Rule | Enforced by |
 |---|---|
-| Core crates do not use `std` | The `thumbv7em-none-eabihf` check in `scripts/verify.sh` |
-| No `unsafe`, `panic!`, `todo!`, or `unimplemented!` in production | `scripts/verify.sh` production clippy (`--lib --bins`) uses `-F`, so these cannot be `#[expect]`ed |
-| No `unwrap`, `expect`, or slice indexing outside tests | Production clippy `-F`. `clippy.toml` exempts `#[test]` / `#[cfg(test)]` on the `--tests` pass, but not plain helpers in `tests/` |
-| No `#[allow]`. `#[expect(..., reason = "...")]` only on the item or expression, never `#![expect]` | Production `-F clippy::allow_attributes` and `-D clippy::allow_attributes_without_reason`. Name each new `#[expect]` in the PR body |
-| No expect or allow on `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in core production code | Production `-F` in `scripts/verify.sh`. Refactor to `.get()`, a match, or `Result`. Test exemptions stay in `clippy.toml` only. If generated code needs `#[allow]`, isolate it in its own crate; do not weaken the core `-F` gate |
-| Every workspace crate declares `[lints]` | cargo's `missing_lints_inheritance` warning, which `CARGO_BUILD_WARNINGS=deny` makes an error |
-| Code is formatted and has no warnings | `cargo fmt --check` and the two clippy passes in `scripts/verify.sh` |
-| `Cargo.lock` matches the manifests | `--locked` in `scripts/verify.sh` |
-| Core crates do no I/O, use bounded memory, and prove wire changes with golden vectors | Review only, guided by `.cursor/rules/no-std-core.mdc` |
+| Every `core/*` crate + `shells/shared` builds host and `thumbv7em-none-eabihf` with `--no-default-features` | `scripts/verify.sh` glob over `core/*/Cargo.toml` + `shells/shared` |
+| Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` via `scripts/verify.sh` |
+| `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize`; never `shells/*` | `scripts/source_gates.py` `cargo metadata` DAG |
+| `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` / `mesh-data` have no workspace deps | same DAG check |
+| No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` |
+| No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs` | `scripts/source_gates.py` |
+| No `unsafe`, `panic!`, `todo!`, `unimplemented!`, `unwrap`, `expect`, or slice indexing in production | `scripts/verify.sh` production clippy (`--lib --bins`) uses `-F` (`unsafe_code`, `clippy::allow_attributes`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`) plus `-D clippy::allow_attributes_without_reason -D warnings`. Tests use `--tests -D warnings`; `clippy.toml` exempts `#[test]` / `#[cfg(test)]` only |
+| No `#[allow]`. `#[expect(..., reason = "...")]` only on the item or expression, never `#![expect]` | production `-F clippy::allow_attributes`. Generated crates that expand `#[allow]` (e.g. micropb) stay isolated; do not weaken core's `-F` gate |
+| New production `#[expect(` named in the PR body | `.github/workflows/ci.yml` + `scripts/pr_expect.py` on `core/` `shells/` `src/` |
+| Commit author/committer is Adam's GitHub noreply; no `Co-authored-by: Cursor` | `ci.yml` `::warning::` only, always exits 0 |
+| Every workspace crate declares `[lints]` | cargo `missing_lints_inheritance`, `CARGO_BUILD_WARNINGS=deny` |
+| Formatted, no warnings, lockfile matches | `cargo fmt --check`, the two clippy passes, `--locked` |
+| No narration comments; comments only for C++/silicon/timing we cannot change | `REVIEW.md`; run `/no-comments` before a PR |
+| Core stays sans-IO, bounded, golden vectors for wire/crypto/codec | `REVIEW.md` and `.cursor/rules/no-std-core.mdc` |
+| Shared vs shell-specific contract tests | `REVIEW.md`; `shells/shared/src/contract.rs` |

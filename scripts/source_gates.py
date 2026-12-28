@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Hard source gates for core/ and shells/. Invoked by scripts/verify.sh."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+THIRD_PARTY_ALLOWLIST = frozenset({"aes", "cipher", "ctr", "zeroize"})
+TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
+ASYNC_RE = re.compile(r"\basync\s+(fn|move\b|\{)")
+CRATE_EXPECT_RE = re.compile(r"#!\[expect\(")
+PACKAGE_NAME_RE = re.compile(r"^name\s*=\s*\"([^\"]+)\"", re.M)
+
+
+def fail(msg: str) -> None:
+    print(f"source_gates: {msg}", file=sys.stderr)
+
+
+def package_name(manifest: Path) -> str:
+    text = manifest.read_text(encoding="utf-8")
+    match = PACKAGE_NAME_RE.search(text)
+    if match is None:
+        raise SystemExit(f"source_gates: no package name in {manifest}")
+    return match.group(1)
+
+
+def list_thumb_packages() -> list[str]:
+    manifests = sorted(ROOT.glob("core/*/Cargo.toml"))
+    if not manifests:
+        raise SystemExit("source_gates: no core/*/Cargo.toml")
+    shared = ROOT / "shells" / "shared" / "Cargo.toml"
+    if not shared.is_file():
+        raise SystemExit("source_gates: missing shells/shared/Cargo.toml")
+    return [package_name(path) for path in [*manifests, shared]]
+
+
+def rust_files(*roots: Path) -> list[Path]:
+    files: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            files.extend(sorted(root.rglob("*.rs")))
+    return files
+
+
+def scan_rust(src: str) -> tuple[str, list[tuple[int, str]]]:
+    """Return (code_with_comments_stripped, list of (line, comment_text))."""
+    n = len(src)
+    i = 0
+    line = 1
+    code: list[str] = []
+    comments: list[tuple[int, str]] = []
+
+    def peek(offset: int = 0) -> str:
+        j = i + offset
+        return src[j] if j < n else ""
+
+    def starts_raw() -> int | None:
+        j = i
+        if peek() == "b":
+            j += 1
+        if j < n and src[j] == "r":
+            j += 1
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                return hashes
+        return None
+
+    def is_lifetime() -> bool:
+        if peek() != "'":
+            return False
+        j = i + 1
+        if j >= n:
+            return False
+        if src[j] == "'":
+            return False
+        if src[j] == "\\":
+            return False
+        if src[j].isalpha() or src[j] == "_":
+            k = j + 1
+            while k < n and (src[k].isalnum() or src[k] == "_"):
+                k += 1
+            if k < n and src[k] == "'" and k == j + 1:
+                return False
+            return True
+        return False
+
+    while i < n:
+        ch = src[i]
+        raw_hashes = starts_raw()
+        if raw_hashes is not None:
+            if peek() == "b":
+                i += 1
+            i += 1
+            i += raw_hashes
+            i += 1
+            closer = '"' + ("#" * raw_hashes)
+            end = src.find(closer, i)
+            if end < 0:
+                code.append(" " * (n - i))
+                break
+            span = src[i:end]
+            code.append(re.sub(r"[^\n]", " ", span))
+            line += span.count("\n")
+            i = end + len(closer)
+            continue
+        if ch in "b" and peek(1) == '"':
+            i += 1
+            ch = src[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if src[i] == "\n":
+                    code.append("\n")
+                    line += 1
+                    i += 1
+                    continue
+                if src[i] == "\\":
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'" and not is_lifetime():
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                    continue
+                if src[i] == "'":
+                    i += 1
+                    break
+                if src[i] == "\n":
+                    break
+                i += 1
+            continue
+        if ch == "/" and peek(1) == "/":
+            start_line = line
+            end = src.find("\n", i)
+            if end < 0:
+                comments.append((start_line, src[i:]))
+                break
+            comments.append((start_line, src[i:end]))
+            code.append("\n")
+            line += 1
+            i = end + 1
+            continue
+        if ch == "/" and peek(1) == "*":
+            start_line = line
+            i += 2
+            depth = 1
+            body = ["/*"]
+            while i < n and depth:
+                if src[i] == "/" and peek(1) == "*":
+                    body.append("/*")
+                    depth += 1
+                    i += 2
+                    continue
+                if src[i] == "*" and peek(1) == "/":
+                    body.append("*/")
+                    depth -= 1
+                    i += 2
+                    continue
+                if src[i] == "\n":
+                    body.append("\n")
+                    code.append("\n")
+                    line += 1
+                else:
+                    body.append(src[i])
+                i += 1
+            comments.append((start_line, "".join(body)))
+            continue
+        if ch == "\n":
+            code.append("\n")
+            line += 1
+        else:
+            code.append(ch)
+        i += 1
+    return "".join(code), comments
+
+
+def check_async(files: list[Path]) -> int:
+    errors = 0
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        code, _ = scan_rust(text)
+        for match in ASYNC_RE.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            fail(f"{rel}:{line}: async is forbidden in core/")
+            errors += 1
+    return errors
+
+
+def check_crate_expect(files: list[Path]) -> int:
+    errors = 0
+    for path in files:
+        rel = path.relative_to(ROOT)
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if CRATE_EXPECT_RE.search(line):
+                fail(f"{rel}:{lineno}: crate-level #![expect( is forbidden")
+                errors += 1
+    return errors
+
+
+def check_todo_comments(files: list[Path]) -> int:
+    errors = 0
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        _, comments = scan_rust(text)
+        for start_line, comment in comments:
+            for offset, line in enumerate(comment.splitlines()):
+                match = TODO_RE.search(line)
+                if match:
+                    fail(
+                        f"{rel}:{start_line + offset}: "
+                        f"{match.group(1)} comments are forbidden"
+                    )
+                    errors += 1
+    return errors
+
+
+def is_normal_dep(dep: dict) -> bool:
+    return dep.get("kind") in (None, "normal")
+
+
+def check_dag() -> int:
+    meta = json.loads(
+        subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--locked",
+                "--manifest-path",
+                str(ROOT / "Cargo.toml"),
+            ],
+            cwd=ROOT,
+            text=True,
+        )
+    )
+    root = Path(meta["workspace_root"]).resolve()
+    workspace_ids = set(meta["workspace_members"])
+    by_name: dict[str, dict] = {}
+    core_pkgs: list[dict] = []
+    for pkg in meta["packages"]:
+        if pkg["id"] not in workspace_ids:
+            continue
+        by_name[pkg["name"]] = pkg
+        rel = Path(pkg["manifest_path"]).resolve().relative_to(root)
+        if rel.parts[:1] == ("core",):
+            core_pkgs.append(pkg)
+
+    if not core_pkgs:
+        fail("no workspace packages under core/")
+        return 1
+
+    errors = 0
+    for pkg in core_pkgs:
+        name = pkg["name"]
+        manifest_dir = Path(pkg["manifest_path"]).resolve().parent
+        workspace_deps: list[str] = []
+        for dep in pkg["dependencies"]:
+            if not is_normal_dep(dep):
+                continue
+            dep_name = dep["name"]
+            raw_path = dep.get("path")
+            if raw_path:
+                resolved = Path(raw_path)
+                if not resolved.is_absolute():
+                    resolved = (manifest_dir / raw_path).resolve()
+                try:
+                    rel = resolved.relative_to(root)
+                except ValueError:
+                    fail(f"{name}: path dep {dep_name} escapes the workspace ({resolved})")
+                    errors += 1
+                    continue
+                if rel.parts[:1] == ("shells",):
+                    fail(f"{name}: core crate must not depend on shells/* ({dep_name})")
+                    errors += 1
+                    continue
+                if rel.parts[:1] != ("core",):
+                    fail(f"{name}: path dep {dep_name} is not under core/ ({rel})")
+                    errors += 1
+                    continue
+                workspace_deps.append(dep_name)
+                continue
+            if dep_name in by_name:
+                other = Path(by_name[dep_name]["manifest_path"]).resolve().relative_to(root)
+                if other.parts[:1] == ("shells",):
+                    fail(f"{name}: core crate must not depend on shells/* ({dep_name})")
+                    errors += 1
+                    continue
+                if other.parts[:1] == ("core",):
+                    workspace_deps.append(dep_name)
+                    continue
+                fail(f"{name}: workspace dep {dep_name} is outside core/ ({other})")
+                errors += 1
+                continue
+            if dep_name not in THIRD_PARTY_ALLOWLIST:
+                fail(
+                    f"{name}: third-party dep {dep_name} is not in the no_std allowlist "
+                    f"({sorted(THIRD_PARTY_ALLOWLIST)})"
+                )
+                errors += 1
+
+        if name == "mesh-router":
+            banned = {"mesh-data", "mesh-crypto"} & set(workspace_deps)
+            if banned:
+                fail(f"mesh-router must never depend on {sorted(banned)} (no plaintext)")
+                errors += 1
+        if name in {"mesh-wire", "mesh-data"} and workspace_deps:
+            fail(f"{name} must have no workspace deps, found {workspace_deps}")
+            errors += 1
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] == ["--list-thumb-packages"]:
+        for name in list_thumb_packages():
+            print(name)
+        return 0
+
+    errors = 0
+    errors += check_dag()
+    errors += check_async(rust_files(ROOT / "core"))
+    errors += check_crate_expect(rust_files(ROOT / "core", ROOT / "shells"))
+    errors += check_todo_comments(rust_files(ROOT / "core", ROOT / "shells"))
+    if errors:
+        fail(f"{errors} violation(s)")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

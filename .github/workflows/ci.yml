@@ -12,4 +12,33 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Soft commit identity check
+        continue-on-error: true
+        run: |
+          set +e
+          wanted='46639306+ajmcquilkin@users.noreply.github.com'
+          git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
+          while read -r hash ae ce; do
+            [ -n "$hash" ] || continue
+            if [ "$ae" != "$wanted" ]; then
+              echo "::warning::commit $hash author email '$ae' is not $wanted"
+            fi
+            if [ "$ce" != "$wanted" ]; then
+              echo "::warning::commit $hash committer email '$ce' is not $wanted"
+            fi
+            if git log -1 --format=%B "$hash" | grep -qiE 'Co-authored-by:.*cursor'; then
+              echo "::warning::commit $hash message contains Co-authored-by Cursor trailer"
+            fi
+          done < <(git log origin/main..HEAD --format='%H %ae %ce' 2>/dev/null)
+          exit 0
+      - name: Newly added #[expect( must be named in the PR body
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
+          python3 scripts/pr_expect.py
       - run: ./scripts/verify.sh
