@@ -3,15 +3,16 @@ description: pstack per-role model choices (overrides skill defaults)
 alwaysApply: true
 ---
 # pstack model configuration for meshtastic-firmware-rust.
-# Cloud workers using CreateAgent map effort via model_options (e.g. model: "claude-opus-5-6", model_options: {"reasoning_effort": "xhigh"}).
+# Cloud workers using CreateAgent map effort via model_options (e.g. model: "grok-4.6", model_options: {"effort": "high"} or model: "gemini-4-neon", model_options: {"reasoning_effort": "medium"}).
+# Note: grok-4.5 is not listed in CreateAgent on this VM; using grok-4.6 (effort: high) as the closest available Grok implementer (grok-4.7 is also available).
 # defaults: 3
-# budget: large (xhigh)
-feature, refactoring: claude-opus-5-6 (reasoning_effort: xhigh)
-bug-fix: claude-opus-5-6 (reasoning_effort: xhigh)
-perf-issue: claude-opus-5-6 (reasoning_effort: xhigh)
-hillclimb: claude-opus-5-6 (reasoning_effort: xhigh)
-judgment and prose: claude-opus-5-6 (reasoning_effort: high)
-arena runners: claude-fable-5-2 (effort: high), claude-opus-5-6 (reasoning_effort: high), gemini-4-neon (reasoning_effort: xhigh)
-arena cross-judge pool: claude-opus-5-6 (reasoning_effort: high), gemini-4-neon (reasoning_effort: xhigh)
-swarm workers: claude-opus-5-6 (reasoning_effort: high)
-interrogate reviewers: claude-fable-5-2 (effort: high), claude-opus-5-6 (reasoning_effort: high), gemini-4-neon (reasoning_effort: xhigh)
+# budget: cost-conscious
+feature, refactoring: grok-4.6 (effort: high)
+bug-fix: grok-4.6 (effort: high)
+perf-issue: grok-4.6 (effort: high)
+hillclimb: grok-4.6 (effort: high)
+judgment and prose: gemini-4-neon (reasoning_effort: medium)
+arena runners: grok-4.6 (effort: high), gemini-4-neon (reasoning_effort: medium)
+arena cross-judge pool: gemini-4-neon (reasoning_effort: medium), grok-4.6 (effort: high)
+swarm workers: gemini-4-neon (reasoning_effort: medium)
+interrogate reviewers: grok-4.6 (effort: high), gemini-4-neon (reasoning_effort: medium)
