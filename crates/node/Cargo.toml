@@ -1,0 +1,12 @@
+[package]
+name = "mesh-node"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesh-router = { path = "../router" }
+mesh-wire = { path = "../wire" }
+
+[lints]
+workspace = true

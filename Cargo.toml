@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/wire",
+    "crates/data",
+    "crates/crypto",
+    "crates/router",
+    "crates/node",
+    "crates/driver",
+]
 exclude = ["shells/rak4631"]
 
 [workspace.package]
@@ -11,6 +18,8 @@ publish = false
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 expect_used = "deny"
 indexing_slicing = "deny"
 panic = "deny"
