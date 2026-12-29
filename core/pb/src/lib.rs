@@ -25,6 +25,8 @@ pub mod meshrs {
     include!(concat!(env!("OUT_DIR"), "/meshrs.rs"));
 }
 
+pub mod has;
+
 #[cfg(test)]
 mod tests {
     use micropb::{MessageDecode, MessageEncode, PbEncoder};
@@ -133,7 +135,7 @@ mod tests {
             .expect("decode");
         assert_eq!(got, info);
         assert_eq!(got.user(), None);
-        info._has.set_user();
+        crate::has::set_user(&mut info, user.clone());
         let (buf, n) = encode(&info);
         assert!(
             buf.get(..n).expect("slice").windows(1).any(|w| w == [0x12]),
@@ -160,7 +162,7 @@ mod tests {
         };
         let (buf, n) = encode(&ch);
         assert_eq!(buf.get(..n).expect("role only"), &[0x18, 0x01]);
-        ch._has.set_settings();
+        crate::has::set_settings(&mut ch, settings.clone());
         let (buf, n) = encode(&ch);
         let mut got = pb::Channel::default();
         got.decode_from_bytes(buf.get(..n).expect("slice"))
@@ -185,7 +187,7 @@ mod tests {
             ..pb::MeshPacket::default()
         };
         let (without, n0) = encode(&pkt);
-        pkt._has.set_rx_rssi();
+        crate::has::set_rx_rssi(&mut pkt, -73);
         let (with, n1) = encode(&pkt);
         assert_ne!(without.get(..n0).expect("a"), with.get(..n1).expect("b"));
         let mut got = pb::MeshPacket::default();
