@@ -51,3 +51,27 @@ A PR that touches `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` is 
 - Results are recorded in a `## Live verification` section of the PR body (not TBD / pending / placeholder)
 
 Draft PRs may omit that section. `scripts/pr_live_verify.py` fails a non-draft PR that still lacks it. Non-PR `push` runs never run that check.
+
+## Core purity
+
+Sans-IO, bounded memory, no `extern crate alloc`, events in and effects out: `.cursor/rules/no-std-core.mdc`.
+
+## Thin core
+
+Push protocol logic into `#![no_std]` `core/`. Shells stay thin. Canonical wording: `.cursor/rules/no-std-core.mdc`.
+
+## Never name driver
+
+Never name `shells/shared` `driver`. The package is `mesh-shell-shared`.
+
+## Current surfaces
+
+Agent-facing docs describe only what exists. Removed-token regression guards live in `scripts/source_gates.py` `check_removed_surfaces`.
+
+## Fix forward
+
+Fix forward on `main`. No backward-compat shims for this project's own earlier firmware.
+
+## One thing per PR
+
+Each PR does one semantic thing.
