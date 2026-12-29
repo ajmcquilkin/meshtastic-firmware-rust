@@ -927,6 +927,7 @@ dependencies = [
  "mesh-shell-shared",
  "mesh-wire",
  "panic-reset",
+ "sha2",
  "static_cell",
 ]
 

@@ -44,7 +44,7 @@ pub type NetDevice = Device<'static>;
 
 pub type FlashMutex = Mutex<NoopRawMutex, BlockingAsync<Nvmc<'static>>>;
 
-static WIZNET_STATE: StaticCell<State<8, 8>> = StaticCell::new();
+static WIZNET_STATE: StaticCell<State<2, 2>> = StaticCell::new();
 static FLASH: StaticCell<FlashMutex> = StaticCell::new();
 
 #[embassy_executor::task]
