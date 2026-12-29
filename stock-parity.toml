@@ -212,6 +212,48 @@ stock_line = 29
 kind = "relay-rules"
 
 [[scenarios]]
+name = "neighborinfo_mesh_omits_local_fields"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 76
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighborinfo_skip_empty_table"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 112
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighborinfo_priority_background"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 117
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighborinfo_dummy_skip"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 167
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighborinfo_alter_last_sent_by"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 191
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighborinfo_reply_throttle_three_min"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 142
+kind = "relay-rules"
+
+[[scenarios]]
 name = "device_telemetry_interval_one_hour_client"
 stock_version = "2.7.26"
 stock_file = "src/mesh/Default.h"
@@ -302,9 +344,9 @@ develop_file = "src/modules/NeighborInfoModule.cpp"
 develop_line = 254
 rationale = """
 2.7.26 promiscuous inserts store raw moduleConfig.neighbor_info.update_interval
-(0 when unset), so cleanUpNeighbors can expire on the next second. We age every
-entry at 2 * default_neighbor_info_broadcast_secs (12 h) and do not store a
-per-neighbor interval until NeighborInfo receive lands.
+(0 when unset), so cleanUpNeighbors can expire on the next second. We age
+interval 0 at 2 * default_neighbor_info_broadcast_secs (12 h). NeighborInfo
+receive stores node_broadcast_interval_secs when last_sent_by_id == node_id.
 """
 
 [[divergences]]
@@ -316,9 +358,64 @@ develop_file = "src/modules/NeighborInfoModule.cpp"
 develop_line = 195
 rationale = """
 2.7.26 promiscuous non-NeighborInfo packets record only mp.from when
-getHopsAway==0. Multi-hop last-hop uses NeighborInfo last_sent_by_id (next PR).
-We attribute a unique existing neighbor matching header.relay_node, matching
-develop lastTransmitter/resolveLastByte(requireDirectNeighbor).
+getHopsAway==0. NeighborInfo RX uses last_sent_by_id. We also attribute a
+unique existing neighbor matching header.relay_node on multi-hop non-NeighborInfo,
+matching develop lastTransmitter/resolveLastByte(requireDirectNeighbor).
+"""
+
+[[divergences]]
+name = "neighborinfo_first_wake_meshmodule_min"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 49
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 49
+rationale = """
+2.7.26 constructor first interval uses default_telemetry_broadcast_interval_secs
+(1 h) via getConfiguredOrDefaultMs; runOnce then uses
+default_neighbor_info_broadcast_secs (6 h). collect() also advertises the
+telemetry default when update_interval is 0. We arm MeshModule's 30 s min, then
+6 h, and advertise 6 h when the config interval is 0.
+"""
+
+[[divergences]]
+name = "neighborinfo_lora_on_default_channel"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 129
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 129
+rationale = """
+2.7.26 runOnce LoRa-broadcasts only when transmit_over_lora AND the primary is
+not the default channel/freq slot AND polite util. Otherwise dest is
+NODENUM_BROADCAST_NO_LORA (phone). We LoRa-broadcast whenever the module is
+enabled, transmit_over_lora is set, and tx_enabled, so LongFast live mesh
+carries NeighborInfo.
+"""
+
+[[divergences]]
+name = "neighborinfo_factory_enabled"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 47
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 47
+rationale = """
+Stock proto3 NeighborInfoConfig defaults enabled=false and
+transmit_over_lora=false. Factory DeviceConfig sets both true so a radio with
+tx_enabled originates NeighborInfo without an extra AdminMessage.
+"""
+
+[[divergences]]
+name = "neighborinfo_last_rx_time_no_unix"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 227
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 227
+rationale = """
+Stock last_rx_time is Unix seconds from getTime(). Core Instant is monotonic
+ms with no wall clock, and mesh TX already omits last_rx_time. We store 0.
 """
 
 [[divergences]]

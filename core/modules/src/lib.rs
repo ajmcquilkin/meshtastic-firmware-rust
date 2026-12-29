@@ -5,6 +5,7 @@
 
 mod battery;
 mod broadcast;
+mod neighborinfo;
 mod neighbors;
 mod nodeinfo;
 mod port;
@@ -17,9 +18,13 @@ pub use broadcast::{
     NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, PRIMARY_CHANNEL, PeriodicGates,
     UnicastGates, util_ok,
 };
+pub use neighborinfo::{
+    NEIGHBORINFO_INTERVAL_MS, NEIGHBORINFO_POLITE_UTIL_PERCENT, NEIGHBORINFO_REPLY_THROTTLE_MS,
+    NEIGHBORINFO_START_DELAY_MS, NeighborInfo,
+};
 pub use neighbors::{
     MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS, NEIGHBOR_MAX_AGE_MS, Neighbor, NeighborEntry,
-    NeighborHear, Neighbors,
+    NeighborHear, Neighbors, max_age_ms,
 };
 pub use nodeinfo::NodeInfo;
 pub use port::{PortEvent, PortGates, PortModule, PortTx};

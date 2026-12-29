@@ -173,6 +173,8 @@ where
         if let Some(settings) = client.node_config() {
             node.set_max_hop_limit(settings.max_hop_limit);
             node.set_owner(settings.owner);
+            node.set_tx_enabled(settings.tx_enabled);
+            node.set_neighbor_info(clock.now(), settings.neighbor_info);
             node.set_telemetry_config(clock.now(), settings.telemetry);
         }
         leftover = drain_tx(node, radio, clock, client, leftover).await;

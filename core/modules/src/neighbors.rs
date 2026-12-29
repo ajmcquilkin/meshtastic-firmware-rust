@@ -17,6 +17,7 @@ pub const NEIGHBOR_MAX_AGE_MS: u64 = (NEIGHBOR_INTERVAL_SECS as u64).saturating_
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Neighbor {
     pub snr: Snr,
+    pub interval_secs: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub struct NeighborEntry {
     pub num: NodeNum,
     pub last_heard: Instant,
     pub snr: Snr,
+    pub interval_secs: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,24 +57,45 @@ impl<const N: usize> Neighbors<N> {
         if num == pkt.us {
             return None;
         }
-        let _ = self.table.hear(num, now, Neighbor { snr: pkt.snr });
-        Some(NeighborEntry {
-            num,
-            last_heard: now,
-            snr: pkt.snr,
-        })
+        let interval_secs = self.table.get(num).map(|n| n.interval_secs).unwrap_or(0);
+        self.upsert(now, num, pkt.snr, interval_secs)
+    }
+
+    pub fn hear_info(
+        &mut self,
+        now: Instant,
+        original: NodeNum,
+        last_sent_by: Option<NodeNum>,
+        us: NodeNum,
+        snr: Snr,
+        interval_secs: u32,
+    ) -> Option<NeighborEntry> {
+        let num = last_sent_by.unwrap_or(us);
+        if num == us {
+            return None;
+        }
+        let stored = self.table.get(num).map(|n| n.interval_secs).unwrap_or(0);
+        let interval_secs = if original == num && interval_secs != 0 {
+            interval_secs
+        } else {
+            stored
+        };
+        self.upsert(now, num, snr, interval_secs)
     }
 
     pub fn expire(&mut self, now: Instant) {
-        self.table.expire(now, NEIGHBOR_MAX_AGE_MS);
+        self.table.expire_where(|heard, value| {
+            now.as_millis().saturating_sub(heard.as_millis()) > max_age_ms(value.interval_secs)
+        });
     }
 
     pub fn get(&self, num: NodeNum) -> Option<NeighborEntry> {
-        let snr = self.table.get(num)?.snr;
+        let value = self.table.get(num)?;
         Some(NeighborEntry {
             num,
             last_heard: self.table.last_heard(num)?,
-            snr,
+            snr: value.snr,
+            interval_secs: value.interval_secs,
         })
     }
 
@@ -82,6 +105,7 @@ impl<const N: usize> Neighbors<N> {
                 num,
                 last_heard,
                 snr: value.snr,
+                interval_secs: value.interval_secs,
             })
         })
     }
@@ -92,6 +116,22 @@ impl<const N: usize> Neighbors<N> {
 
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
+    }
+
+    fn upsert(
+        &mut self,
+        now: Instant,
+        num: NodeNum,
+        snr: Snr,
+        interval_secs: u32,
+    ) -> Option<NeighborEntry> {
+        let _ = self.table.hear(num, now, Neighbor { snr, interval_secs });
+        Some(NeighborEntry {
+            num,
+            last_heard: now,
+            snr,
+            interval_secs,
+        })
     }
 
     fn unique_relay(&self, relay: RelayByte) -> Option<NodeNum> {
@@ -113,6 +153,15 @@ impl<const N: usize> Default for Neighbors<N> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub const fn max_age_ms(interval_secs: u32) -> u64 {
+    let secs = if interval_secs == 0 {
+        NEIGHBOR_INTERVAL_SECS
+    } else {
+        interval_secs
+    };
+    (secs as u64).saturating_mul(2_000)
 }
 
 fn hops_away(hop_start: Hops, hop_limit: Hops, has_bitfield: bool) -> Option<u8> {
@@ -207,6 +256,7 @@ mod tests {
             num: n(num),
             last_heard: Instant::from_millis(heard),
             snr: Snr::from_quarter_db(snr),
+            interval_secs: 0,
         }
     }
 
@@ -445,5 +495,78 @@ mod tests {
         assert_eq!(t.get(n(3)), None);
         assert_eq!(t.get(n(eleventh)), Some(entry(eleventh, 100, 9)));
         assert_eq!(Neighbors::<2>::default().len(), 0);
+    }
+
+    #[test]
+    fn hear_info_interval_and_self_skip() {
+        struct Case {
+            name: &'static str,
+            last_sent_by: Option<u32>,
+            original: u32,
+            interval: u32,
+            want: Option<NeighborEntry>,
+        }
+        let cases = [
+            Case {
+                name: "last_sent_by_records",
+                last_sent_by: Some(11),
+                original: 9,
+                interval: 21_600,
+                want: Some(NeighborEntry {
+                    num: n(11),
+                    last_heard: Instant::from_millis(5),
+                    snr: Snr::from_quarter_db(8),
+                    interval_secs: 0,
+                }),
+            },
+            Case {
+                name: "original_sender_stores_interval",
+                last_sent_by: Some(9),
+                original: 9,
+                interval: 3_600,
+                want: Some(NeighborEntry {
+                    num: n(9),
+                    last_heard: Instant::from_millis(5),
+                    snr: Snr::from_quarter_db(8),
+                    interval_secs: 3_600,
+                }),
+            },
+            Case {
+                name: "self_skipped",
+                last_sent_by: None,
+                original: 9,
+                interval: 21_600,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let mut t = Neighbors::<3>::new();
+            assert_eq!(
+                t.hear_info(
+                    Instant::from_millis(5),
+                    n(case.original),
+                    case.last_sent_by.map(n),
+                    n(2),
+                    Snr::from_quarter_db(8),
+                    case.interval,
+                ),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+        let mut t = Neighbors::<2>::new();
+        let _ = t.hear_info(
+            Instant::ZERO,
+            n(9),
+            Some(n(9)),
+            n(2),
+            Snr::from_quarter_db(4),
+            10,
+        );
+        t.expire(Instant::from_millis(20_001));
+        assert_eq!(t.get(n(9)), None);
+        assert_eq!(max_age_ms(0), NEIGHBOR_MAX_AGE_MS);
+        assert_eq!(max_age_ms(10), 20_000);
     }
 }

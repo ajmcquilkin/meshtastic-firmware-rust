@@ -9,6 +9,7 @@
 mod classify;
 mod config;
 mod meshrs;
+mod neighborinfo;
 mod packet;
 mod phone;
 mod radio;
@@ -20,13 +21,16 @@ pub use classify::{
 };
 pub use config::{
     ConfigExt, ConfigFlash, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT,
-    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, ModemPreset, Owner, PERSIST_MAX, PersistError,
-    RamConfigStore, RegionCode, SavePlan, TelemetryConfig, commit_config,
+    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, ModemPreset, NeighborInfoConfig, Owner, PERSIST_MAX,
+    PersistError, RamConfigStore, RegionCode, SavePlan, TelemetryConfig, commit_config,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
     decode_meshrs_heard, decode_meshrs_to_radio, encode_meshrs_from_radio, encode_meshrs_heard,
     encode_meshrs_to_radio, encode_stock_packet,
+};
+pub use neighborinfo::{
+    NEIGHBOR_LIST_SIZE, Neighbor, NeighborInfo, decode_neighbor_info, encode_neighbor_info,
 };
 pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
 pub use phone::{
@@ -64,6 +68,7 @@ pub enum PortNum {
     TextMessageCompressedApp,
     TelemetryApp,
     TraceRouteApp,
+    NeighborInfoApp,
     Unknown(u32),
 }
 
@@ -77,6 +82,7 @@ impl PortNum {
     pub const TEXT_MESSAGE_COMPRESSED_APP: Self = Self::TextMessageCompressedApp;
     pub const TELEMETRY_APP: Self = Self::TelemetryApp;
     pub const TRACEROUTE_APP: Self = Self::TraceRouteApp;
+    pub const NEIGHBORINFO_APP: Self = Self::NeighborInfoApp;
 
     pub const fn from_u32(n: u32) -> Self {
         match n {
@@ -89,6 +95,7 @@ impl PortNum {
             7 => Self::TextMessageCompressedApp,
             67 => Self::TelemetryApp,
             70 => Self::TraceRouteApp,
+            71 => Self::NeighborInfoApp,
             other => Self::Unknown(other),
         }
     }
@@ -104,6 +111,7 @@ impl PortNum {
             Self::TextMessageCompressedApp => 7,
             Self::TelemetryApp => 67,
             Self::TraceRouteApp => 70,
+            Self::NeighborInfoApp => 71,
             Self::Unknown(n) => n,
         }
     }
@@ -435,6 +443,11 @@ mod tests {
                 name: "traceroute",
                 n: 70,
                 want: PortNum::TraceRouteApp,
+            },
+            Case {
+                name: "neighborinfo",
+                n: 71,
+                want: PortNum::NeighborInfoApp,
             },
             Case {
                 name: "unknown_99",

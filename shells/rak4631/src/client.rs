@@ -135,6 +135,8 @@ impl ClientInterface for ChannelClient {
         Some(NodeSettings {
             max_hop_limit: hop,
             owner: cfg.owner,
+            tx_enabled: cfg.lora.tx_enabled,
+            neighbor_info: cfg.neighbor_info,
             telemetry: cfg.telemetry,
         })
     }
