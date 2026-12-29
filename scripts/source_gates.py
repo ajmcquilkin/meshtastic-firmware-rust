@@ -23,6 +23,7 @@ THIRD_PARTY_ALLOWLIST = frozenset({
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 ASYNC_RE = re.compile(r"\basync\s+(fn|move\b|\{)")
 CRATE_EXPECT_RE = re.compile(r"#!\[expect\(")
+SPDX_LINE = "// SPDX-License-Identifier: MIT OR Apache-2.0"
 PACKAGE_NAME_RE = re.compile(r"^name\s*=\s*\"([^\"]+)\"", re.M)
 GENERATED_MICROPB_IMPL_RE = re.compile(
     r"^\s*impl ::micropb::Message(?:Encode|Decode)\b",
@@ -250,6 +251,18 @@ def check_todo_comments(files: list[Path]) -> int:
                         f"{match.group(1)} comments are forbidden"
                     )
                     errors += 1
+    return errors
+
+
+def check_spdx(files: list[Path]) -> int:
+    errors = 0
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        first = text.splitlines()[0] if text else ""
+        if first != SPDX_LINE:
+            fail(f"{rel}:1: first line must be {SPDX_LINE}")
+            errors += 1
     return errors
 
 
@@ -558,6 +571,12 @@ GATES: tuple[Gate, ...] = (
         "No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs`",
         lambda: check_todo_comments(rust_files(ROOT / "core", ROOT / "shells")),
         "check_todo_comments",
+    ),
+    Gate(
+        "spdx-first-line",
+        "Every `core/` / `shells/` `.rs` starts with `// SPDX-License-Identifier: MIT OR Apache-2.0`",
+        lambda: check_spdx(rust_files(ROOT / "core", ROOT / "shells")),
+        "check_spdx",
     ),
     Gate(
         "proto-isolation",

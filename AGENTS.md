@@ -40,6 +40,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `core-async` | Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` `check_async` |
 | `crate-expect` | No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` `check_crate_expect` |
 | `todo-comments` | No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs` | `scripts/source_gates.py` `check_todo_comments` |
+| `spdx-first-line` | Every `core/` / `shells/` `.rs` starts with `// SPDX-License-Identifier: MIT OR Apache-2.0` | `scripts/source_gates.py` `check_spdx` |
 | `proto-isolation` | GPL Meshtastic `.proto` files exist only in `third_party/meshtastic-protobufs`; project-owned MIT `meshrs.v1` protos live only in `proto/meshrs/`; generated micropb is never committed | `scripts/source_gates.py` `check_proto_isolation` |
 | `transport-control` | Device control/config/commands are transport-agnostic; USB CDC and TCP `:4403` are thin adapters. Do not put command/config logic in `net.rs` / `usb.rs` | `scripts/source_gates.py` `check_transport_agnostic_control` |
 | `removed-surfaces` | Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only) | `scripts/source_gates.py` `check_removed_surfaces` |
