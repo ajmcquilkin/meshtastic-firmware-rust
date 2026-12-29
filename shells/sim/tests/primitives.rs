@@ -197,9 +197,7 @@ fn sim_retries_implicit_ack_and_max_retransmit() {
 fn sim_nodeinfo_boot_periodic_unknown_without_client() {
     let mut sim = Sim::new(0x4E49);
     let a = n(0x0A);
-    let b = n(0x0B);
     let ia = sim.add_node(a, 1, &[1]).expect("a");
-    let ib = sim.add_node(b, 2, &[1]).expect("b");
     let owner = Owner::from_bytes(b"ab", b"Ada", &[0x42; 32]).expect("owner");
     sim.set_owner(ia, owner);
     sim.boot(ia, Instant::ZERO);
@@ -211,21 +209,36 @@ fn sim_nodeinfo_boot_periodic_unknown_without_client() {
         .expect("boot nodeinfo");
     assert!(boot.header.to.is_broadcast());
 
-    sim.link(ia, ib, Snr::from_db(6), 0, 0);
-    sim.send_text(
-        ib,
-        Instant::from_millis(5_000),
-        Destination::BROADCAST,
-        Hops::ZERO,
-        b"hi",
-    )
-    .expect("unknown");
-    sim.run_until(Instant::from_millis(15_000));
-    let heard_info = sim.deliveries.iter().any(|d| {
-        d.node == b
+    let mut unknown = Sim::new(0x4E4A);
+    let ua = n(0x0A);
+    let ub = n(0x0B);
+    let iua = unknown.add_node(ua, 1, &[1]).expect("a");
+    let iub = unknown.add_node(ub, 2, &[1]).expect("b");
+    unknown.set_owner(iua, owner);
+    unknown.link(iua, iub, Snr::from_db(6), 0, 0);
+    unknown
+        .send_text(
+            iub,
+            Instant::ZERO,
+            Destination::BROADCAST,
+            Hops::ZERO,
+            b"hi",
+        )
+        .expect("unknown");
+    unknown.run_until(Instant::from_millis(15_000));
+    let info_tx = unknown
+        .txs
+        .iter()
+        .find(|t| t.sender == ua)
+        .expect("unknown nodeinfo");
+    assert_eq!(info_tx.header.to, Destination::from(ub));
+    assert!(!info_tx.header.to.is_broadcast());
+    let heard_info = unknown.deliveries.iter().any(|d| {
+        d.node == ub
             && SimData::decode(&d.plaintext).ok().is_some_and(|data| {
                 data.portnum == SimPort::NODEINFO_APP
                     && decode_user_public_key(data.payload) == Ok([0x42; 32])
+                    && data.want_response
             })
     });
     assert!(heard_info);

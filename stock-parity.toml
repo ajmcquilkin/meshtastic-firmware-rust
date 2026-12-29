@@ -120,6 +120,34 @@ stock_file = "src/modules/TraceRouteModule.cpp"
 stock_line = 141
 kind = "relay-rules"
 
+[[scenarios]]
+name = "unknown_nodeinfo_unicast_to_sender"
+stock_version = "2.7.26"
+stock_file = "src/mesh/MeshService.cpp"
+stock_line = 105
+kind = "relay-rules"
+
+[[scenarios]]
+name = "unknown_nodeinfo_throttle_ten_min"
+stock_version = "2.7.26"
+stock_file = "src/modules/NodeInfoModule.cpp"
+stock_line = 149
+kind = "relay-rules"
+
+[[scenarios]]
+name = "unknown_nodeinfo_skips_over_25_util"
+stock_version = "2.7.26"
+stock_file = "src/mesh/MeshService.cpp"
+stock_line = 99
+kind = "relay-rules"
+
+[[scenarios]]
+name = "unknown_nodeinfo_skips_hops_over_limit_plus_two"
+stock_version = "2.7.26"
+stock_file = "src/mesh/MeshService.cpp"
+stock_line = 101
+kind = "relay-rules"
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"
