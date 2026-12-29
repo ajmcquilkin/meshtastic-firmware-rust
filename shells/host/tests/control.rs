@@ -3,6 +3,7 @@ use mesh_data::{
     ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset, Owner,
     RamConfigStore, RegionCode,
 };
+use mesh_node::{ClientTime, CoarseTime, TimeQuality, TimeSource, UnixMillis};
 use mesh_shell_shared::contract::{
     assert_config_persists_across_reboot, assert_control_boot_tx_inhibited, assert_control_handle,
 };
@@ -13,11 +14,16 @@ use mesh_shell_shared::control::{
 struct HostDevice {
     store: RamConfigStore,
     queued: usize,
+    time: ClientTime,
 }
 
 impl HostDevice {
     fn new(store: RamConfigStore) -> Self {
-        Self { store, queued: 0 }
+        Self {
+            store,
+            queued: 0,
+            time: ClientTime::MISSING,
+        }
     }
 }
 
@@ -49,6 +55,13 @@ impl Device for HostDevice {
     }
     fn ipv4(&self) -> Option<[u8; 4]> {
         Some([127, 0, 0, 1])
+    }
+    fn client_time(&self) -> ClientTime {
+        self.time
+    }
+    fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError> {
+        self.time = time;
+        Ok(())
     }
 }
 
@@ -145,4 +158,26 @@ fn host_set_fixed_position_persists_across_reboot() {
     assert_eq!(dev.config().position, Some(pos));
     let rebooted = HostDevice::new(dev.store);
     assert_eq!(rebooted.config().position, Some(pos));
+}
+
+#[test]
+fn host_client_set_time_is_coarse() {
+    let mut dev = HostDevice::new(RamConfigStore::new());
+    let unix = UnixMillis::from_secs(1_700_000_000);
+    assert_eq!(
+        handle(&mut dev, Command::SetTime(unix)),
+        Ok(Outcome::TimeSet)
+    );
+    assert_eq!(
+        (
+            dev.client_time(),
+            dev.client_time().now_unix(),
+            dev.client_time().require_precise(),
+        ),
+        (
+            ClientTime::from_unix(unix),
+            Some((unix, TimeQuality::ClientSet)),
+            Err(CoarseTime::Quality(TimeQuality::ClientSet)),
+        )
+    );
 }

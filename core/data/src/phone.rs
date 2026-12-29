@@ -131,6 +131,7 @@ pub enum ToRadio<'a> {
     SetOwner(Owner),
     SetFixedPosition(SavedPosition),
     RemoveFixedPosition,
+    SetTime { unix_secs: u32 },
     Reboot { seconds: i32 },
 }
 
@@ -213,6 +214,9 @@ fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
         }
         Some(pb::AdminMessage_::PayloadVariant::RemoveFixedPosition(_)) => {
             Ok(ToRadio::RemoveFixedPosition)
+        }
+        Some(pb::AdminMessage_::PayloadVariant::SetTimeOnly(unix_secs)) => {
+            Ok(ToRadio::SetTime { unix_secs })
         }
         _ => Err(DecodeError::BadWireType),
     }
@@ -799,6 +803,13 @@ pub fn encode_to_radio_remove_fixed_position(out: &mut [u8]) -> Result<usize, En
     encode_admin_packet(&admin, out)
 }
 
+pub fn encode_to_radio_set_time(unix_secs: u32, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let admin = pb::AdminMessage {
+        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetTimeOnly(unix_secs)),
+    };
+    encode_admin_packet(&admin, out)
+}
+
 fn encode_admin_packet(admin: &pb::AdminMessage, out: &mut [u8]) -> Result<usize, EncodeError> {
     let mut payload = [0u8; crate::MAX_PAYLOAD];
     let n = encode_pb(admin, &mut payload)?;
@@ -1050,6 +1061,9 @@ mod tests {
             ToRadio::RemoveFixedPosition => {
                 encode_to_radio_remove_fixed_position(&mut buf).unwrap()
             }
+            ToRadio::SetTime { unix_secs } => {
+                encode_to_radio_set_time(unix_secs, &mut buf).unwrap()
+            }
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
             ToRadio::Disconnect => crate::encode_pb(
                 &pb::ToRadio {
@@ -1139,6 +1153,12 @@ mod tests {
                 msg: ToRadio::RemoveFixedPosition,
             },
             Case {
+                name: "set_time",
+                msg: ToRadio::SetTime {
+                    unix_secs: 1_700_000_000,
+                },
+            },
+            Case {
                 name: "reboot",
                 msg: ToRadio::Reboot { seconds: 1 },
             },
@@ -1160,6 +1180,28 @@ mod tests {
         assert_eq!(ConfigKind::from_u32(5), Some(ConfigKind::Lora));
         assert_eq!(ConfigKind::from_u32(0), None);
         assert_eq!(ConfigKind::Lora.as_u32(), 5);
+    }
+
+    #[test]
+    fn golden_set_time_only_fixed32() {
+        // stock 2.7.26 `admin.proto` field 43 `fixed32`; firmware `54e0d8d`
+        // `AdminModule.cpp:448` `perhapsSetRTC(RTCQualityNTP)`.
+        const GOLDEN: &[u8] = &[0xDD, 0x02, 0x00, 0xF1, 0x53, 0x65];
+        let admin = pb::AdminMessage {
+            payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetTimeOnly(
+                1_700_000_000,
+            )),
+        };
+        let mut buf = [0u8; 16];
+        let n = crate::encode_pb(&admin, &mut buf).unwrap();
+        assert_eq!(buf.get(..n).unwrap(), GOLDEN);
+        let mut got = pb::AdminMessage::default();
+        got.decode_from_bytes(GOLDEN).unwrap();
+        assert_eq!(got, admin);
+        round_trip_to(ToRadio::SetTime {
+            unix_secs: 1_700_000_000,
+        });
+        round_trip_to(ToRadio::SetTime { unix_secs: 0 });
     }
 
     #[test]

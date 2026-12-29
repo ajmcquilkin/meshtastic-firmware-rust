@@ -6,6 +6,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use mesh_data::{DeviceConfig, PERSIST_MAX, SavePlan};
+use mesh_node::ClientTime;
 use mesh_shell_shared::control::ControlError;
 
 use crate::net::FlashMutex;
@@ -15,6 +16,8 @@ pub const FLASH_END: u32 = 0x000F_3000;
 
 static LIVE: Mutex<CriticalSectionRawMutex, RefCell<DeviceConfig>> =
     Mutex::new(RefCell::new(DeviceConfig::FACTORY));
+static CLIENT_TIME: Mutex<CriticalSectionRawMutex, RefCell<ClientTime>> =
+    Mutex::new(RefCell::new(ClientTime::MISSING));
 
 pub fn live() -> DeviceConfig {
     LIVE.lock(|c| *c.borrow())
@@ -22,6 +25,14 @@ pub fn live() -> DeviceConfig {
 
 pub fn apply_live(cfg: DeviceConfig) {
     LIVE.lock(|c| *c.borrow_mut() = cfg);
+}
+
+pub fn client_time() -> ClientTime {
+    CLIENT_TIME.lock(|c| *c.borrow())
+}
+
+pub fn apply_client_time(time: ClientTime) {
+    CLIENT_TIME.lock(|c| *c.borrow_mut() = time);
 }
 
 pub fn tx_enabled() -> bool {

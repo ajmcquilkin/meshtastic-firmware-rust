@@ -36,4 +36,6 @@ pub use table::NodeTable;
 pub use telemetry::{
     DeviceTelemetry, TELEMETRY_INTERVAL_MS, TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS,
 };
-pub use time::{CoarseTime, NoopTime, TimeQuality, TimeSource, UnixMillis, require_precise};
+pub use time::{
+    ClientTime, CoarseTime, NoopTime, TimeQuality, TimeSource, UnixMillis, require_precise,
+};

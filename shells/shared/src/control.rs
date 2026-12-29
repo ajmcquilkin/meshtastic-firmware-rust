@@ -6,6 +6,7 @@ use mesh_data::{
     WANT_CONFIG_FRAMES, decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id,
     encode_meshrs_from_radio,
 };
+use mesh_node::{ClientTime, UnixMillis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
@@ -22,6 +23,7 @@ pub enum Command<'a> {
     SetOwner(Owner),
     SetFixedPosition(SavedPosition),
     RemoveFixedPosition,
+    SetTime(UnixMillis),
     Reboot,
     WantConfig(u32),
     Heartbeat,
@@ -35,6 +37,7 @@ pub enum Outcome {
     Queued,
     OwnerSet,
     PositionSet,
+    TimeSet,
     Reboot,
     ConfigNonce(u32),
     Heartbeat,
@@ -64,6 +67,8 @@ pub trait Device {
     fn snapshot_logs(&self, out: &mut [u8]) -> usize;
     fn node_num(&self) -> u32;
     fn ipv4(&self) -> Option<[u8; 4]>;
+    fn client_time(&self) -> ClientTime;
+    fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError>;
 }
 
 pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, ControlError> {
@@ -103,6 +108,10 @@ pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, Contr
             live.validate().map_err(map_persist)?;
             dev.set_config(live)?;
             Ok(Outcome::PositionSet)
+        }
+        Command::SetTime(unix) => {
+            dev.set_client_time(ClientTime::from_unix(unix))?;
+            Ok(Outcome::TimeSet)
         }
         Command::Reboot => Ok(Outcome::Reboot),
         Command::WantConfig(id) => Ok(Outcome::ConfigNonce(id)),
@@ -162,6 +171,7 @@ pub fn from_to_radio(msg: ToRadio<'_>) -> Result<Command<'_>, ControlError> {
         ToRadio::SetOwner(owner) => Ok(Command::SetOwner(owner)),
         ToRadio::SetFixedPosition(pos) => Ok(Command::SetFixedPosition(pos)),
         ToRadio::RemoveFixedPosition => Ok(Command::RemoveFixedPosition),
+        ToRadio::SetTime { unix_secs } => Ok(Command::SetTime(UnixMillis::from_secs(unix_secs))),
         ToRadio::Reboot { seconds } if seconds >= 0 => Ok(Command::Reboot),
         ToRadio::Reboot { .. } => Err(ControlError::Invalid),
         ToRadio::WantConfig(id) => Ok(Command::WantConfig(id)),
@@ -183,7 +193,8 @@ pub fn encode_phone_outcome<D: Device>(
         | Outcome::Heartbeat
         | Outcome::Disconnect
         | Outcome::OwnerSet
-        | Outcome::PositionSet => Ok(0),
+        | Outcome::PositionSet
+        | Outcome::TimeSet => Ok(0),
         Outcome::Reboot => encode_from_radio(FromRadio::Rebooted, out),
         Outcome::ConfigNonce(id) => encode_from_radio(FromRadio::ConfigComplete(id), out),
     }
@@ -253,8 +264,9 @@ mod tests {
         RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
         encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
         encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_fixed_position,
-        encode_to_radio_set_owner, encode_to_radio_want_config,
+        encode_to_radio_set_owner, encode_to_radio_set_time, encode_to_radio_want_config,
     };
+    use mesh_node::{CoarseTime, TimeQuality, TimeSource};
     use std::vec::Vec;
 
     struct Fake {
@@ -267,6 +279,7 @@ mod tests {
         ip: Option<[u8; 4]>,
         busy: bool,
         fail_long: bool,
+        time: ClientTime,
     }
 
     impl Default for Fake {
@@ -281,6 +294,7 @@ mod tests {
                 ip: None,
                 busy: false,
                 fail_long: false,
+                time: ClientTime::MISSING,
             }
         }
     }
@@ -320,6 +334,13 @@ mod tests {
         }
         fn ipv4(&self) -> Option<[u8; 4]> {
             self.ip
+        }
+        fn client_time(&self) -> ClientTime {
+            self.time
+        }
+        fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError> {
+            self.time = time;
+            Ok(())
         }
     }
 
@@ -627,6 +648,85 @@ mod tests {
             Ok(Outcome::PositionSet)
         );
         assert_eq!(fake.config().position, None);
+    }
+
+    #[test]
+    fn client_set_time_via_control_api() {
+        struct Case {
+            name: &'static str,
+            unix_secs: u32,
+        }
+        let cases = [
+            Case {
+                name: "epoch",
+                unix_secs: 0,
+            },
+            Case {
+                name: "phone_unix",
+                unix_secs: 1_700_000_000,
+            },
+            Case {
+                name: "overwrite",
+                unix_secs: 1_800_000_000,
+            },
+        ];
+        let mut fake = Fake::default();
+        assert_eq!(
+            (
+                fake.client_time().now_unix(),
+                fake.client_time().require_precise(),
+            ),
+            (None, Err(CoarseTime::Missing))
+        );
+        for case in cases {
+            let unix = UnixMillis::from_secs(case.unix_secs);
+            let payload = phone_cmd(|b| encode_to_radio_set_time(case.unix_secs, b));
+            assert_eq!(
+                (
+                    drive_phone(&mut fake, &payload),
+                    fake.client_time(),
+                    fake.client_time().now_unix(),
+                    fake.client_time().require_precise(),
+                ),
+                (
+                    Ok(Outcome::TimeSet),
+                    ClientTime::from_unix(unix),
+                    Some((unix, TimeQuality::ClientSet)),
+                    Err(CoarseTime::Quality(TimeQuality::ClientSet)),
+                ),
+                "{}",
+                case.name
+            );
+        }
+        handle(&mut fake, Command::SetConfig(armed().into())).unwrap();
+        let unix = UnixMillis::from_secs(1_800_000_000);
+        assert_eq!(
+            (
+                fake.client_time().now_unix(),
+                fake.client_time().require_precise(),
+            ),
+            (
+                Some((unix, TimeQuality::ClientSet)),
+                Err(CoarseTime::Quality(TimeQuality::ClientSet)),
+            )
+        );
+        let store = fake.store;
+        let rebooted = Fake {
+            store,
+            ..Fake::default()
+        };
+        assert_eq!(rebooted.client_time(), ClientTime::MISSING);
+        assert_eq!(
+            handle(
+                &mut fake,
+                Command::SetTime(UnixMillis::from_secs(1_234_567_890))
+            ),
+            Ok(Outcome::TimeSet)
+        );
+        assert_eq!(
+            fake.client_time().now_unix(),
+            Some((UnixMillis::from_secs(1_234_567_890), TimeQuality::ClientSet))
+        );
     }
 
     #[test]

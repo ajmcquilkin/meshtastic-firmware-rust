@@ -459,11 +459,13 @@ develop_file = "src/gps/RTC.h"
 develop_line = 11
 rationale = """
 Stock RTCQuality (None/Device/FromNet/NTP/GPS) and getValidTime(minQuality).
-Wall clock is GPS or phone AdminMessage.set_time via perhapsSetRTC. We expose
-TimeSource returning Option<(UnixMillis, TimeQuality)> with Gps, Ntp { stratum },
-ClientSet, Mesh, None. Tight-timing callers use require_precise (Gps/Ntp only;
-refuses ClientSet/Mesh/None). Host reads the OS clock as Ntp; sim is a fake
-clock with configurable error. No GPS driver.
+Wall clock is GPS or phone AdminMessage.set_time_only via perhapsSetRTC
+(AdminModule.cpp:448 uses RTCQualityNTP). We expose TimeSource returning
+Option<(UnixMillis, TimeQuality)> with Gps, Ntp { stratum }, ClientSet, Mesh,
+None. Phone set_time_only is ClientTime / ClientSet through the control API
+(RAM, not DeviceConfig); require_precise (Gps/Ntp only) refuses it. Host reads
+the OS clock as Ntp; sim is a fake clock with configurable error. No GPS driver.
+No SNTP client.
 """
 
 [[divergences]]
