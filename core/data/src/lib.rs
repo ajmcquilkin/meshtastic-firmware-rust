@@ -12,6 +12,7 @@ mod meshrs;
 mod packet;
 mod phone;
 mod radio;
+mod traceroute;
 
 pub use classify::{
     Addressing, HEARD_PAYLOAD_MAX, HeardIds, HeardSlot, OFFLINE_CAP, OfflineFifo, RxMeta,
@@ -38,6 +39,7 @@ pub use phone::{
     encode_to_radio_want_config, encode_user, looks_like_mota, looks_like_phoneapi,
 };
 pub use radio::{CHANNEL_PSK, RadioPlan, djb2};
+pub use traceroute::{ROUTE_SIZE, RouteDiscovery, UNKNOWN_HOP, UNKNOWN_SNR};
 
 use mesh_pb::meshtastic_ as pb;
 use micropb::{DecodeError as PbDecodeError, MessageDecode, MessageEncode, PbEncoder};
@@ -57,6 +59,7 @@ pub enum PortNum {
     AdminApp,
     TextMessageCompressedApp,
     TelemetryApp,
+    TraceRouteApp,
     Unknown(u32),
 }
 
@@ -69,6 +72,7 @@ impl PortNum {
     pub const ADMIN_APP: Self = Self::AdminApp;
     pub const TEXT_MESSAGE_COMPRESSED_APP: Self = Self::TextMessageCompressedApp;
     pub const TELEMETRY_APP: Self = Self::TelemetryApp;
+    pub const TRACEROUTE_APP: Self = Self::TraceRouteApp;
 
     pub const fn from_u32(n: u32) -> Self {
         match n {
@@ -80,6 +84,7 @@ impl PortNum {
             6 => Self::AdminApp,
             7 => Self::TextMessageCompressedApp,
             67 => Self::TelemetryApp,
+            70 => Self::TraceRouteApp,
             other => Self::Unknown(other),
         }
     }
@@ -94,6 +99,7 @@ impl PortNum {
             Self::AdminApp => 6,
             Self::TextMessageCompressedApp => 7,
             Self::TelemetryApp => 67,
+            Self::TraceRouteApp => 70,
             Self::Unknown(n) => n,
         }
     }
@@ -420,6 +426,11 @@ mod tests {
                 name: "telemetry",
                 n: 67,
                 want: PortNum::TelemetryApp,
+            },
+            Case {
+                name: "traceroute",
+                n: 70,
+                want: PortNum::TraceRouteApp,
             },
             Case {
                 name: "unknown_99",

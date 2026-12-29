@@ -3,7 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use micropb_gen::config::OptionalRepr;
+use micropb_gen::config::{IntSize, OptionalRepr};
 use micropb_gen::{Config, Generator};
 
 fn fail(msg: &str) -> ! {
@@ -145,9 +145,26 @@ fn main() {
                 ".meshtastic.Routing.route_request",
                 ".meshtastic.Routing.route_reply",
                 ".meshtastic.Routing.ack_proof",
-                ".meshtastic.RouteDiscovery",
             ],
             Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.RouteDiscovery",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.RouteDiscovery.route",
+                ".meshtastic.RouteDiscovery.route_back",
+            ],
+            Config::new().max_len(8),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.RouteDiscovery.snr_towards",
+                ".meshtastic.RouteDiscovery.snr_back",
+            ],
+            Config::new().max_len(8).int_size(IntSize::S8),
         )
         .configure(
             ".meshtastic.NodeInfo",

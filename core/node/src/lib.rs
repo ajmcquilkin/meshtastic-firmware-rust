@@ -7,8 +7,8 @@ mod cipher;
 mod store;
 
 use mesh_data::{
-    Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RoutingError, RxMeta, encode_routing,
-    encode_user,
+    Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
+    encode_routing, encode_user,
 };
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
@@ -586,16 +586,9 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                     decrypted: false,
                 }))
             }
-            Some(_) => {
-                let data = Data::decode(self.scratch.as_slice()).ok()?;
-                let class = tx_class_for(&data);
-                let duplicate = if header.id.is_some() {
-                    self.router
-                        .hear(now, &frame, signal.snr, class, &mut self.rng)
-                        == Receipt::Duplicate
-                } else {
-                    false
-                };
+            Some(slot) => {
+                let decoded = Data::decode(self.scratch.as_slice()).ok()?;
+                let class = tx_class_for(&decoded);
                 let addressing = if header.to.as_u32() == self.num.get() {
                     Addressing::ToUs
                 } else if header.to.is_broadcast() {
@@ -603,9 +596,32 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                 } else {
                     Addressing::Overheard
                 };
-                if data.portnum == PortNum::ROUTING_APP
+                let portnum = decoded.portnum;
+                let request_id = decoded.request_id;
+                let hear_frame = if should_stamp_traceroute(&decoded, &header, addressing) {
+                    let mut payload_copy = [0u8; DATA_MAX_PAYLOAD];
+                    let payload_n = decoded.payload.len();
+                    let dst = payload_copy.get_mut(..payload_n)?;
+                    dst.copy_from_slice(decoded.payload);
+                    let data = Data {
+                        payload: payload_copy.get(..payload_n)?,
+                        ..decoded
+                    };
+                    self.stamp_traceroute_relay(&header, &data, signal, slot)
+                        .unwrap_or(frame)
+                } else {
+                    frame
+                };
+                let duplicate = if header.id.is_some() {
+                    self.router
+                        .hear(now, &hear_frame, signal.snr, class, &mut self.rng)
+                        == Receipt::Duplicate
+                } else {
+                    false
+                };
+                if portnum == PortNum::ROUTING_APP
                     && addressing == Addressing::ToUs
-                    && let Some(id) = PacketId::new(data.request_id)
+                    && let Some(id) = PacketId::new(request_id)
                 {
                     let _ = self.clear_pending(id);
                 }
@@ -682,6 +698,71 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             None => PacketId::ONE,
         }
     }
+
+    fn stamp_traceroute_relay(
+        &mut self,
+        header: &Header,
+        data: &Data<'_>,
+        signal: Signal,
+        slot: KeySlot,
+    ) -> Option<Frame> {
+        let orig = self.scratch;
+        let towards = data.request_id == 0;
+        let hops = RouteDiscovery::hops_taken(
+            header.hop_start.as_u8(),
+            header.hop_limit.as_u8(),
+            data.bitfield.is_some(),
+        );
+        let mut rd = RouteDiscovery::decode(data.payload).ok()?;
+        rd.apply_relay_hop(self.num.get(), signal.snr.quarter_db(), hops, towards);
+        let mut rd_bytes = [0u8; DATA_MAX_PAYLOAD];
+        let rn = match rd.encode(&mut rd_bytes) {
+            Ok(n) => n,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        let Some(payload) = rd_bytes.get(..rn) else {
+            self.scratch = orig;
+            return None;
+        };
+        let stamped = Data { payload, ..*data };
+        let mut data_bytes = [0u8; PAYLOAD_CAP];
+        let dn = match stamped.encode(&mut data_bytes) {
+            Ok(n) => n,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        let Some(plain) = data_bytes.get(..dn) else {
+            self.scratch = orig;
+            return None;
+        };
+        if self.scratch.fill_from_slice(plain).is_err() {
+            self.scratch = orig;
+            return None;
+        }
+        let plaintext = self.scratch;
+        if self
+            .cipher
+            .seal(slot, header, None, 0, &mut self.scratch)
+            .is_err()
+        {
+            self.scratch = orig;
+            return None;
+        }
+        let sealed = match Frame::new(header, self.scratch.as_slice()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        self.scratch = plaintext;
+        Some(sealed)
+    }
 }
 
 fn data_is_valid(bytes: &[u8]) -> bool {
@@ -697,6 +778,12 @@ fn tx_class_for(data: &Data<'_>) -> TxClass {
         PortNum::RoutingApp => TxClass::once(Priority::ACK),
         _ => TxClass::once(Priority::DEFAULT),
     }
+}
+
+fn should_stamp_traceroute(data: &Data<'_>, header: &Header, addressing: Addressing) -> bool {
+    data.portnum == PortNum::TRACEROUTE_APP
+        && addressing != Addressing::ToUs
+        && header.hop_limit.as_u8() > 0
 }
 
 fn cap_hops(requested: Hops, max: Hops) -> Hops {
@@ -1689,5 +1776,187 @@ mod tests {
                 .is_none()
         );
         assert!(inhibited.next_wake().is_none());
+    }
+
+    fn traceroute_frame(
+        from: u32,
+        to: Destination,
+        id: u32,
+        hop_start: u8,
+        hop_limit: u8,
+        request_id: u32,
+        payload: &[u8],
+    ) -> Frame {
+        let header = Header {
+            to,
+            from: NodeNum::new(from).expect("from"),
+            id: PacketId::new(id),
+            hop_limit: Hops::new(hop_limit).expect("lim"),
+            hop_start: Hops::new(hop_start).expect("start"),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let data = Data {
+            portnum: PortNum::TRACEROUTE_APP,
+            payload,
+            request_id,
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut buf = [0u8; 128];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    fn rx_discovery(payload: &[u8]) -> RouteDiscovery {
+        let data = Data::decode(payload).expect("data");
+        assert_eq!(data.portnum, PortNum::TRACEROUTE_APP);
+        RouteDiscovery::decode(data.payload).expect("rd")
+    }
+
+    #[test]
+    fn traceroute_relay_appends_id_and_snr() {
+        struct Case {
+            name: &'static str,
+            dest: u32,
+            hop_start: u8,
+            hop_limit: u8,
+            request_id: u32,
+            prior: Option<(u32, i8)>,
+            want_tx: bool,
+        }
+        let cases = [
+            Case {
+                name: "overheard_request_first_hop",
+                dest: 0x33,
+                hop_start: 3,
+                hop_limit: 3,
+                request_id: 0,
+                prior: None,
+                want_tx: true,
+            },
+            Case {
+                name: "overheard_request_unknown_hops",
+                dest: 0x33,
+                hop_start: 3,
+                hop_limit: 1,
+                request_id: 0,
+                prior: None,
+                want_tx: true,
+            },
+            Case {
+                name: "overheard_request_prior_hop",
+                dest: 0x33,
+                hop_start: 3,
+                hop_limit: 2,
+                request_id: 0,
+                prior: Some((0x11, 8)),
+                want_tx: true,
+            },
+            Case {
+                name: "overheard_reply_route_back",
+                dest: 0x33,
+                hop_start: 3,
+                hop_limit: 3,
+                request_id: 0xAB,
+                prior: None,
+                want_tx: true,
+            },
+            Case {
+                name: "broadcast_request",
+                dest: u32::MAX,
+                hop_start: 3,
+                hop_limit: 3,
+                request_id: 0,
+                prior: None,
+                want_tx: true,
+            },
+            Case {
+                name: "destination_does_not_append",
+                dest: 2,
+                hop_start: 3,
+                hop_limit: 3,
+                request_id: 0,
+                prior: None,
+                want_tx: false,
+            },
+            Case {
+                name: "hop_limit_zero_does_not_relay",
+                dest: 0x33,
+                hop_start: 3,
+                hop_limit: 0,
+                request_id: 0,
+                prior: None,
+                want_tx: false,
+            },
+        ];
+        for case in cases {
+            let mut n = node();
+            let peer = NodeNum::new(9).expect("peer");
+            n.store_mut().record_mut(peer);
+            let towards = case.request_id == 0;
+            let mut payload_buf = [0u8; 64];
+            let mut start = RouteDiscovery::default();
+            let payload = if let Some((node, snr)) = case.prior {
+                start.apply_relay_hop(node, snr, Some(0), towards);
+                let pn = start.encode(&mut payload_buf).expect("prior");
+                payload_buf.get(..pn).expect("pl")
+            } else {
+                &[]
+            };
+            let to = if case.dest == u32::MAX {
+                Destination::BROADCAST
+            } else {
+                Destination::from_u32(case.dest)
+            };
+            let frame = traceroute_frame(
+                9,
+                to,
+                1,
+                case.hop_start,
+                case.hop_limit,
+                case.request_id,
+                payload,
+            );
+            let rx = match n.step(
+                Instant::ZERO,
+                Event::Received {
+                    bytes: frame.as_bytes(),
+                    signal: rx_signal(),
+                },
+            ) {
+                Some(Effect::Received(rx)) => rx_discovery(rx.payload),
+                other => panic!("{}: {other:?}", case.name),
+            };
+            let hops = RouteDiscovery::hops_taken(case.hop_start, case.hop_limit, true);
+            let mut want = start;
+            if case.want_tx {
+                want.apply_relay_hop(n.num().get(), 20, hops, towards);
+            }
+            assert_eq!(rx, want, "rx {}", case.name);
+            if case.want_tx {
+                let wake = n.next_wake().expect(case.name);
+                let tx = take_tx(&mut n, wake).expect(case.name);
+                let header = tx.header().expect("hdr");
+                assert_eq!(
+                    header.hop_limit.as_u8(),
+                    case.hop_limit.saturating_sub(1),
+                    "hops {}",
+                    case.name
+                );
+                assert_eq!(
+                    header.relay_node,
+                    Some(n.num().relay_byte()),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(rx_discovery(tx.payload()), want, "tx {}", case.name);
+            } else {
+                assert!(n.next_wake().is_none(), "tx {}", case.name);
+            }
+        }
     }
 }
