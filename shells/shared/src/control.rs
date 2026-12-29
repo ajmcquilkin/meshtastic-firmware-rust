@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use mesh_data::{
-    ConfigKind, DecodeError, DeviceConfig, FromRadio, PersistError, ToRadio, WANT_CONFIG_FRAMES,
-    encode_from_radio, encode_from_radio_id,
+    ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, MESHRS_VERSION, MeshrsFromRadio,
+    MeshrsToRadio, PersistError, ToRadio, WANT_CONFIG_FRAMES, decode_meshrs_to_radio,
+    encode_from_radio, encode_from_radio_id, encode_meshrs_from_radio,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +35,20 @@ pub enum Outcome {
     Disconnect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshrsCommand {
+    Hello { version: u32 },
+    SetConfigExt(ConfigExt),
+    GetConfigExt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshrsOutcome {
+    Hello { version: u32 },
+    ConfigExt,
+    ConfigExtSet,
+}
+
 pub trait Device {
     fn config(&self) -> DeviceConfig;
     fn set_config(&mut self, cfg: DeviceConfig) -> Result<(), ControlError>;
@@ -48,8 +63,10 @@ pub trait Device {
 pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, ControlError> {
     match cmd {
         Command::SetConfig(cfg) => {
-            cfg.validate().map_err(map_persist)?;
-            dev.set_config(cfg)?;
+            let mut live = dev.config();
+            live.lora = cfg.lora;
+            live.validate().map_err(map_persist)?;
+            dev.set_config(live)?;
             Ok(Outcome::ConfigSet)
         }
         Command::GetConfig(ConfigKind::Lora) => Ok(Outcome::Config),
@@ -64,6 +81,49 @@ pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, Contr
         Command::WantConfig(id) => Ok(Outcome::ConfigNonce(id)),
         Command::Heartbeat => Ok(Outcome::Heartbeat),
         Command::Disconnect => Ok(Outcome::Disconnect),
+    }
+}
+
+pub fn handle_meshrs<D: Device>(
+    dev: &mut D,
+    cmd: MeshrsCommand,
+) -> Result<MeshrsOutcome, ControlError> {
+    match cmd {
+        MeshrsCommand::Hello { version: 0 } => Err(ControlError::Invalid),
+        MeshrsCommand::Hello { .. } => Ok(MeshrsOutcome::Hello {
+            version: MESHRS_VERSION,
+        }),
+        MeshrsCommand::SetConfigExt(ext) => {
+            let mut live = dev.config();
+            live.ext = ext;
+            live.validate().map_err(map_persist)?;
+            dev.set_config(live)?;
+            Ok(MeshrsOutcome::ConfigExtSet)
+        }
+        MeshrsCommand::GetConfigExt => Ok(MeshrsOutcome::ConfigExt),
+    }
+}
+
+pub fn from_meshrs_bytes(bytes: &[u8]) -> Result<MeshrsCommand, ControlError> {
+    match decode_meshrs_to_radio(bytes).map_err(map_decode)? {
+        MeshrsToRadio::Hello { version } => Ok(MeshrsCommand::Hello { version }),
+        MeshrsToRadio::SetConfig(ext) => Ok(MeshrsCommand::SetConfigExt(ext)),
+        MeshrsToRadio::GetConfig => Ok(MeshrsCommand::GetConfigExt),
+    }
+}
+
+pub fn encode_meshrs_outcome<D: Device>(
+    dev: &D,
+    outcome: MeshrsOutcome,
+    out: &mut [u8],
+) -> Result<usize, mesh_data::EncodeError> {
+    match outcome {
+        MeshrsOutcome::Hello { version } => {
+            encode_meshrs_from_radio(MeshrsFromRadio::Hello { version }, out)
+        }
+        MeshrsOutcome::ConfigExt | MeshrsOutcome::ConfigExtSet => {
+            encode_meshrs_from_radio(MeshrsFromRadio::Config(dev.config().ext), out)
+        }
     }
 }
 
@@ -151,8 +211,9 @@ mod tests {
         assert_control_handle,
     };
     use mesh_data::{
-        ConfigStore, DecodedFromRadio, FrameDecoder, LoRaConfig, ModemPreset, RamConfigStore,
-        RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame,
+        ConfigExt, ConfigStore, DecodedFromRadio, FirehoseMode, FrameDecoder, FrameKind,
+        LoRaConfig, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore, RegionCode,
+        WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
         encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
         encode_to_radio_set_config, encode_to_radio_text, encode_to_radio_want_config,
     };
@@ -242,6 +303,7 @@ mod tests {
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
             },
+            ..DeviceConfig::FACTORY
         }
     }
 
@@ -403,7 +465,64 @@ mod tests {
             got = dec.push(*b).unwrap();
         }
         let body = got.expect("frame");
-        assert_eq!(drive_phone(&mut phone, body), Ok(Outcome::ConfigSet));
+        assert_eq!(body.kind, FrameKind::PhoneApi);
+        assert_eq!(
+            drive_phone(&mut phone, body.payload),
+            Ok(Outcome::ConfigSet)
+        );
         assert!(phone.config().lora.tx_enabled);
+    }
+
+    #[test]
+    fn meshrs_hello_and_config_ext_persist() {
+        let mut fake = Fake::default();
+        let mut buf = [0u8; 32];
+        let n = encode_meshrs_to_radio(MeshrsToRadio::Hello { version: 1 }, &mut buf).unwrap();
+        let cmd = from_meshrs_bytes(buf.get(..n).unwrap()).unwrap();
+        assert_eq!(
+            handle_meshrs(&mut fake, cmd),
+            Ok(MeshrsOutcome::Hello {
+                version: MESHRS_VERSION
+            })
+        );
+        let ext = ConfigExt {
+            firehose_mode: FirehoseMode::ALL,
+        };
+        assert_eq!(
+            handle_meshrs(&mut fake, MeshrsCommand::SetConfigExt(ext)),
+            Ok(MeshrsOutcome::ConfigExtSet)
+        );
+        assert_eq!(fake.config().ext, ext);
+        assert!(!fake.config().lora.tx_enabled);
+        fake.set_config(armed()).unwrap();
+        assert_eq!(
+            handle_meshrs(&mut fake, MeshrsCommand::SetConfigExt(ext)),
+            Ok(MeshrsOutcome::ConfigExtSet)
+        );
+        assert!(fake.config().lora.tx_enabled);
+        assert_eq!(fake.config().ext.firehose_mode, FirehoseMode::ALL);
+        let store = fake.store;
+        let rebooted = Fake {
+            store,
+            ..Fake::default()
+        };
+        assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
+        assert!(rebooted.config().lora.tx_enabled);
+        assert_eq!(
+            handle_meshrs(&mut Fake::default(), MeshrsCommand::Hello { version: 0 }),
+            Err(ControlError::Invalid)
+        );
+    }
+
+    #[test]
+    fn stock_set_config_does_not_own_config_ext() {
+        let mut fake = Fake::default();
+        let ext = ConfigExt {
+            firehose_mode: FirehoseMode::ALL,
+        };
+        handle_meshrs(&mut fake, MeshrsCommand::SetConfigExt(ext)).unwrap();
+        handle(&mut fake, Command::SetConfig(armed())).unwrap();
+        assert_eq!(fake.config().ext.firehose_mode, FirehoseMode::ALL);
+        assert!(fake.config().lora.tx_enabled);
     }
 }

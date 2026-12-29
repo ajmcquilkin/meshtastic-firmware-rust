@@ -50,8 +50,11 @@ async fn sleep_wake<Clk: Clock>(clock: &Clk, wake: Option<mesh_node::Instant>) {
 fn take_tx(effect: Option<Effect<'_>>, client: &mut impl ClientInterface) -> Option<Frame> {
     match effect {
         Some(Effect::Transmit(frame)) => Some(*frame),
-        Some(Effect::Deliver(delivery)) => {
-            client.deliver(delivery);
+        Some(Effect::Received(rx)) => {
+            client.hear(rx);
+            if let Some(delivery) = rx.stock_delivery() {
+                client.deliver(delivery);
+            }
             None
         }
         None => None,

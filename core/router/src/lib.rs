@@ -228,6 +228,10 @@ impl<const HISTORY: usize> Router<HISTORY> {
         Receipt::Heard
     }
 
+    pub fn opaque_seen(&self, from: u32, id: u32) -> bool {
+        self.opaque.contains(from, id)
+    }
+
     pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
         self.reroll_front(now, rng);
         let Ok(header) = frame.header() else {

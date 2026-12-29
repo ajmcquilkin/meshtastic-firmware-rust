@@ -8,13 +8,15 @@ pub mod control;
 pub mod mux;
 mod run;
 pub mod sx1262;
+pub mod udp_mesh;
 
-use mesh_node::{Delivery, Event, Outgoing, SendError};
+use mesh_node::{ClassifiedRx, Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, PacketId};
 
 pub use mux::MuxRadio;
 pub use run::run;
+pub use udp_mesh::{decode_udp_mesh, encode_udp_mesh};
 
 pub trait Radio {
     type Error;
@@ -51,6 +53,9 @@ pub trait ClientInterface {
     async fn next_request(&mut self) -> Outgoing<'_>;
     fn on_request_result(&mut self, result: Result<PacketId, SendError>);
     fn deliver(&mut self, delivery: Delivery<'_>);
+    fn hear(&mut self, rx: ClassifiedRx<'_>) {
+        let _ = rx;
+    }
 }
 
 #[cfg(test)]

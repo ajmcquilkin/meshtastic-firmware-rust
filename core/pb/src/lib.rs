@@ -20,3 +20,7 @@
 #![allow(clippy::all, reason = "micropb-gen output is not hand-written")]
 
 include!(concat!(env!("OUT_DIR"), "/meshtastic.rs"));
+
+pub mod meshrs {
+    include!(concat!(env!("OUT_DIR"), "/meshrs.rs"));
+}

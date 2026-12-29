@@ -345,7 +345,10 @@ mod tests {
                 signal: lora_sig,
             },
         );
-        assert!(matches!(first, None | Some(Effect::Deliver(_))));
+        match first {
+            Some(Effect::Received(ref rx)) if !rx.meta.duplicate => {}
+            other => panic!("first copy: {other:?}"),
+        }
         let second = node.step(
             Instant::from_millis(1),
             Event::Received {
@@ -353,7 +356,10 @@ mod tests {
                 signal: udp_sig,
             },
         );
-        assert!(second.is_none());
+        match second {
+            Some(Effect::Received(rx)) if rx.meta.duplicate => {}
+            other => panic!("second copy: {other:?}"),
+        }
         let mut rng = Seq(1);
         let mut router: mesh_router::Router = mesh_router::Router::new(num, Modem::LONG_FAST);
         assert_eq!(

@@ -6,6 +6,7 @@ mod board;
 mod client;
 mod clock;
 mod device;
+mod heard;
 mod logbuf;
 mod lora;
 mod net;
@@ -15,6 +16,7 @@ mod ota_key;
 mod persist;
 mod radio;
 mod rng;
+mod stream;
 mod usb;
 
 use embassy_executor::Spawner;
@@ -119,7 +121,6 @@ async fn main(spawner: Spawner) {
     net::join_mesh(stack).await;
 
     device::spawn_or_reset(&spawner, spawner.spawn(net::phone_4403_task(stack, flash)));
-    device::spawn_or_reset(&spawner, spawner.spawn(net::phone_4404_task(stack, flash)));
     device::spawn_or_reset(&spawner, spawner.spawn(usb::usb_task(p.USBD, flash)));
 
     let self_num = board::node_num();

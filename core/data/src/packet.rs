@@ -78,6 +78,7 @@ impl<'a> MeshPacket<'a> {
             next_hop: self.next_hop,
             relay_node: self.relay_node,
             payload_variant,
+            ..pb::MeshPacket::default()
         };
         encode_pb(&msg, out)
     }

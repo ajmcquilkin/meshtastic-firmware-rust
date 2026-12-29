@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::{
-    ConfigKind, ConfigStore, DeviceConfig, LoRaConfig, ModemPreset, RamConfigStore, RegionCode,
+    ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset,
+    RamConfigStore, RegionCode,
 };
 use mesh_shell_shared::contract::{
     assert_config_persists_across_reboot, assert_control_boot_tx_inhibited, assert_control_handle,
 };
-use mesh_shell_shared::control::{Command, ControlError, Device, Outcome, handle};
+use mesh_shell_shared::control::{
+    Command, ControlError, Device, MeshrsCommand, MeshrsOutcome, Outcome, handle, handle_meshrs,
+};
 
 struct SimDevice {
     store: RamConfigStore,
@@ -56,6 +59,7 @@ fn armed() -> DeviceConfig {
             region: RegionCode::US,
             modem_preset: ModemPreset::LONG_FAST,
         },
+        ..DeviceConfig::FACTORY
     }
 }
 
@@ -86,4 +90,26 @@ fn sim_config_set_get_validate_persist() {
         ),
         Err(ControlError::Invalid)
     );
+}
+
+#[test]
+fn sim_config_ext_set_get_persist_and_stock_does_not_own_it() {
+    let mut dev = SimDevice::new(RamConfigStore::new());
+    let ext = ConfigExt {
+        firehose_mode: FirehoseMode::ALL,
+    };
+    assert_eq!(
+        handle_meshrs(&mut dev, MeshrsCommand::SetConfigExt(ext)),
+        Ok(MeshrsOutcome::ConfigExtSet)
+    );
+    assert_eq!(
+        handle_meshrs(&mut dev, MeshrsCommand::GetConfigExt),
+        Ok(MeshrsOutcome::ConfigExt)
+    );
+    assert_eq!(dev.config().ext, ext);
+    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    assert_eq!(dev.config().ext.firehose_mode, FirehoseMode::ALL);
+    let rebooted = SimDevice::new(dev.store);
+    assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
+    assert!(rebooted.config().lora.tx_enabled);
 }

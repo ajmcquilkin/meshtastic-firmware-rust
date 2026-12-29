@@ -7,6 +7,7 @@ mod node_store;
 mod radio;
 mod rng;
 
+use mesh_data::HeardSlot;
 use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Outgoing, Rng, Signal};
 use mesh_router::Modem;
 
@@ -30,6 +31,7 @@ pub struct Sim {
     radio: Medium,
     clock: EventClock,
     pub deliveries: Vec<LoggedDelivery>,
+    pub heard: Vec<HeardSlot>,
     pub txs: Vec<LoggedTx>,
     events: u64,
 }
@@ -41,6 +43,7 @@ impl Sim {
             radio: Medium::new(seed),
             clock: EventClock::new(),
             deliveries: Vec::new(),
+            heard: Vec::new(),
             txs: Vec::new(),
             events: 0,
         }
@@ -196,11 +199,6 @@ impl Sim {
     }
 
     fn apply(&mut self, i: usize, now: Instant, event: Event<'_>) {
-        let Some(node) = self.nodes.get_mut(i) else {
-            return;
-        };
-        let sender = node.num();
-        let modem = node.modem();
         enum Pending {
             Tx {
                 bytes: Vec<u8>,
@@ -215,20 +213,40 @@ impl Sim {
             },
             None,
         }
-        let pending = match node.step(now, event) {
-            Some(Effect::Transmit(frame)) => Pending::Tx {
-                bytes: frame.as_bytes().to_vec(),
-                air: modem.airtime_ms(frame.len()),
-                header: frame.header().ok(),
-                sender,
-            },
-            Some(Effect::Deliver(Delivery { header, plaintext })) => Pending::Deliver {
-                header,
-                plaintext: plaintext.to_vec(),
-                node: sender,
-            },
-            None => Pending::None,
+        let (pending, heard) = {
+            let Some(node) = self.nodes.get_mut(i) else {
+                return;
+            };
+            let sender = node.num();
+            let modem = node.modem();
+            match node.step(now, event) {
+                Some(Effect::Transmit(frame)) => (
+                    Pending::Tx {
+                        bytes: frame.as_bytes().to_vec(),
+                        air: modem.airtime_ms(frame.len()),
+                        header: frame.header().ok(),
+                        sender,
+                    },
+                    None,
+                ),
+                Some(Effect::Received(rx)) => {
+                    let slot = rx.to_slot();
+                    let pending = match rx.stock_delivery() {
+                        Some(Delivery { header, plaintext }) => Pending::Deliver {
+                            header,
+                            plaintext: plaintext.to_vec(),
+                            node: sender,
+                        },
+                        None => Pending::None,
+                    };
+                    (pending, slot)
+                }
+                None => (Pending::None, None),
+            }
         };
+        if let Some(slot) = heard {
+            self.heard.push(slot);
+        }
         match pending {
             Pending::Tx {
                 bytes,

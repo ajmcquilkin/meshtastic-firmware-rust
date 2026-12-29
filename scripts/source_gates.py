@@ -367,11 +367,28 @@ TRANSPORT_FORBIDDEN = (
     (re.compile(r"\bTextOut\b"), "TextOut"),
     (re.compile(r"SCB::sys_reset"), "SCB::sys_reset"),
     (re.compile(r"\bhandle_lora_tx\b"), "handle_lora_tx"),
+    (re.compile(r"\bto_command_bytes\b"), "to_command_bytes"),
+    (re.compile(r"\bhandle_meshrs\b"), "handle_meshrs"),
+    (re.compile(r"\bFrameDecoder\b"), "FrameDecoder"),
+    (re.compile(r"\bStreamScan\b"), "StreamScan"),
+    (re.compile(r"\bpersist::save\b"), "persist::save"),
+    (re.compile(r"\bapply_ota\b"), "apply_ota"),
+    (re.compile(r"\bMOTA_MAGIC\b"), "MOTA_MAGIC"),
+    (re.compile(r"\bencode_stock_packet\b"), "encode_stock_packet"),
+    (re.compile(r"\bencode_phone_outcome\b"), "encode_phone_outcome"),
+)
+
+REMOVED_SURFACE_ROOTS = (ROOT / "shells" / "rak4631",)
+REMOVED_SURFACES = (
+    (re.compile(r"\b4404\b"), "4404"),
     (re.compile(r"\bparse_http\b"), "parse_http"),
     (re.compile(r"\bHttpKind\b"), "HttpKind"),
     (re.compile(r"HTTP/1\.0"), "HTTP/1.0"),
     (re.compile(r"accept\(80\)"), "accept(80)"),
 )
+
+MESHTASTIC_PROTO_PREFIX = "third_party/meshtastic-protobufs/"
+MESHR_PROTO_PREFIX = "proto/meshrs/"
 
 
 def check_transport_agnostic_control() -> int:
@@ -392,18 +409,52 @@ def check_transport_agnostic_control() -> int:
                         "transports must call mesh_shell_shared::control"
                     )
                     errors += 1
-        if "mesh_shell_shared::control" not in text and "control::" not in text:
-            fail(f"{rel}: transport must use mesh_shell_shared::control")
+        if "crate::stream" not in text and "stream::serve" not in text:
+            fail(f"{rel}: transport must call crate::stream")
             errors += 1
+    return errors
+
+
+def check_removed_surfaces() -> int:
+    errors = 0
+    files: list[Path] = []
+    for root in REMOVED_SURFACE_ROOTS:
+        files.extend(rust_files(root))
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        code, _ = scan_rust(text)
+        for lineno, line in enumerate(code.splitlines(), 1):
+            for regex, name in REMOVED_SURFACES:
+                if regex.search(line):
+                    fail(f"{rel}:{lineno}: {name} is not a current surface")
+                    errors += 1
     return errors
 
 
 def check_proto_isolation() -> int:
     errors = 0
     for rel in git_ls_files("*.proto"):
-        if not rel.startswith("third_party/meshtastic-protobufs/"):
-            fail(f"{rel}: .proto files must live only in third_party/meshtastic-protobufs")
-            errors += 1
+        if rel.startswith(MESHTASTIC_PROTO_PREFIX):
+            continue
+        if rel.startswith(MESHR_PROTO_PREFIX):
+            continue
+        fail(
+            f"{rel}: .proto files must live in {MESHTASTIC_PROTO_PREFIX} "
+            f"(GPL Meshtastic) or {MESHR_PROTO_PREFIX} (MIT meshrs.v1)"
+        )
+        errors += 1
+    meshr_root = ROOT / "proto" / "meshrs"
+    if meshr_root.is_dir():
+        for path in sorted(meshr_root.rglob("*.proto")):
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(ROOT).as_posix()
+            if "SPDX-License-Identifier: MIT OR Apache-2.0" not in text:
+                fail(f"{rel}: meshrs proto must be SPDX MIT OR Apache-2.0")
+                errors += 1
+            if "package meshrs.v1" not in text:
+                fail(f"{rel}: meshrs proto must use package meshrs.v1")
+                errors += 1
     for rel in git_ls_files("*.rs"):
         if rel.startswith("third_party/"):
             continue
@@ -433,6 +484,7 @@ def main(argv: list[str]) -> int:
     errors += check_todo_comments(rust_files(ROOT / "core", ROOT / "shells"))
     errors += check_proto_isolation()
     errors += check_transport_agnostic_control()
+    errors += check_removed_surfaces()
     if errors:
         fail(f"{errors} violation(s)")
         return 1

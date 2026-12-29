@@ -10,7 +10,7 @@ WisBlock IO SPI to W5100S on **SPIM2** (not SPIM3 — nRF52840 erratum 198 corru
 
 On-board SX1262 on **SPIM1** (`TWISPI1`; Meshtastic `variants/nrf52840/rak4631/variant.h`): SCK `P1.11`, MOSI `P1.12`, MISO `P1.13`, NSS `P1.10`, RESET `P1.06`, BUSY `P1.14`, DIO1 `P1.15`, antenna power `P1.05`. DIO2 is RF switch (do not drive `P1.07` / TXEN). DIO3 is 1.8 V TCXO. US LongFast: 906.875 MHz, SF11, BW250, CR 4/5, sync `0x2b` → SX126x `0x24B4`, preamble 16. LoRa TX is **inhibited** at factory default (`DeviceConfig` `lora.tx_enabled = false`). Arm via PhoneAPI `AdminMessage.set_config` (`lora.tx_enabled`, `region`, `modem_preset`); the value is persisted at `0xF2000` and restored on boot. UDP mesh TX is unaffected.
 
-Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K). DeviceConfig persist is `0xF2000..0xF3000` (one 4 KiB NVMC page): after DFU (`0xF2000`) and before Adafruit settings (`0xF4000`), with a 4 KiB unused gap at `0xF3000..0xF4000`. Format: `MCFG` + version + length + CRC-32 + packed `LoRaConfig`.
+Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K). DeviceConfig persist is `0xF2000..0xF3000` (one 4 KiB NVMC page): after DFU (`0xF2000`) and before Adafruit settings (`0xF4000`), with a 4 KiB unused gap at `0xF3000..0xF4000`. Format: `MCFG` + version + length + CRC-32 + packed `LoRaConfig` + `ConfigExt`. Blank, corrupt, or version-mismatched flash loads factory default (`tx_enabled = false`).
 
 App USB CDC-ACM (VID:PID `1209:4631`) is independent of the Adafruit UF2 bootloader's USB.
 
@@ -52,9 +52,7 @@ The new image pets the 30 s bootloader WDT only after `mark_booted` succeeds (DH
 
 DHCP on W5100S. Then:
 
-- TCP `:4403` — framed PhoneAPI (`0x94 0xC3` `ToRadio`/`FromRadio`) and MOTA OTA. Stock `meshtastic --host 192.168.2.5 --info` uses this port (`DEFAULT_TCP_PORT = 4403`). UDP mesh already binds `:4403`; TCP and UDP share the number, not the socket.
-- TCP `:4404` — same PhoneAPI + MOTA demux as `:4403` (legacy port from earlier firmware)
-- USB CDC-ACM — MOTA OTA (`scripts/ota usb`) or framed PhoneAPI; wake bytes (`0xC3`×32) are skipped until MOTA or `0x94 0xC3`
+- TCP `:4403` — framed PhoneAPI (`0x94 0xC3` `ToRadio`/`FromRadio`), opt-in `meshrs.v1` (`0x94 0xC4` after `Hello`), and MOTA OTA. Stock `meshtastic --host 192.168.2.5 --info` uses this port (`DEFAULT_TCP_PORT = 4403`). UDP mesh already binds `:4403`; TCP and UDP share the number, not the socket.
+- USB CDC-ACM — MOTA OTA (`scripts/ota usb`) or framed PhoneAPI / `meshrs.v1`; wake bytes (`0xC3`×32) are skipped until MOTA, `0x94 0xC3`, or `0x94 0xC4`
 - UDP `224.0.0.69:4403` and `239.0.0.69:4403` — protobuf `MeshPacket` (LongFast / `AQ==`)
 - LoRa SX1262 — raw Meshtastic frames; `MuxRadio` fans TX to both, router history dedups RX echo
-- No HTTP. Control, status, logs, and OTA are PhoneAPI / MOTA only.
