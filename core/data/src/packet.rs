@@ -239,7 +239,7 @@ mod tests {
             &[0x0D, 0x01, 0x00, 0x00, 0x00, 0x2A, 0x00]
         );
         let got = MeshPacket::decode(buf.get(..n).expect("slice")).expect("d");
-        assert_eq!(got.encrypted, Some(&[][..]));
+        assert_eq!(got, msg);
     }
 
     #[test]
@@ -251,7 +251,7 @@ mod tests {
         };
         let (buf, n) = encode_to(&msg);
         let got = MeshPacket::decode(buf.get(..n).expect("slice")).expect("d");
-        assert_eq!(got.encrypted, None);
+        assert_eq!(got, msg);
     }
 
     #[test]
@@ -293,10 +293,10 @@ mod tests {
         };
         let (buf, n) = encode_to(&msg);
         assert_eq!(buf.get(..n).expect("slice"), GOLDEN_UDP_LONGFAST_HELLO);
-        let got = MeshPacket::decode(GOLDEN_UDP_LONGFAST_HELLO).expect("d");
-        assert_eq!(got.encrypted, Some(GOLDEN_LONGFAST_HELLO_CT));
-        assert_eq!(got.channel, 8);
-        assert_eq!(got.from, 0x1234_5678);
+        assert_eq!(
+            MeshPacket::decode(GOLDEN_UDP_LONGFAST_HELLO).expect("d"),
+            msg
+        );
     }
 
     #[test]
@@ -320,16 +320,34 @@ mod tests {
         let mut wire = GOLDEN_BROADCAST_ENCRYPTED.to_vec();
         wire.extend_from_slice(&[0x45, 0x00, 0x00, 0x00, 0x00]);
         let msg = MeshPacket::decode(&wire).expect("d");
-        assert_eq!(msg.encrypted, Some(&[0xAA, 0xBB][..]));
-        assert_eq!(msg.from, 0x1234_5678);
+        assert_eq!(
+            msg,
+            MeshPacket {
+                from: 0x1234_5678,
+                to: u32::MAX,
+                channel: 8,
+                encrypted: Some(&[0xAA, 0xBB]),
+                id: 1,
+                hop_limit: 3,
+                hop_start: 3,
+                relay_node: 0x78,
+                ..MeshPacket::default()
+            }
+        );
     }
 
     #[test]
     fn decoded_payload_is_ignored() {
         let wire = [0x22, 0x02, 0x08, 0x01, 0x0D, 0x02, 0x00, 0x00, 0x00];
         let msg = MeshPacket::decode(&wire).expect("d");
-        assert_eq!(msg.encrypted, None);
-        assert_eq!(msg.from, 2);
+        assert_eq!(
+            msg,
+            MeshPacket {
+                from: 2,
+                encrypted: None,
+                ..MeshPacket::default()
+            }
+        );
     }
 
     /// Live UDP datagrams from GitHub Actions `interop` vs
@@ -360,39 +378,48 @@ mod tests {
 
     #[test]
     fn live_meshtasticd_host_text_datagram() {
-        let msg = MeshPacket::decode(GOLDEN_UDP_HOST_FROM_HOST).expect("d");
-        assert_eq!(msg.from, 10);
-        assert_eq!(msg.to, u32::MAX);
-        assert_eq!(msg.channel, 8);
-        assert_eq!(msg.encrypted, Some(GOLDEN_UDP_HOST_CT));
-        assert_eq!(msg.id, 0x765F_1800);
-        assert_eq!(msg.hop_limit, 3);
-        assert_eq!(msg.hop_start, 3);
-        assert_eq!(msg.relay_node, 10);
+        let want = MeshPacket {
+            from: 10,
+            to: u32::MAX,
+            channel: 8,
+            encrypted: Some(GOLDEN_UDP_HOST_CT),
+            id: 0x765F_1800,
+            hop_limit: 3,
+            hop_start: 3,
+            relay_node: 10,
+            ..MeshPacket::default()
+        };
+        assert_eq!(
+            MeshPacket::decode(GOLDEN_UDP_HOST_FROM_HOST).expect("d"),
+            want
+        );
     }
 
     #[test]
     fn live_meshtasticd_relays_host_with_decremented_hops() {
         let orig = MeshPacket::decode(GOLDEN_UDP_HOST_FROM_HOST).expect("o");
-        let relay = MeshPacket::decode(GOLDEN_UDP_D_RELAY_HOST).expect("r");
-        assert_eq!(relay.from, orig.from);
-        assert_eq!(relay.id, orig.id);
-        assert_eq!(relay.encrypted, orig.encrypted);
-        assert_eq!(relay.hop_limit, orig.hop_limit.saturating_sub(1));
-        assert_eq!(relay.hop_start, orig.hop_start);
-        assert_eq!(relay.relay_node, 0x60);
+        let mut want = orig;
+        want.hop_limit = orig.hop_limit.saturating_sub(1);
+        want.relay_node = 0x60;
+        assert_eq!(
+            MeshPacket::decode(GOLDEN_UDP_D_RELAY_HOST).expect("r"),
+            want
+        );
     }
 
     #[test]
     fn live_meshtasticd_text_datagram() {
-        let msg = MeshPacket::decode(GOLDEN_UDP_D_FROM_D).expect("d");
-        assert_eq!(msg.from, 0x0507_5360);
-        assert_eq!(msg.to, u32::MAX);
-        assert_eq!(msg.channel, 8);
-        assert_eq!(msg.encrypted, Some(GOLDEN_UDP_D_CT));
-        assert_eq!(msg.id, 0x49E8_03E5);
-        assert_eq!(msg.hop_limit, 3);
-        assert_eq!(msg.hop_start, 3);
-        assert_eq!(msg.relay_node, 0x60);
+        let want = MeshPacket {
+            from: 0x0507_5360,
+            to: u32::MAX,
+            channel: 8,
+            encrypted: Some(GOLDEN_UDP_D_CT),
+            id: 0x49E8_03E5,
+            hop_limit: 3,
+            hop_start: 3,
+            relay_node: 0x60,
+            ..MeshPacket::default()
+        };
+        assert_eq!(MeshPacket::decode(GOLDEN_UDP_D_FROM_D).expect("d"), want);
     }
 }

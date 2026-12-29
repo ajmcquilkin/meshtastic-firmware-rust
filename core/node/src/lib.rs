@@ -651,6 +651,7 @@ fn retry_deadline(now: Instant, modem: Modem, len: usize, hop: Hops) -> Instant 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{HeardIds, HeardSlot};
 
     struct Seq(u32);
     impl Rng for Seq {
@@ -1002,7 +1003,189 @@ mod tests {
                 signal: sig,
             },
         ) {
-            Some(Effect::Received(rx)) => assert!(rx.meta.duplicate),
+            Some(Effect::Received(rx)) => {
+                assert_eq!(
+                    rx.meta,
+                    RxMeta {
+                        duplicate: true,
+                        relayed_by_us: false,
+                        rssi_dbm: -73,
+                        snr_quarter_db: 20,
+                    }
+                );
+                assert_eq!(rx.addressing, Addressing::Opaque);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_queue_full_and_want_ack_on_unicast() {
+        let mut n = node();
+        let now = Instant::ZERO;
+        let bcast = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi");
+        for _ in 0..mesh_router::TX_QUEUE {
+            n.send(now, &bcast).expect("fill");
+        }
+        assert_eq!(n.send(now, &bcast), Err(SendError::QueueFull));
+
+        let mut n = node();
+        let dest = Destination::from(NodeNum::new(9).expect("peer"));
+        let mut uni = Outgoing::text(dest, Hops::DEFAULT, b"hi");
+        uni.want_ack = true;
+        n.send(now, &uni).expect("uni");
+        let wake = n.next_wake().expect("wake");
+        match n.step(wake, Event::Tick) {
+            Some(Effect::Transmit(frame)) => {
+                let h = frame.header().expect("h");
+                let mut want = h;
+                want.want_ack = true;
+                want.to = dest;
+                assert_eq!(h, want);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn own_from_is_ignored_and_to_slot_is_whole_value() {
+        let mut n = node();
+        let now = Instant::ZERO;
+        let own = text_frame(2, Destination::BROADCAST, 1, None);
+        assert!(
+            n.step(
+                now,
+                Event::Received {
+                    bytes: own.as_bytes(),
+                    signal: rx_signal(),
+                }
+            )
+            .is_none()
+        );
+
+        let peer = text_frame(9, Destination::BROADCAST, 2, None);
+        match n.step(
+            now,
+            Event::Received {
+                bytes: peer.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                let slot = rx.to_slot().expect("slot");
+                let want = HeardSlot::new(
+                    Addressing::Broadcast,
+                    RxMeta {
+                        duplicate: false,
+                        relayed_by_us: false,
+                        rssi_dbm: -73,
+                        snr_quarter_db: 20,
+                    },
+                    true,
+                    HeardIds {
+                        from: 9,
+                        to: Destination::BROADCAST.as_u32(),
+                        id: 2,
+                        channel: 0,
+                        hop_limit: Hops::DEFAULT.as_u8(),
+                        hop_start: Hops::DEFAULT.as_u8(),
+                        want_ack: false,
+                        via_mqtt: false,
+                        next_hop: 0,
+                        relay_node: 0,
+                    },
+                    rx.payload,
+                )
+                .expect("want");
+                assert_eq!(slot, want);
+                let hop0 = Header {
+                    to: Destination::BROADCAST,
+                    from: NodeNum::new(9).expect("from"),
+                    id: PacketId::new(8),
+                    hop_limit: Hops::ZERO,
+                    hop_start: Hops::ZERO,
+                    want_ack: false,
+                    via_mqtt: false,
+                    channel: ChannelHash::new(0),
+                    next_hop: None,
+                    relay_node: None,
+                };
+                let classified = ClassifiedRx {
+                    addressing: Addressing::Broadcast,
+                    meta: RxMeta {
+                        duplicate: false,
+                        relayed_by_us: false,
+                        rssi_dbm: 0,
+                        snr_quarter_db: 0,
+                    },
+                    header: hop0,
+                    payload: &[],
+                    decrypted: true,
+                };
+                assert_eq!(classified.stock_delivery(), None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn channel_cipher_nodes_deliver_text() {
+        let a_num = NodeNum::new(2).expect("a");
+        let b_num = NodeNum::new(3).expect("b");
+        let mut a: Node<ChannelCipher, Slot, Seq> = Node::new(
+            a_num,
+            Modem::LONG_FAST,
+            ChannelCipher::psk("LongFast", &[1]).expect("psk"),
+            Slot {
+                rec: NodeRecord { num: a_num },
+            },
+            Seq(0x2222_0000),
+        );
+        let mut b: Node<ChannelCipher, Slot, Seq> = Node::new(
+            b_num,
+            Modem::LONG_FAST,
+            ChannelCipher::psk("LongFast", &[1]).expect("psk"),
+            Slot {
+                rec: NodeRecord { num: b_num },
+            },
+            Seq(0x3333_0000),
+        );
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi");
+        a.send(Instant::ZERO, &msg).expect("send");
+        let wake = a.next_wake().expect("wake");
+        let mut bytes = [0u8; MAX_FRAME];
+        let n = match a.step(wake, Event::Tick) {
+            Some(Effect::Transmit(frame)) => {
+                let n = frame.len();
+                bytes
+                    .get_mut(..n)
+                    .expect("buf")
+                    .copy_from_slice(frame.as_bytes());
+                n
+            }
+            other => panic!("tx, got {other:?}"),
+        };
+        match b.step(
+            wake,
+            Event::Received {
+                bytes: bytes.get(..n).expect("rx"),
+                signal: Signal::from_snr(Snr::from_db(0)),
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::Broadcast);
+                let d = rx.stock_delivery().expect("stock");
+                let data = Data::decode(d.plaintext).expect("data");
+                assert_eq!(
+                    data,
+                    Data {
+                        portnum: PortNum::TEXT_MESSAGE_APP,
+                        payload: b"hi",
+                        bitfield: Some(0),
+                        ..Data::default()
+                    }
+                );
+            }
             other => panic!("{other:?}"),
         }
     }

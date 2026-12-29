@@ -477,53 +477,209 @@ mod tests {
 
     #[test]
     fn node_num_rejects_zero_and_broadcast() {
-        assert_eq!(NodeNum::new(0), None);
-        assert_eq!(NodeNum::new(u32::MAX), None);
-        assert_eq!(NodeNum::new(1).map(NodeNum::get), Some(1));
-        assert_eq!(NodeNum::ONE.get(), 1);
-        assert_eq!(
-            NodeNum::new(0xFFFF_FFFE).map(NodeNum::get),
-            Some(0xFFFF_FFFE)
-        );
+        struct Case {
+            name: &'static str,
+            n: u32,
+            want: Option<u32>,
+        }
+        let cases = [
+            Case {
+                name: "zero",
+                n: 0,
+                want: None,
+            },
+            Case {
+                name: "broadcast",
+                n: u32::MAX,
+                want: None,
+            },
+            Case {
+                name: "one",
+                n: 1,
+                want: Some(1),
+            },
+            Case {
+                name: "max_unicast",
+                n: 0xFFFF_FFFE,
+                want: Some(0xFFFF_FFFE),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                NodeNum::new(case.n).map(NodeNum::get),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
+        assert_eq!(NodeNum::ONE, NodeNum::new(1).expect("one"));
     }
 
     #[test]
     fn destination_broadcast_constants() {
-        assert!(Destination::BROADCAST.is_broadcast());
-        assert!(!Destination::BROADCAST.is_no_lora());
-        assert!(Destination::BROADCAST_NO_LORA.is_no_lora());
-        assert_eq!(Destination::BROADCAST_NO_LORA.as_u32(), 1);
-        let dest = Destination::from(sample_from());
-        assert_eq!(dest.as_u32(), 0x1234_5678);
+        struct Case {
+            name: &'static str,
+            dest: Destination,
+            as_u32: u32,
+            broadcast: bool,
+            no_lora: bool,
+        }
+        let cases = [
+            Case {
+                name: "broadcast",
+                dest: Destination::BROADCAST,
+                as_u32: u32::MAX,
+                broadcast: true,
+                no_lora: false,
+            },
+            Case {
+                name: "no_lora",
+                dest: Destination::BROADCAST_NO_LORA,
+                as_u32: 1,
+                broadcast: false,
+                no_lora: true,
+            },
+            Case {
+                name: "from_node",
+                dest: Destination::from(sample_from()),
+                as_u32: 0x1234_5678,
+                broadcast: false,
+                no_lora: false,
+            },
+            Case {
+                name: "from_u32_unicast",
+                dest: Destination::from_u32(0x0A0B_0C0D),
+                as_u32: 0x0A0B_0C0D,
+                broadcast: false,
+                no_lora: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(case.dest.as_u32(), case.as_u32, "case: {}", case.name);
+            assert_eq!(
+                case.dest.is_broadcast(),
+                case.broadcast,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(case.dest.is_no_lora(), case.no_lora, "case: {}", case.name);
+        }
     }
 
     #[test]
     fn packet_id_zero_is_none() {
-        assert_eq!(PacketId::new(0), None);
-        assert_eq!(PacketId::from_wire(0), None);
+        struct Case {
+            name: &'static str,
+            n: u32,
+            want: Option<PacketId>,
+        }
+        let one = PacketId::new(1).expect("id");
+        let cases = [
+            Case {
+                name: "new_zero",
+                n: 0,
+                want: None,
+            },
+            Case {
+                name: "from_wire_zero",
+                n: 0,
+                want: None,
+            },
+            Case {
+                name: "one",
+                n: 1,
+                want: Some(one),
+            },
+        ];
+        for case in cases {
+            assert_eq!(PacketId::new(case.n), case.want, "case: {}", case.name);
+            assert_eq!(
+                PacketId::from_wire(case.n),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
         assert_eq!(PacketId::to_wire(None), 0);
-        let id = PacketId::new(1).expect("id");
-        assert_eq!(id.get(), 1);
-        assert_eq!(PacketId::to_wire(Some(id)), 1);
+        assert_eq!(PacketId::to_wire(Some(one)), 1);
+        assert_eq!(PacketId::ONE, one);
     }
 
     #[test]
     fn hops_range_is_zero_to_seven() {
-        assert_eq!(Hops::new(0), Some(Hops::ZERO));
-        assert_eq!(Hops::new(7), Some(Hops::MAX));
-        assert_eq!(Hops::new(8), None);
-        assert_eq!(Hops::DEFAULT.as_u8(), 3);
-        assert_eq!(Hops::from_bits(0b1111_1010).as_u8(), 0b010);
+        struct Case {
+            name: &'static str,
+            n: u8,
+            want: Option<Hops>,
+        }
+        let cases = [
+            Case {
+                name: "zero",
+                n: 0,
+                want: Some(Hops::ZERO),
+            },
+            Case {
+                name: "default",
+                n: 3,
+                want: Some(Hops::DEFAULT),
+            },
+            Case {
+                name: "max",
+                n: 7,
+                want: Some(Hops::MAX),
+            },
+            Case {
+                name: "overflow",
+                n: 8,
+                want: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(Hops::new(case.n), case.want, "case: {}", case.name);
+        }
+        assert_eq!(
+            Hops::from_bits(0b1111_1010),
+            Hops::new(0b010).expect("bits")
+        );
     }
 
     #[test]
     fn relay_byte_maps_low_zero_to_ff() {
+        struct Case {
+            name: &'static str,
+            num: u32,
+            want: u8,
+        }
+        let cases = [
+            Case {
+                name: "low_zero",
+                num: 0x100,
+                want: 0xFF,
+            },
+            Case {
+                name: "passthrough",
+                num: 0xAB,
+                want: 0xAB,
+            },
+            Case {
+                name: "one",
+                num: 1,
+                want: 1,
+            },
+        ];
+        for case in cases {
+            let n = NodeNum::new(case.num).expect("node");
+            assert_eq!(n.relay_byte().get(), case.want, "case: {}", case.name);
+            assert_eq!(
+                RelayByte::from_node_num(n),
+                n.relay_byte(),
+                "case: {}",
+                case.name
+            );
+        }
         assert_eq!(RelayByte::from_wire(0), None);
         assert_eq!(RelayByte::to_wire(None), 0);
-        let n = NodeNum::new(0x100).expect("node 256");
-        assert_eq!(n.relay_byte().get(), 0xFF);
-        let n = NodeNum::new(0xAB).expect("node");
-        assert_eq!(n.relay_byte().get(), 0xAB);
+        assert_eq!(RelayByte::FF.get(), 0xFF);
     }
 
     #[test]
@@ -534,9 +690,36 @@ mod tests {
 
     #[test]
     fn parse_rejects_truncated_and_too_long() {
-        assert_eq!(Frame::parse(&[]), Err(WireError::Truncated));
-        assert_eq!(Frame::parse(&[0; 15]), Err(WireError::Truncated));
-        assert_eq!(Frame::parse(&[0; 256]), Err(WireError::TooLong));
+        struct Case {
+            name: &'static str,
+            raw: &'static [u8],
+            want: WireError,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                raw: &[],
+                want: WireError::Truncated,
+            },
+            Case {
+                name: "fifteen",
+                raw: &[0; 15],
+                want: WireError::Truncated,
+            },
+            Case {
+                name: "two_fifty_six",
+                raw: &[0; 256],
+                want: WireError::TooLong,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                Frame::parse(case.raw),
+                Err(case.want),
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]
@@ -568,13 +751,9 @@ mod tests {
         assert_eq!(frame.payload(), b"hi");
         let parsed = Frame::parse(frame.as_bytes()).expect("parse");
         assert_eq!(parsed, frame);
-        let got = parsed.header().expect("header");
-        assert_eq!(got.to, Destination::BROADCAST);
-        assert_eq!(got.from, sample_from());
-        assert_eq!(got.id, PacketId::new(1));
-        assert_eq!(got.hop_limit, Hops::DEFAULT);
-        assert_eq!(got.channel.as_u8(), 8);
-        assert_eq!(got.id.map(PacketId::get), Some(1));
+        assert_eq!(parsed.header().expect("header"), header);
+        assert!(!parsed.is_empty());
+        assert_eq!(parsed.len(), HEADER_LEN + 2);
     }
 
     #[test]
@@ -597,9 +776,10 @@ mod tests {
         let bytes = frame.as_bytes();
         assert_eq!(bytes.get(14).copied(), Some(0));
         assert_eq!(bytes.get(15).copied(), Some(0));
-        let got = frame.header().expect("header");
-        assert_eq!(got.next_hop, None);
-        assert_eq!(got.relay_node, None);
+        let mut expected = header;
+        expected.next_hop = None;
+        expected.relay_node = None;
+        assert_eq!(frame.header().expect("header"), expected);
 
         let mut raw = [0u8; 16];
         raw[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -635,9 +815,10 @@ mod tests {
         let next = RelayByte::from_wire(0xCD);
         let copied = frame.relay_copy(relay, next).expect("copy");
         assert_eq!(copied.payload(), b"ct");
-        let got = copied.header().expect("header");
-        assert_eq!(got.relay_node.map(RelayByte::get), Some(0xAB));
-        assert_eq!(got.next_hop.map(RelayByte::get), Some(0xCD));
+        let mut expected = header;
+        expected.relay_node = Some(relay);
+        expected.next_hop = next;
+        assert_eq!(copied.header().expect("header"), expected);
         assert_eq!(copied.as_bytes().get(15).copied(), Some(0xAB));
         assert_eq!(copied.as_bytes().get(14).copied(), Some(0xCD));
     }
@@ -663,9 +844,7 @@ mod tests {
         let flags = frame.as_bytes().get(12).copied().expect("flags");
         assert_ne!(flags & WANT_ACK_BIT, 0);
         assert_ne!(flags & VIA_MQTT_BIT, 0);
-        let got = frame.header().expect("header");
-        assert!(got.want_ack);
-        assert!(got.via_mqtt);
+        assert_eq!(frame.header().expect("header"), header);
     }
 
     /// Independent packer matching meshtastic/firmware@30ff12ee `PacketHeader`.
@@ -790,12 +969,7 @@ mod tests {
         ];
         assert_eq!(&packed[..n], expected.as_slice());
         assert_eq!(frame.as_bytes(), expected.as_slice());
-        let got = frame.header().expect("header");
-        assert_eq!(got.to.as_u32(), 0x0a0b_0c0d);
-        assert_eq!(got.from.get(), 0x0102_0304);
-        assert_eq!(got.id.map(PacketId::get), Some(0x89ab_cdef));
-        assert_eq!(got.hop_limit, Hops::MAX);
-        assert_eq!(got.hop_start, Hops::MAX);
+        assert_eq!(frame.header().expect("header"), header);
     }
 
     #[test]
