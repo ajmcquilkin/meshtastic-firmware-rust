@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use mesh_sim::{Data, Destination, Hops, Instant, NodeNum, PortNum, Sim, Snr, decode_text};
+use mesh_sim::{
+    ChannelHash, Data, Destination, Frame, Header, Hops, Instant, NodeNum, PacketId, PortNum,
+    RelayByte, Sim, Snr, decode_text,
+};
 
 fn n(v: u32) -> NodeNum {
     NodeNum::new(v).unwrap_or(NodeNum::ONE)
@@ -211,4 +214,89 @@ fn hidden_node_cannot_hear_across_the_gap() {
     assert_eq!(text_for(&sim, c).count(), 0);
     assert_eq!(text_for(&sim, a).count(), 0);
     assert!(text_for(&sim, b).count() <= 2);
+}
+
+fn inject_next_hop(from: NodeNum, next_hop: Option<RelayByte>, id: u32) -> Option<Frame> {
+    Frame::new(
+        &Header {
+            to: Destination::BROADCAST,
+            from,
+            id: PacketId::new(id),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop,
+            relay_node: None,
+        },
+        b"\xffopaque",
+    )
+    .ok()
+}
+
+#[test]
+fn next_hop_named_other_is_not_forwarded() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Want {
+        b_tx: usize,
+        tx_next_hop: Option<Option<RelayByte>>,
+    }
+    struct Case {
+        name: &'static str,
+        next_hop: Option<RelayByte>,
+        want: Want,
+    }
+    let b = n(0xB2);
+    let c = n(0xC3);
+    let cases = [
+        Case {
+            name: "flood",
+            next_hop: None,
+            want: Want {
+                b_tx: 1,
+                tx_next_hop: Some(None),
+            },
+        },
+        Case {
+            name: "named_b",
+            next_hop: Some(b.relay_byte()),
+            want: Want {
+                b_tx: 1,
+                tx_next_hop: Some(None),
+            },
+        },
+        Case {
+            name: "named_c",
+            next_hop: Some(c.relay_byte()),
+            want: Want {
+                b_tx: 0,
+                tx_next_hop: None,
+            },
+        },
+    ];
+    for case in cases {
+        let mut sim = Sim::new(0x4E48_0001);
+        let a = n(0xA1);
+        let ia = sim.add_node(a, 1, &[1]).expect("a");
+        let ib = sim.add_node(b, 2, &[1]).expect("b");
+        let ic = sim.add_node(c, 3, &[1]).expect("c");
+        sim.link(ia, ib, Snr::from_db(0), 0, 0);
+        sim.link(ib, ic, Snr::from_db(0), 0, 0);
+        let frame = inject_next_hop(a, case.next_hop, 7).expect("frame");
+        sim.inject_rx(ib, Instant::ZERO, frame.as_bytes(), Snr::from_db(-8));
+        sim.run_until(Instant::from_millis(10_000));
+        let b_relays: Vec<_> = sim
+            .txs
+            .iter()
+            .filter(|t| t.sender == b && t.header.id == PacketId::new(7))
+            .map(|t| t.header.next_hop)
+            .collect();
+        let actual = Want {
+            b_tx: b_relays.len(),
+            tx_next_hop: b_relays.first().copied(),
+        };
+        assert_eq!(actual, case.want, "case: {}", case.name);
+        let _ = (ia, ic);
+    }
 }
