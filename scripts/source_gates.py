@@ -22,6 +22,7 @@ THIRD_PARTY_ALLOWLIST = frozenset({
 })
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 ASYNC_RE = re.compile(r"\basync\s+(fn|move\b|\{)")
+EXTERN_ALLOC_RE = re.compile(r"\bextern\s+crate\s+alloc\b")
 CRATE_EXPECT_RE = re.compile(r"#!\[expect\(")
 PACKAGE_NAME_RE = re.compile(r"^name\s*=\s*\"([^\"]+)\"", re.M)
 GENERATED_MICROPB_IMPL_RE = re.compile(
@@ -220,6 +221,19 @@ def check_async(files: list[Path]) -> int:
         for match in ASYNC_RE.finditer(code):
             line = code.count("\n", 0, match.start()) + 1
             fail(f"{rel}:{line}: async is forbidden in core/")
+            errors += 1
+    return errors
+
+
+def check_extern_alloc(files: list[Path]) -> int:
+    errors = 0
+    for path in files:
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        code, _ = scan_rust(text)
+        for match in EXTERN_ALLOC_RE.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            fail(f"{rel}:{line}: extern crate alloc is forbidden in core/")
             errors += 1
     return errors
 
@@ -546,6 +560,12 @@ GATES: tuple[Gate, ...] = (
         "Zero `async fn` / `async` blocks in `core/`",
         lambda: check_async(rust_files(ROOT / "core")),
         "check_async",
+    ),
+    Gate(
+        "core-alloc",
+        "No `extern crate alloc` in `core/`",
+        lambda: check_extern_alloc(rust_files(ROOT / "core")),
+        "check_extern_alloc",
     ),
     Gate(
         "crate-expect",

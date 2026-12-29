@@ -48,7 +48,7 @@ REVIEW_ONLY: tuple[Registered, ...] = (
     ),
     Registered(
         "review-core-purity",
-        "Core stays sans-IO and bounded; no `extern crate alloc`; events in, effects out",
+        "Core stays sans-IO and bounded; events in, effects out",
         "review-only (REVIEW.md#core-purity)",
     ),
     Registered(

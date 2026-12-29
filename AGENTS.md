@@ -38,6 +38,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 |---|---|---|
 | `core-dag` | `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb` | `scripts/source_gates.py` `check_dag` |
 | `core-async` | Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` `check_async` |
+| `core-alloc` | No `extern crate alloc` in `core/` | `scripts/source_gates.py` `check_extern_alloc` |
 | `crate-expect` | No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` `check_crate_expect` |
 | `todo-comments` | No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs` | `scripts/source_gates.py` `check_todo_comments` |
 | `proto-isolation` | GPL Meshtastic `.proto` files exist only in `third_party/meshtastic-protobufs`; project-owned MIT `meshrs.v1` protos live only in `proto/meshrs/`; generated micropb is never committed | `scripts/source_gates.py` `check_proto_isolation` |
@@ -57,7 +58,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `live-verify` | Ready PRs that touch `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section (`scripts/pr_live_verify.py`, drafts skipped) | `.github/workflows/ci.yml` |
 | `interop` | meshtasticd UDP MeshPacket interop | `.github/workflows/ci.yml` |
 | `review-comments` | No narration comments; comments only for C++/silicon/timing we cannot change | review-only (REVIEW.md#comments) |
-| `review-core-purity` | Core stays sans-IO and bounded; no `extern crate alloc`; events in, effects out | review-only (REVIEW.md#core-purity) |
+| `review-core-purity` | Core stays sans-IO and bounded; events in, effects out | review-only (REVIEW.md#core-purity) |
 | `review-golden-vectors` | Golden vectors for wire/crypto/codec | review-only (REVIEW.md#golden-vectors) |
 | `review-contract-tests` | Shared vs shell-specific contract tests | review-only (REVIEW.md#shell-contract-tests) |
 | `review-table-driven` | Table-driven tests with whole-object `assert_eq!` | review-only (REVIEW.md#tests) |
