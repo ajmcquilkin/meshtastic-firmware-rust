@@ -174,15 +174,20 @@ fn main() {
             ".meshtastic.Config.LoRaConfig",
             Config::new().skip(false).no_accessors(true),
         )
+        .configure(
+            ".meshtastic.Config.LoRaConfig.RegionCode",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure(
+            ".meshtastic.Config.LoRaConfig.ModemPreset",
+            Config::new().skip(false).enum_unsigned(true),
+        )
         .configure_many(
             &[
-                ".meshtastic.Config.LoRaConfig.use_preset",
-                ".meshtastic.Config.LoRaConfig.modem_preset",
                 ".meshtastic.Config.LoRaConfig.bandwidth",
                 ".meshtastic.Config.LoRaConfig.spread_factor",
                 ".meshtastic.Config.LoRaConfig.coding_rate",
                 ".meshtastic.Config.LoRaConfig.frequency_offset",
-                ".meshtastic.Config.LoRaConfig.region",
                 ".meshtastic.Config.LoRaConfig.hop_limit",
                 ".meshtastic.Config.LoRaConfig.tx_power",
                 ".meshtastic.Config.LoRaConfig.channel_num",
@@ -196,8 +201,6 @@ fn main() {
                 ".meshtastic.Config.LoRaConfig.fem_lna_mode",
                 ".meshtastic.Config.LoRaConfig.serial_hal_only",
                 ".meshtastic.Config.LoRaConfig.transparent_mode",
-                ".meshtastic.Config.LoRaConfig.RegionCode",
-                ".meshtastic.Config.LoRaConfig.ModemPreset",
                 ".meshtastic.Config.LoRaConfig.FEM_LNA_Mode",
             ],
             Config::new().skip(true),

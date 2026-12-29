@@ -367,6 +367,10 @@ TRANSPORT_FORBIDDEN = (
     (re.compile(r"\bTextOut\b"), "TextOut"),
     (re.compile(r"SCB::sys_reset"), "SCB::sys_reset"),
     (re.compile(r"\bhandle_lora_tx\b"), "handle_lora_tx"),
+    (re.compile(r"\bparse_http\b"), "parse_http"),
+    (re.compile(r"\bHttpKind\b"), "HttpKind"),
+    (re.compile(r"HTTP/1\.0"), "HTTP/1.0"),
+    (re.compile(r"accept\(80\)"), "accept(80)"),
 )
 
 

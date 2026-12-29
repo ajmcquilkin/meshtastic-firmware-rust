@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use embassy_executor::Spawner;
+use mesh_data::DeviceConfig;
 use mesh_shell_shared::control::{ControlError, Device};
 
 use crate::client::{self, TextOut};
 use crate::logbuf;
 use crate::lora;
+use crate::persist;
 
 pub struct BoardDevice {
     ipv4: Option<[u8; 4]>,
@@ -18,17 +20,18 @@ impl BoardDevice {
 }
 
 impl Device for BoardDevice {
-    fn set_lora_tx_armed(&mut self, armed: bool) {
-        lora::set_tx_armed(armed);
-        if armed {
+    fn config(&self) -> DeviceConfig {
+        persist::live()
+    }
+
+    fn set_config(&mut self, cfg: DeviceConfig) -> Result<(), ControlError> {
+        persist::apply_live(cfg);
+        if cfg.lora.tx_enabled {
             logbuf::log(b"lora tx arm");
         } else {
             logbuf::log(b"lora tx inhibit");
         }
-    }
-
-    fn lora_tx_armed(&self) -> bool {
-        lora::tx_armed()
+        Ok(())
     }
 
     fn lora_rssi_dbm(&self) -> i16 {

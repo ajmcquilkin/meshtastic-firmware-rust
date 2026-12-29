@@ -12,6 +12,12 @@ MEMORY
   RAM                         (rwx) : ORIGIN = 0x20000000, LENGTH = 256K
 }
 
+/* DeviceConfig persist: 0xF2000..0xF3000 (one 4 KiB NVMC page). After DFU
+   (0x8F000..0xF2000) and before Adafruit settings (0xF4000..0x100000).
+   Not SoftDevice, embassy-boot, BOOTLOADER_STATE, ACTIVE, or DFU. */
+__config_flash_start = 0x000F2000;
+__config_flash_end = 0x000F3000;
+
 __bootloader_state_start = ORIGIN(BOOTLOADER_STATE);
 __bootloader_state_end = ORIGIN(BOOTLOADER_STATE) + LENGTH(BOOTLOADER_STATE);
 

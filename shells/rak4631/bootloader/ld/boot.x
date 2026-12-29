@@ -10,6 +10,10 @@ MEMORY
   RAM                         (rwx) : ORIGIN = 0x20010000, LENGTH = 64K
 }
 
+/* DeviceConfig persist: 0xF2000..0xF3000. Same map as ../ld/app.x. */
+__config_flash_start = 0x000F2000;
+__config_flash_end = 0x000F3000;
+
 __bootloader_state_start = ORIGIN(BOOTLOADER_STATE);
 __bootloader_state_end = ORIGIN(BOOTLOADER_STATE) + LENGTH(BOOTLOADER_STATE);
 
