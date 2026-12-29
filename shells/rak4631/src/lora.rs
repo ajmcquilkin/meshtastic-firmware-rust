@@ -258,10 +258,10 @@ impl Sx1262Radio {
 
     async fn cad_then_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
         logbuf::log(b"lora tx");
-        if let Ok(header) = frame.header() {
-            if let Some(id) = header.id {
-                logbuf::log_u32(b"lora tx id=", id.get());
-            }
+        if let Ok(header) = frame.header()
+            && let Some(id) = header.id
+        {
+            logbuf::log_u32(b"lora tx id=", id.get());
         }
         // Last two rounds skip CAD: MuxRadio treats LoRa Err + UDP Ok as success,
         // so a single CAD miss would never retry at the router.
