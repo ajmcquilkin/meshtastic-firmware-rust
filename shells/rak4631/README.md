@@ -10,7 +10,7 @@ WisBlock IO SPI to W5100S on **SPIM2** (not SPIM3 — nRF52840 erratum 198 corru
 
 On-board SX1262 on **SPIM1** (`TWISPI1`; Meshtastic `variants/nrf52840/rak4631/variant.h`): SCK `P1.11`, MOSI `P1.12`, MISO `P1.13`, NSS `P1.10`, RESET `P1.06`, BUSY `P1.14`, DIO1 `P1.15`, antenna power `P1.05`. DIO2 is RF switch (do not drive `P1.07` / TXEN). DIO3 is 1.8 V TCXO. US LongFast: 906.875 MHz, SF11, BW250, CR 4/5, sync `0x2b` → SX126x `0x24B4`, preamble 16. LoRa TX is **inhibited** at factory default (`DeviceConfig` `lora.tx_enabled = false`). Arm via PhoneAPI `AdminMessage.set_config` (`lora.tx_enabled`, `region`, `modem_preset`); the value is persisted at `0xF2000` and restored on boot. UDP mesh TX is unaffected.
 
-Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K). DeviceConfig persist is `0xF2000..0xF3000` (one 4 KiB NVMC page): after DFU (`0xF2000`) and before Adafruit settings (`0xF4000`). Format: `MCFG` + version + length + CRC-32 + packed `LoRaConfig`.
+Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K). DeviceConfig persist is `0xF2000..0xF3000` (one 4 KiB NVMC page): after DFU (`0xF2000`) and before Adafruit settings (`0xF4000`), with a 4 KiB unused gap at `0xF3000..0xF4000`. Format: `MCFG` + version + length + CRC-32 + packed `LoRaConfig`.
 
 App USB CDC-ACM (VID:PID `1209:4631`) is independent of the Adafruit UF2 bootloader's USB.
 

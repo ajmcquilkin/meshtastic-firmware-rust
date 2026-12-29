@@ -259,7 +259,7 @@ async fn write_phone_outcome<'d>(
     outcome: Outcome,
 ) -> Result<(), ()> {
     if let Outcome::ConfigNonce(nonce) = outcome {
-        let mut packed = [0u8; 256];
+        let mut packed = [0u8; 512];
         let lens = encode_want_config_frames(dev, nonce, &mut packed).map_err(|_| ())?;
         let mut off = 0usize;
         for n in lens {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use mesh_data::{
-    ConfigKind, DecodeError, DeviceConfig, FromRadio, PersistError, ToRadio, encode_from_radio,
+    ConfigKind, DecodeError, DeviceConfig, FromRadio, PersistError, ToRadio, WANT_CONFIG_FRAMES,
+    encode_from_radio, encode_from_radio_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,25 +99,27 @@ pub fn encode_want_config_frames<D: Device>(
     dev: &D,
     nonce: u32,
     out: &mut [u8],
-) -> Result<[usize; 3], mesh_data::EncodeError> {
-    let mut pos = 0usize;
-    let a = encode_from_radio(
-        FromRadio::MyInfo {
-            node_num: dev.node_num(),
-        },
-        out.get_mut(pos..).unwrap_or(&mut []),
-    )?;
-    pos = pos.saturating_add(a);
-    let b = encode_from_radio(
+) -> Result<[usize; WANT_CONFIG_FRAMES], mesh_data::EncodeError> {
+    let node = dev.node_num();
+    let msgs = [
+        FromRadio::MyInfo { node_num: node },
+        FromRadio::Metadata,
+        FromRadio::NodeInfo { node_num: node },
         FromRadio::Config(dev.config()),
-        out.get_mut(pos..).unwrap_or(&mut []),
-    )?;
-    pos = pos.saturating_add(b);
-    let c = encode_from_radio(
+        FromRadio::ChannelPrimary,
         FromRadio::ConfigComplete(nonce),
-        out.get_mut(pos..).unwrap_or(&mut []),
-    )?;
-    Ok([a, b, c])
+    ];
+    let mut pos = 0usize;
+    let mut lens = [0usize; WANT_CONFIG_FRAMES];
+    for (i, msg) in msgs.into_iter().enumerate() {
+        let id = u32::try_from(i.saturating_add(1)).unwrap_or(1);
+        let n = encode_from_radio_id(id, msg, out.get_mut(pos..).unwrap_or(&mut []))?;
+        if let Some(slot) = lens.get_mut(i) {
+            *slot = n;
+        }
+        pos = pos.saturating_add(n);
+    }
+    Ok(lens)
 }
 
 pub fn to_command_bytes(bytes: &[u8]) -> Result<Command<'_>, ControlError> {
@@ -148,10 +151,10 @@ mod tests {
         assert_control_handle,
     };
     use mesh_data::{
-        ConfigStore, FrameDecoder, LoRaConfig, ModemPreset, RamConfigStore, RegionCode,
-        encode_frame, encode_to_radio_get_config, encode_to_radio_heartbeat,
-        encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_text,
-        encode_to_radio_want_config,
+        ConfigStore, DecodedFromRadio, FrameDecoder, LoRaConfig, ModemPreset, RamConfigStore,
+        RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame,
+        encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
+        encode_to_radio_set_config, encode_to_radio_text, encode_to_radio_want_config,
     };
     use std::vec::Vec;
 
@@ -328,6 +331,63 @@ mod tests {
             handle(&mut fake, Command::SendText(b"")),
             Err(ControlError::Invalid)
         );
+    }
+
+    #[test]
+    fn want_config_dump_echoes_nonce_and_cli_fields() {
+        let fake = Fake {
+            node: 0xC0D0_F6BA,
+            ..Fake::default()
+        };
+        let nonce = 0xDEAD_BEEF;
+        let mut packed = [0u8; 512];
+        let lens = encode_want_config_frames(&fake, nonce, &mut packed).unwrap();
+        assert_eq!(lens.len(), WANT_CONFIG_FRAMES);
+        let mut off = 0usize;
+        let mut last_id = 0u32;
+        let mut saw_my = false;
+        let mut saw_node = false;
+        let mut saw_meta = false;
+        let mut saw_channel = false;
+        let mut saw_lora = false;
+        let mut complete = None;
+        for n in lens {
+            let bytes = packed.get(off..off.saturating_add(n)).expect("frame slice");
+            let decoded = decode_from_radio(bytes).expect("decode FromRadio");
+            let radio_id = match decoded {
+                DecodedFromRadio::MyInfo { radio_id, node_num } => {
+                    saw_my = node_num == fake.node;
+                    radio_id
+                }
+                DecodedFromRadio::NodeInfo { radio_id, node_num } => {
+                    saw_node = node_num == fake.node;
+                    radio_id
+                }
+                DecodedFromRadio::Metadata { radio_id } => {
+                    saw_meta = true;
+                    radio_id
+                }
+                DecodedFromRadio::Config { radio_id, cfg } => {
+                    saw_lora = !cfg.lora.tx_enabled;
+                    radio_id
+                }
+                DecodedFromRadio::Channel { radio_id } => {
+                    saw_channel = true;
+                    radio_id
+                }
+                DecodedFromRadio::ConfigComplete { radio_id, nonce: n } => {
+                    complete = Some(n);
+                    radio_id
+                }
+                DecodedFromRadio::Other { radio_id } => radio_id,
+            };
+            assert!(radio_id > last_id);
+            last_id = radio_id;
+            off = off.saturating_add(n);
+        }
+        assert_eq!(complete, Some(nonce));
+        assert!(saw_my && saw_node && saw_meta && saw_channel && saw_lora);
+        assert_ne!(nonce, 1);
     }
 
     #[test]

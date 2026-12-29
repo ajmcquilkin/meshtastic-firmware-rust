@@ -260,7 +260,7 @@ async fn write_phone_outcome(
     outcome: Outcome,
 ) -> Result<(), ()> {
     if let Outcome::ConfigNonce(nonce) = outcome {
-        let mut packed = [0u8; 256];
+        let mut packed = [0u8; 512];
         let lens = encode_want_config_frames(dev, nonce, &mut packed).map_err(|_| ())?;
         let mut off = 0usize;
         for n in lens {
@@ -344,16 +344,32 @@ async fn handle_ota(
     };
     let mut hdr_buf = [0u8; HEADER_LEN];
     if read_exact(&mut src, &mut hdr_buf).await.is_err() {
+        write_ota_err(sock, b"trunc").await;
         return Err(());
     }
-    let header = Header::decode(&hdr_buf).map_err(|_| ())?;
+    let header = match Header::decode(&hdr_buf) {
+        Ok(h) => h,
+        Err(err) => {
+            write_ota_err(sock, err.as_str().as_bytes()).await;
+            return Err(());
+        }
+    };
     match apply_ota(&mut src, flash, &header).await {
         Ok(()) => {
             logbuf::log(b"ota marked");
             device::reboot();
         }
-        Err(_) => Err(()),
+        Err(err) => {
+            write_ota_err(sock, err.as_str().as_bytes()).await;
+            Err(())
+        }
     }
+}
+
+async fn write_ota_err(sock: &mut TcpSocket<'_>, msg: &[u8]) {
+    let _ = sock.write_all(b"ERR ").await;
+    let _ = sock.write_all(msg).await;
+    let _ = sock.write_all(b"\n").await;
 }
 
 pub async fn wait_ipv4(stack: Stack<'static>) -> [u8; 4] {

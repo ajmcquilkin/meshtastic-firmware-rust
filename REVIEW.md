@@ -42,7 +42,7 @@ Invariants relied on by `core/node` or `shells/shared` go in `shells/shared/src/
 
 Device control, config, and commands live behind a `#![no_std]` interface (`shells/shared` `control`, with PhoneAPI `ToRadio`/`FromRadio`/`AdminMessage` codecs in `core/data`). USB CDC serial, TCP, BLE, and mesh are thin adapters that decode into that interface and apply `Outcome`s. Do not invent per-transport command endpoints. USB CDC and TCP (`:4403` / `:4404`) demux MOTA OTA (`ImageSource`) from framed Meshtastic PhoneAPI (`0x94 0xC3`) on the same stream. There is no HTTP control plane.
 
-RAK4631 DeviceConfig persist is one 4 KiB NVMC page at `0xF2000..0xF3000` (`MCFG` + version + length + CRC-32 + packed `LoRaConfig`). It sits after DFU (`0x8F000..0xF2000`) and before Adafruit settings (`0xF4000..0x100000`), so it does not overlap SoftDevice, embassy-boot, `BOOTLOADER_STATE`, ACTIVE, or DFU. Absent/blank/corrupt flash loads factory default (`tx_enabled = false`).
+RAK4631 DeviceConfig persist is one 4 KiB NVMC page at `0xF2000..0xF3000` (`MCFG` + version + length + CRC-32 + packed `LoRaConfig`). It sits after DFU (`0x8F000..0xF2000`) and before Adafruit settings (`0xF4000..0x100000`) with a 4 KiB unused gap at `0xF3000..0xF4000`, so it does not overlap SoftDevice, embassy-boot, `BOOTLOADER_STATE`, ACTIVE, or DFU. Absent/blank/corrupt flash loads factory default (`tx_enabled = false`).
 
 ## `main` is completely working
 
@@ -50,7 +50,7 @@ RAK4631 DeviceConfig persist is one 4 KiB NVMC page at `0xF2000..0xF3000` (`MCFG
 
 ### Merge checklist (device PRs)
 
-A PR that touches `shells/rak4631/**`, `scripts/ota-*`, or `scripts/sign-ota*` is not ready to mark ready or merge until:
+A PR that touches `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` is not ready to mark ready or merge until:
 
 - `./scripts/verify.sh` is green
 - Live TCP PhoneAPI (`meshtastic --host 192.168.2.5 --info`) and USB serial verification on `192.168.2.5` is done (and T-LoRa when LoRa is touched)
