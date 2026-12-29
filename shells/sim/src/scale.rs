@@ -3,7 +3,6 @@ use mesh_node::SendError;
 use mesh_wire::{Destination, Hops, PacketId};
 
 use crate::metrics::Metrics;
-use crate::slotted::SlottedTxSpec;
 use crate::topology::GeomSpec;
 use crate::{Instant, geometric_topology};
 
@@ -14,7 +13,6 @@ pub struct ScaleSpec {
     pub hop_limit: Hops,
     pub until_ms: u64,
     pub event_cap: u64,
-    pub slotted: SlottedTxSpec,
 }
 
 impl ScaleSpec {
@@ -29,7 +27,6 @@ impl ScaleSpec {
             hop_limit: Hops::DEFAULT,
             until_ms: Self::DEFAULT_UNTIL_MS,
             event_cap: Self::DEFAULT_EVENT_CAP,
-            slotted: SlottedTxSpec::OFF,
         }
     }
 
@@ -47,10 +44,6 @@ impl ScaleSpec {
             ..self
         }
     }
-
-    pub const fn with_slotted(self, slotted: SlottedTxSpec) -> Self {
-        Self { slotted, ..self }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +54,6 @@ pub struct ScaleOutcome {
 
 pub fn run_scale(spec: ScaleSpec) -> Result<ScaleOutcome, SendError> {
     let mut sim = geometric_topology(spec.geom);
-    sim.set_slotted(spec.slotted);
     sim.set_event_cap(spec.event_cap);
     let flood_id = sim.send_text(
         spec.source,
@@ -105,7 +97,6 @@ mod tests {
                 hop_limit: Hops::DEFAULT,
                 until_ms: 60_000,
                 event_cap: 2_000_000,
-                slotted: SlottedTxSpec::OFF,
             }
         );
         let graph = GeomGraph::generate(spec.geom);
@@ -131,7 +122,6 @@ mod tests {
             hop_limit: Hops::DEFAULT,
             until_ms: 5_000,
             event_cap: 50_000,
-            slotted: SlottedTxSpec::OFF,
         };
         assert_eq!(GeomGraph::generate(spec.geom).edges.len(), 1);
         let a = run_scale(spec).expect("a");
