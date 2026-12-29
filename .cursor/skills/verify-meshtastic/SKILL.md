@@ -25,7 +25,7 @@ From the repo root. First cargo invocation on a new VM installs `rust-toolchain.
 ./scripts/verify.sh
 ```
 
-That is the whole static CI gate. It formats, forbids production panics/unwraps/`#[allow]`, cross-checks the six `#![no_std]` crates (`core/*` plus `shells/shared`) for `thumbv7em-none-eabihf --no-default-features`, and runs workspace tests (sim e2e + `mesh-host` 3-process chain).
+That is the whole static CI gate. It formats, forbids production panics/unwraps/`#[allow]`, cross-checks every `core/*` crate plus `shells/shared` for `thumbv7em-none-eabihf --no-default-features`, and runs workspace tests (sim e2e + `mesh-host` 3-process chain).
 
 Real `meshtasticd` UDP interop is a separate GitHub Actions job (`interop`). It needs Docker and is not part of `verify.sh`:
 

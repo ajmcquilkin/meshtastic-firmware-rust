@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_wire::NodeNum;
 
-use crate::table::NodeTable;
+use mesh_modules::NodeTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeRecord {

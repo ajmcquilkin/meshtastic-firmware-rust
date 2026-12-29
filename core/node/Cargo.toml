@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mesh-crypto = { path = "../crypto" }
 mesh-data = { path = "../data" }
+mesh-modules = { path = "../modules" }
 mesh-router = { path = "../router" }
 mesh-wire = { path = "../wire" }
 

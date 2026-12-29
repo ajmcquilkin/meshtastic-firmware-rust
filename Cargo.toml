@@ -5,6 +5,7 @@ members = [
     "core/data",
     "core/crypto",
     "core/router",
+    "core/modules",
     "core/node",
     "core/pb",
     "shells/shared",

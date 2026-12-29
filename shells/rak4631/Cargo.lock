@@ -881,11 +881,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-modules"
+version = "0.0.0"
+dependencies = [
+ "mesh-data",
+ "mesh-router",
+ "mesh-wire",
+]
+
+[[package]]
 name = "mesh-node"
 version = "0.0.0"
 dependencies = [
  "mesh-crypto",
  "mesh-data",
+ "mesh-modules",
  "mesh-router",
  "mesh-wire",
 ]
