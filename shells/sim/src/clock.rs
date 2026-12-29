@@ -4,6 +4,34 @@ use std::collections::BinaryHeap;
 
 use mesh_node::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Churn {
+    Offline(usize),
+    Online(usize),
+    LinkDirected {
+        src: usize,
+        dst: usize,
+        snr: mesh_node::Snr,
+        loss_percent: u8,
+        delay_ms: u64,
+    },
+    UnlinkDirected {
+        src: usize,
+        dst: usize,
+    },
+    Link {
+        a: usize,
+        b: usize,
+        snr: mesh_node::Snr,
+        loss_percent: u8,
+        delay_ms: u64,
+    },
+    Unlink {
+        a: usize,
+        b: usize,
+    },
+}
+
 pub enum Kind {
     Wake(usize),
     TxDone {
@@ -15,6 +43,7 @@ pub enum Kind {
         bytes: Vec<u8>,
         snr: mesh_node::Snr,
     },
+    Churn(Churn),
 }
 
 /// Total order is `(at, seq)` only. Kind and node are not in `Ord`; same-ms events follow push order.
