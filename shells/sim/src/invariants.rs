@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use mesh_node::{
+    AIRTIME_LIMIT_PERCENT, Instant, MAX_NEIGHBORS, NeighborEntry, Neighbors, max_age_ms,
+};
+use mesh_router::UTIL_WINDOW_MS;
+use mesh_wire::NodeNum;
+
+use crate::client::LoggedTx;
+use crate::scenario::{LoadSchedule, Scenario};
+use crate::{SendError, Sim};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickInvariant {
+    GhostNeighbor,
+    StaleNeighbor,
+    TableCapacity,
+    SelfNeighbor,
+    AirtimeBudget,
+    Truncated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationDetail {
+    NeverHeard {
+        neighbor: u32,
+        last_heard_ms: u64,
+    },
+    NeverLinked {
+        neighbor: u32,
+    },
+    Stale {
+        neighbor: u32,
+        last_heard_ms: u64,
+        age_ms: u64,
+        max_age_ms: u64,
+    },
+    Len {
+        len: usize,
+        cap: usize,
+    },
+    OwnEcho {
+        num: u32,
+    },
+    TxAir {
+        used_ms: u64,
+        window_ms: u64,
+        percent: u8,
+        limit: u8,
+    },
+    EventCap {
+        events: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub at_ms: u64,
+    pub node: u32,
+    pub invariant: TickInvariant,
+    pub detail: ViolationDetail,
+}
+
+impl Violation {
+    fn key(self) -> (u32, TickInvariant, u32) {
+        (self.node, self.invariant, detail_peer(self.detail))
+    }
+}
+
+fn detail_peer(detail: ViolationDetail) -> u32 {
+    match detail {
+        ViolationDetail::NeverHeard { neighbor, .. }
+        | ViolationDetail::NeverLinked { neighbor }
+        | ViolationDetail::Stale { neighbor, .. }
+        | ViolationDetail::OwnEcho { num: neighbor } => neighbor,
+        ViolationDetail::Len { .. }
+        | ViolationDetail::TxAir { .. }
+        | ViolationDetail::EventCap { .. } => 0,
+    }
+}
+
+pub(crate) fn merge_unique(dst: &mut Vec<Violation>, extra: Vec<Violation>) {
+    for v in extra {
+        if dst.iter().any(|old| old.key() == v.key()) {
+            continue;
+        }
+        dst.push(v);
+    }
+}
+
+pub(crate) fn tx_used_ms(txs: &[LoggedTx], sender: NodeNum, now: Instant) -> u64 {
+    let now_ms = now.as_millis();
+    let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
+    let mut used = 0u64;
+    for tx in txs {
+        if tx.sender != sender {
+            continue;
+        }
+        let tx_start = tx.at.as_millis();
+        let tx_end = tx_start.saturating_add(u64::from(tx.airtime_ms));
+        let lo = tx_start.max(start);
+        let hi = tx_end.min(now_ms);
+        if hi > lo {
+            used = used.saturating_add(hi.saturating_sub(lo));
+        }
+    }
+    used
+}
+
+pub(crate) fn tx_percent(used_ms: u64) -> u8 {
+    let pct = used_ms.saturating_mul(100) / UTIL_WINDOW_MS;
+    u8::try_from(pct.min(100)).unwrap_or(100)
+}
+
+fn stale_of(entry: NeighborEntry, now: Instant) -> Option<(u64, u64)> {
+    let age = now.as_millis().saturating_sub(entry.last_heard.as_millis());
+    let max = max_age_ms(entry.interval_secs);
+    (age > max).then_some((age, max))
+}
+
+struct NodeView<'a> {
+    now: Instant,
+    num: NodeNum,
+    online: bool,
+    table: &'a Neighbors,
+    nums: &'a [NodeNum],
+    last_rf: &'a [Option<Instant>],
+    ever_from: &'a [bool],
+    rf_up: &'a [bool],
+    last_expired: Option<Instant>,
+    tx_used_ms: u64,
+    check_stale: bool,
+}
+
+fn check_node(view: NodeView<'_>) -> Vec<Violation> {
+    let at_ms = view.now.as_millis();
+    let node = view.num.get();
+    let mut out = Vec::new();
+    if view.table.len() > MAX_NEIGHBORS {
+        out.push(Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::TableCapacity,
+            detail: ViolationDetail::Len {
+                len: view.table.len(),
+                cap: MAX_NEIGHBORS,
+            },
+        });
+    }
+    let expired_now = view.last_expired == Some(view.now);
+    for entry in view.table.entries() {
+        if entry.num == view.num {
+            out.push(Violation {
+                at_ms,
+                node,
+                invariant: TickInvariant::SelfNeighbor,
+                detail: ViolationDetail::OwnEcho { num: node },
+            });
+            continue;
+        }
+        if !view.online {
+            continue;
+        }
+        let neighbor = entry.num.get();
+        let idx = view.nums.iter().position(|n| *n == entry.num);
+        let heard = idx.and_then(|i| view.last_rf.get(i).copied().flatten());
+        if heard.is_none() {
+            out.push(Violation {
+                at_ms,
+                node,
+                invariant: TickInvariant::GhostNeighbor,
+                detail: ViolationDetail::NeverHeard {
+                    neighbor,
+                    last_heard_ms: entry.last_heard.as_millis(),
+                },
+            });
+            continue;
+        }
+        let linked = idx
+            .and_then(|i| view.ever_from.get(i).copied())
+            .unwrap_or(false);
+        if !linked {
+            out.push(Violation {
+                at_ms,
+                node,
+                invariant: TickInvariant::GhostNeighbor,
+                detail: ViolationDetail::NeverLinked { neighbor },
+            });
+        }
+        let up = idx
+            .and_then(|i| view.rf_up.get(i).copied())
+            .unwrap_or(false);
+        if view.check_stale
+            && !up
+            && expired_now
+            && let Some((age_ms, max_age_ms)) = stale_of(entry, view.now)
+        {
+            out.push(Violation {
+                at_ms,
+                node,
+                invariant: TickInvariant::StaleNeighbor,
+                detail: ViolationDetail::Stale {
+                    neighbor,
+                    last_heard_ms: entry.last_heard.as_millis(),
+                    age_ms,
+                    max_age_ms,
+                },
+            });
+        }
+    }
+    let percent = tx_percent(view.tx_used_ms);
+    if percent >= AIRTIME_LIMIT_PERCENT {
+        out.push(Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::AirtimeBudget,
+            detail: ViolationDetail::TxAir {
+                used_ms: view.tx_used_ms,
+                window_ms: UTIL_WINDOW_MS,
+                percent,
+                limit: AIRTIME_LIMIT_PERCENT,
+            },
+        });
+    }
+    out
+}
+
+impl Sim {
+    pub fn check_invariants(&self, now: Instant) -> Vec<Violation> {
+        self.check_invariants_inner(now, true)
+    }
+
+    pub(crate) fn check_invariants_inner(&self, now: Instant, check_stale: bool) -> Vec<Violation> {
+        let nums: Vec<NodeNum> = self.nodes.iter().map(|n| n.num()).collect();
+        let mut out = Vec::new();
+        if self.truncated {
+            out.push(Violation {
+                at_ms: now.as_millis(),
+                node: 0,
+                invariant: TickInvariant::Truncated,
+                detail: ViolationDetail::EventCap {
+                    events: self.events,
+                },
+            });
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            let Some(last_rf) = self.rf_last.get(i).map(Vec::as_slice) else {
+                continue;
+            };
+            let mut ever_from = vec![false; nums.len()];
+            let mut rf_up = vec![false; nums.len()];
+            for (src, (ever, up)) in ever_from.iter_mut().zip(rf_up.iter_mut()).enumerate() {
+                *ever = self
+                    .ever_link
+                    .get(src)
+                    .and_then(|row| row.get(i))
+                    .copied()
+                    .unwrap_or(false);
+                *up = self.is_online(src) && self.radio.are_neighbors(src, i);
+            }
+            let used = tx_used_ms(&self.txs, node.num(), now);
+            let extra = check_node(NodeView {
+                now,
+                num: node.num(),
+                online: self.is_online(i),
+                table: node.neighbors(),
+                nums: &nums,
+                last_rf,
+                ever_from: &ever_from,
+                rf_up: &rf_up,
+                last_expired: self.last_expired.get(i).copied().flatten(),
+                tx_used_ms: used,
+                check_stale,
+            });
+            out.extend(extra);
+        }
+        out
+    }
+}
+
+pub fn run_with_invariants(
+    scenario: &Scenario,
+    runtime_seed: u32,
+) -> Result<(Sim, Vec<Violation>), SendError> {
+    let mut sim = Sim::from_scenario(scenario, runtime_seed);
+    let violations = sim.apply_load_with_invariants(&scenario.load)?;
+    Ok((sim, violations))
+}
+
+impl Sim {
+    pub fn apply_load_with_invariants(
+        &mut self,
+        load: &LoadSchedule,
+    ) -> Result<Vec<Violation>, SendError> {
+        let mut events = load.events.clone();
+        events.sort_by_key(|e| e.at_ms);
+        let mut violations = Vec::new();
+        for event in &events {
+            let at = Instant::from_millis(event.at_ms);
+            if at > Instant::ZERO {
+                merge_unique(&mut violations, self.run_until_with_invariants(at));
+            }
+            let dest = match event.dest {
+                None => crate::Destination::BROADCAST,
+                Some(idx) => crate::Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
+            };
+            let hop_limit = crate::Hops::new(event.hop_limit).unwrap_or(crate::Hops::DEFAULT);
+            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+        }
+        merge_unique(
+            &mut violations,
+            self.run_until_with_invariants(Instant::from_millis(load.duration_ms)),
+        );
+        Ok(violations)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_node::{NEIGHBOR_MAX_AGE_MS, NeighborHear, Snr};
+    use mesh_wire::Hops;
+
+    fn n(v: u32) -> NodeNum {
+        NodeNum::new(v).expect("node")
+    }
+
+    fn hops(v: u8) -> Hops {
+        Hops::new(v).expect("hops")
+    }
+
+    fn direct(from: u32, us: u32) -> NeighborHear {
+        NeighborHear {
+            from: n(from),
+            us: n(us),
+            hop_start: hops(3),
+            hop_limit: hops(3),
+            relay_node: Some(n(from).relay_byte()),
+            via_mqtt: false,
+            has_bitfield: true,
+            snr: Snr::from_quarter_db(8),
+        }
+    }
+
+    struct NodeCase {
+        name: &'static str,
+        from: u32,
+        online: bool,
+        last_rf: Option<u64>,
+        ever: bool,
+        up: bool,
+        expire_now: bool,
+        now_ms: u64,
+        used_ms: u64,
+        want: Vec<Violation>,
+    }
+
+    #[test]
+    fn check_node_table() {
+        let air_limit_ms = UTIL_WINDOW_MS * u64::from(AIRTIME_LIMIT_PERCENT) / 100;
+        let cases: [NodeCase; 8] = [
+            NodeCase {
+                name: "clean_direct",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: true,
+                up: true,
+                expire_now: true,
+                now_ms: 5,
+                used_ms: 0,
+                want: Vec::new(),
+            },
+            NodeCase {
+                name: "never_heard",
+                from: 2,
+                online: true,
+                last_rf: None,
+                ever: true,
+                up: true,
+                expire_now: true,
+                now_ms: 5,
+                used_ms: 0,
+                want: vec![Violation {
+                    at_ms: 5,
+                    node: 1,
+                    invariant: TickInvariant::GhostNeighbor,
+                    detail: ViolationDetail::NeverHeard {
+                        neighbor: 2,
+                        last_heard_ms: 0,
+                    },
+                }],
+            },
+            NodeCase {
+                name: "never_linked",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: false,
+                up: false,
+                expire_now: true,
+                now_ms: 5,
+                used_ms: 0,
+                want: vec![Violation {
+                    at_ms: 5,
+                    node: 1,
+                    invariant: TickInvariant::GhostNeighbor,
+                    detail: ViolationDetail::NeverLinked { neighbor: 2 },
+                }],
+            },
+            NodeCase {
+                name: "stale_after_expire_tick",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: true,
+                up: false,
+                expire_now: true,
+                now_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                used_ms: 0,
+                want: vec![Violation {
+                    at_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                    node: 1,
+                    invariant: TickInvariant::StaleNeighbor,
+                    detail: ViolationDetail::Stale {
+                        neighbor: 2,
+                        last_heard_ms: 0,
+                        age_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                        max_age_ms: NEIGHBOR_MAX_AGE_MS,
+                    },
+                }],
+            },
+            NodeCase {
+                name: "stale_waits_for_tick",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: true,
+                up: false,
+                expire_now: false,
+                now_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                used_ms: 0,
+                want: Vec::new(),
+            },
+            NodeCase {
+                name: "live_link_silence_is_not_zombie",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: true,
+                up: true,
+                expire_now: true,
+                now_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                used_ms: 0,
+                want: Vec::new(),
+            },
+            NodeCase {
+                name: "offline_skips_ghost_and_stale",
+                from: 2,
+                online: false,
+                last_rf: None,
+                ever: false,
+                up: false,
+                expire_now: true,
+                now_ms: NEIGHBOR_MAX_AGE_MS + 1,
+                used_ms: 0,
+                want: Vec::new(),
+            },
+            NodeCase {
+                name: "airtime_at_limit",
+                from: 2,
+                online: true,
+                last_rf: Some(0),
+                ever: true,
+                up: true,
+                expire_now: true,
+                now_ms: 5,
+                used_ms: air_limit_ms,
+                want: vec![Violation {
+                    at_ms: 5,
+                    node: 1,
+                    invariant: TickInvariant::AirtimeBudget,
+                    detail: ViolationDetail::TxAir {
+                        used_ms: air_limit_ms,
+                        window_ms: UTIL_WINDOW_MS,
+                        percent: AIRTIME_LIMIT_PERCENT,
+                        limit: AIRTIME_LIMIT_PERCENT,
+                    },
+                }],
+            },
+        ];
+        let got: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| {
+                let mut table = Neighbors::new();
+                let _ = table.hear(Instant::ZERO, direct(case.from, 1));
+                let nums = [n(1), n(case.from)];
+                let last_rf = [None, case.last_rf.map(Instant::from_millis)];
+                let ever_from = [false, case.ever];
+                let rf_up = [false, case.up];
+                let now = Instant::from_millis(case.now_ms);
+                let last_expired = case.expire_now.then_some(now);
+                (
+                    case.name,
+                    check_node(NodeView {
+                        now,
+                        num: n(1),
+                        online: case.online,
+                        table: &table,
+                        nums: &nums,
+                        last_rf: &last_rf,
+                        ever_from: &ever_from,
+                        rf_up: &rf_up,
+                        last_expired,
+                        tx_used_ms: case.used_ms,
+                        check_stale: true,
+                    }),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| (case.name, case.want.clone()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn self_neighbor_is_flagged() {
+        let mut t = Neighbors::new();
+        let _ = t.hear(Instant::ZERO, direct(9, 1));
+        let nums = [n(1), n(9)];
+        let got = check_node(NodeView {
+            now: Instant::from_millis(1),
+            num: n(9),
+            online: true,
+            table: &t,
+            nums: &nums,
+            last_rf: &[None, Some(Instant::ZERO)],
+            ever_from: &[false, true],
+            rf_up: &[false, true],
+            last_expired: Some(Instant::from_millis(1)),
+            tx_used_ms: 0,
+            check_stale: true,
+        });
+        assert_eq!(
+            got,
+            vec![Violation {
+                at_ms: 1,
+                node: 9,
+                invariant: TickInvariant::SelfNeighbor,
+                detail: ViolationDetail::OwnEcho { num: 9 },
+            }]
+        );
+    }
+
+    #[test]
+    fn tx_percent_table() {
+        let cases = [
+            (0u64, 0u8),
+            (UTIL_WINDOW_MS / 10, 10u8),
+            (UTIL_WINDOW_MS, 100u8),
+        ];
+        let got: Vec<(u64, u8)> = cases
+            .iter()
+            .map(|(used, _)| (*used, tx_percent(*used)))
+            .collect();
+        assert_eq!(got, cases);
+    }
+}

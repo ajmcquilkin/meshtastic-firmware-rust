@@ -40,6 +40,7 @@ pub enum Kind {
     },
     Rx {
         node: usize,
+        from: usize,
         bytes: Vec<u8>,
         snr: mesh_node::Snr,
     },
