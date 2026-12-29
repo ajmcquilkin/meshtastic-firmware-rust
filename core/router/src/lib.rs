@@ -180,6 +180,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
         class: TxClass,
         rng: &mut impl Rng,
     ) -> Receipt {
+        self.record_air(now, frame.len());
         let Ok(header) = frame.header() else {
             return Receipt::Ignored;
         };
@@ -230,6 +231,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
+        self.record_air(now, frame.len());
         let Ok(header) = frame.header() else {
             return;
         };
@@ -298,11 +300,11 @@ impl<const HISTORY: usize> Router<HISTORY> {
         self.transmit_complete(now, true, rng);
     }
 
-    pub fn transmit_complete(&mut self, now: Instant, count_air: bool, rng: &mut impl Rng) {
+    pub fn transmit_complete(&mut self, now: Instant, count_air: bool, _rng: &mut impl Rng) {
         if let Some(done) = self.queue.finish_on_air()
             && count_air
         {
-            self.channel_was_used(now, done.frame.len(), rng);
+            self.record_air(now, done.frame.len());
         }
     }
 
@@ -330,17 +332,24 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn channel_was_used(&mut self, now: Instant, len: usize, _rng: &mut impl Rng) {
-        let ms = self.modem.airtime_ms(len);
-        if let Some(slot) = self.air.get_mut(self.air_head) {
-            *slot = AirSample {
-                at: now.as_millis(),
-                ms,
-            };
+        self.record_air(now, len);
+    }
+
+    pub fn channel_util_percent(&self, now: Instant) -> u8 {
+        self.util_percent(now)
+    }
+
+    pub fn air_used_ms(&self, now: Instant) -> u64 {
+        let now_ms = now.as_millis();
+        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
+        let mut used: u64 = 0;
+        for sample in self.air.iter() {
+            if sample.ms == 0 || sample.at < start {
+                continue;
+            }
+            used = used.saturating_add(u64::from(sample.ms));
         }
-        self.air_head = match self.air_head.checked_add(1) {
-            Some(h) if h < UTIL_BINS => h,
-            _ => 0,
-        };
+        used
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
@@ -352,10 +361,6 @@ impl<const HISTORY: usize> Router<HISTORY> {
 
     pub fn queued(&self) -> usize {
         self.queue.len()
-    }
-
-    pub fn channel_util_percent(&self, now: Instant) -> u8 {
-        self.util_percent(now)
     }
 
     fn enqueue_relay(
@@ -425,17 +430,22 @@ impl<const HISTORY: usize> Router<HISTORY> {
             * u64::from(self.modem.slot_time_ms())
     }
 
-    fn util_percent(&self, now: Instant) -> u8 {
-        let now_ms = now.as_millis();
-        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
-        let mut used: u64 = 0;
-        for sample in self.air.iter() {
-            if sample.ms == 0 || sample.at < start {
-                continue;
-            }
-            used = used.saturating_add(u64::from(sample.ms));
+    fn record_air(&mut self, now: Instant, len: usize) {
+        let ms = self.modem.airtime_ms(len);
+        if let Some(slot) = self.air.get_mut(self.air_head) {
+            *slot = AirSample {
+                at: now.as_millis(),
+                ms,
+            };
         }
-        let pct = used.saturating_mul(100) / UTIL_WINDOW_MS;
+        self.air_head = match self.air_head.checked_add(1) {
+            Some(h) if h < UTIL_BINS => h,
+            _ => 0,
+        };
+    }
+
+    fn util_percent(&self, now: Instant) -> u8 {
+        let pct = self.air_used_ms(now).saturating_mul(100) / UTIL_WINDOW_MS;
         u8::try_from(pct.min(100)).unwrap_or(100)
     }
 }
@@ -1082,5 +1092,50 @@ mod tests {
         assert_eq!(r.queued(), 1);
         assert!(r.next_wake().is_some());
         assert!(!r.has_due(due));
+    }
+
+    #[test]
+    fn channel_util_counts_rx_and_tx() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        let now = Instant::ZERO;
+        assert_eq!(r.air_used_ms(now), 0);
+        r.hear(now, &f, Snr::from_db(-10), TxClass::text(), &mut rng);
+        let after_rx = r.air_used_ms(now);
+        assert!(after_rx > 0, "RX airtime must count");
+        let due = r.next_wake().expect("wake");
+        let _ = r.transmit_due(due);
+        r.transmit_done(due, &mut rng);
+        assert!(r.air_used_ms(due) >= after_rx);
+        assert!(r.channel_util_percent(due) <= 100);
+    }
+
+    #[test]
+    fn air_samples_older_than_window_are_pruned() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        r.hear(
+            Instant::ZERO,
+            &f,
+            Snr::from_db(0),
+            TxClass::once(Priority::DEFAULT),
+            &mut rng,
+        );
+        assert!(r.air_used_ms(Instant::ZERO) > 0);
+        let later = Instant::from_millis(UTIL_WINDOW_MS.saturating_add(1));
+        let newer = frame_from(3, 9, 0);
+        r.hear(
+            later,
+            &newer,
+            Snr::from_db(0),
+            TxClass::once(Priority::DEFAULT),
+            &mut rng,
+        );
+        assert_eq!(
+            r.air_used_ms(later),
+            u64::from(r.modem.airtime_ms(newer.len()))
+        );
     }
 }
