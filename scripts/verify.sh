@@ -2,9 +2,12 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# check: lints-inheritance: Every workspace crate declares `[lints]`
 export CARGO_BUILD_WARNINGS=deny
 
 python3 scripts/source_gates.py
+# check: docs-sync: AGENTS.md crate DAG and rule table match the check registry
+python3 scripts/sync_docs.py --check
 
 PROD_CLIPPY=(
   -F unsafe_code
@@ -28,6 +31,7 @@ if ((${#THUMB_PKGS[@]} == 0)); then
   exit 1
 fi
 
+# check: deny-licenses: License policy via cargo deny
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check licenses
   cargo deny --manifest-path shells/rak4631/Cargo.toml check licenses
@@ -36,18 +40,24 @@ else
 fi
 
 set -x
+# check: fmt: Formatted; `cargo fmt --all --check`
 cargo fmt --all --check
 # mesh-pb is micropb-gen output plus #![allow] wrappers. Isolated from core's -F gate.
+# check: clippy-prod: No `unsafe`, `panic!`, `todo!`, `unimplemented!`, `unwrap`, `expect`, slice indexing, or `#[allow]` in production
 cargo clippy --locked --workspace --exclude mesh-pb --lib --bins -- "${PROD_CLIPPY[@]}"
+# check: clippy-tests: Tests use `--tests -D warnings`; `clippy.toml` exempts `#[test]` / `#[cfg(test)]` only
 cargo clippy --locked --workspace --exclude mesh-pb --tests -- -D warnings
+# check: thumb-no-std: Every `core/*` crate + `shells/shared` builds host and `thumbv7em-none-eabihf` with `--no-default-features`
 for crate in "${THUMB_PKGS[@]}"; do
   cargo check --locked -p "$crate" --no-default-features
   cargo check --locked -p "$crate" --no-default-features --target thumbv7em-none-eabihf
 done
+# check: cargo-test: Workspace tests (`cargo test --locked --workspace`)
 cargo test --locked --workspace
 
 # shells/rak4631 is excluded from the host workspace. It is thumb-only.
 # -F unsafe_code is omitted: embassy-boot BootLoader::load remaps VTOR (item-scoped #[expect]).
+# check: rak4631: `shells/rak4631` thumb clippy, build, link, UF2, and ota tests
 RAK_CLIPPY=(
   -F clippy::allow_attributes
   -F clippy::unwrap_used

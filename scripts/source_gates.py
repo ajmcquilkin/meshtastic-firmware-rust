@@ -7,6 +7,8 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +32,16 @@ GENERATED_MICROPB_IMPL_RE = re.compile(
 
 def fail(msg: str) -> None:
     print(f"source_gates: {msg}", file=sys.stderr)
+
+
+@dataclass(frozen=True)
+class Gate:
+    """One source_gates check, registered for the AGENTS.md rule table."""
+
+    id: str
+    rule: str
+    run: Callable[[], int]
+    check: str
 
 
 def package_name(manifest: Path) -> str:
@@ -245,8 +257,8 @@ def is_normal_dep(dep: dict) -> bool:
     return dep.get("kind") in (None, "normal")
 
 
-def check_dag() -> int:
-    meta = json.loads(
+def cargo_metadata() -> dict:
+    return json.loads(
         subprocess.check_output(
             [
                 "cargo",
@@ -262,6 +274,54 @@ def check_dag() -> int:
             text=True,
         )
     )
+
+
+def core_crate_graph() -> dict[str, list[str]]:
+    """Map each core/* package to its sorted workspace core path-dep names."""
+    meta = cargo_metadata()
+    root = Path(meta["workspace_root"]).resolve()
+    workspace_ids = set(meta["workspace_members"])
+    by_name: dict[str, dict] = {}
+    core_pkgs: list[dict] = []
+    for pkg in meta["packages"]:
+        if pkg["id"] not in workspace_ids:
+            continue
+        by_name[pkg["name"]] = pkg
+        rel = Path(pkg["manifest_path"]).resolve().relative_to(root)
+        if rel.parts[:1] == ("core",):
+            core_pkgs.append(pkg)
+    if not core_pkgs:
+        raise SystemExit("source_gates: no workspace packages under core/")
+    graph: dict[str, list[str]] = {}
+    for pkg in core_pkgs:
+        manifest_dir = Path(pkg["manifest_path"]).resolve().parent
+        workspace_deps: list[str] = []
+        for dep in pkg["dependencies"]:
+            if not is_normal_dep(dep):
+                continue
+            dep_name = dep["name"]
+            raw_path = dep.get("path")
+            if raw_path:
+                resolved = Path(raw_path)
+                if not resolved.is_absolute():
+                    resolved = (manifest_dir / raw_path).resolve()
+                try:
+                    rel = resolved.relative_to(root)
+                except ValueError:
+                    continue
+                if rel.parts[:1] == ("core",):
+                    workspace_deps.append(dep_name)
+                continue
+            if dep_name in by_name:
+                other = Path(by_name[dep_name]["manifest_path"]).resolve().relative_to(root)
+                if other.parts[:1] == ("core",):
+                    workspace_deps.append(dep_name)
+        graph[pkg["name"]] = sorted(set(workspace_deps))
+    return graph
+
+
+def check_dag() -> int:
+    meta = cargo_metadata()
     root = Path(meta["workspace_root"]).resolve()
     workspace_ids = set(meta["workspace_members"])
     by_name: dict[str, dict] = {}
@@ -474,6 +534,52 @@ def check_proto_isolation() -> int:
     return errors
 
 
+GATES: tuple[Gate, ...] = (
+    Gate(
+        "core-dag",
+        "`core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`",
+        check_dag,
+        "check_dag",
+    ),
+    Gate(
+        "core-async",
+        "Zero `async fn` / `async` blocks in `core/`",
+        lambda: check_async(rust_files(ROOT / "core")),
+        "check_async",
+    ),
+    Gate(
+        "crate-expect",
+        "No crate-level `#![expect(` in `core/` or `shells/`",
+        lambda: check_crate_expect(rust_files(ROOT / "core", ROOT / "shells")),
+        "check_crate_expect",
+    ),
+    Gate(
+        "todo-comments",
+        "No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs`",
+        lambda: check_todo_comments(rust_files(ROOT / "core", ROOT / "shells")),
+        "check_todo_comments",
+    ),
+    Gate(
+        "proto-isolation",
+        "GPL Meshtastic `.proto` files exist only in `third_party/meshtastic-protobufs`; project-owned MIT `meshrs.v1` protos live only in `proto/meshrs/`; generated micropb is never committed",
+        check_proto_isolation,
+        "check_proto_isolation",
+    ),
+    Gate(
+        "transport-control",
+        "Device control/config/commands are transport-agnostic; USB CDC and TCP `:4403` are thin adapters. Do not put command/config logic in `net.rs` / `usb.rs`",
+        check_transport_agnostic_control,
+        "check_transport_agnostic_control",
+    ),
+    Gate(
+        "removed-surfaces",
+        "Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only)",
+        check_removed_surfaces,
+        "check_removed_surfaces",
+    ),
+)
+
+
 def main(argv: list[str]) -> int:
     if argv[1:] == ["--list-thumb-packages"]:
         for name in list_thumb_packages():
@@ -481,13 +587,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     errors = 0
-    errors += check_dag()
-    errors += check_async(rust_files(ROOT / "core"))
-    errors += check_crate_expect(rust_files(ROOT / "core", ROOT / "shells"))
-    errors += check_todo_comments(rust_files(ROOT / "core", ROOT / "shells"))
-    errors += check_proto_isolation()
-    errors += check_transport_agnostic_control()
-    errors += check_removed_surfaces()
+    for gate in GATES:
+        errors += gate.run()
     if errors:
         fail(f"{errors} violation(s)")
         return 1
