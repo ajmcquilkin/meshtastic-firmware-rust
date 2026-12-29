@@ -134,6 +134,8 @@ for crate in "${THUMB_PKGS[@]}"; do
 done
 # check: cargo-test: Workspace tests (`cargo test --locked --workspace`)
 cargo test --locked --workspace
+# check: sim-sweep-guards: mesh-sim-sweep all records SHA/seeds and hard-fails identical configs and invariant violations
+cargo run --locked --release -p mesh-sim --bin mesh-sim-sweep -- all
 
 # shells/rak4631 is excluded from the host workspace. It is thumb-only.
 # -F unsafe_code is omitted: embassy-boot BootLoader::load remaps VTOR (item-scoped #[expect]).

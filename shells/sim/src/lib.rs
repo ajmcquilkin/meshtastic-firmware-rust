@@ -36,10 +36,12 @@ pub use slotted::{
     slot_time_ms,
 };
 pub use sweep::{
-    AggMetrics, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS, COMPARE_SIZES, CurvePoint,
-    LoadSpec, MS_PER_HOUR, SweepConfig, THRESHOLD_50, THRESHOLD_90, break_summary,
-    concurrent_steps, degree_steps, first_below, floods_in_window, origin_index, rate_steps,
-    run_compare, run_loaded, size_steps,
+    AggMetrics, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS, COMPARE_SIZES, CompareFp,
+    CurvePoint, GuardFail, HOP_UPGRADE_SLACK, Invariant, LoadSpec, MS_PER_HOUR, Sensitivity,
+    SweepConfig, THRESHOLD_50, THRESHOLD_90, break_summary, classify_invariant,
+    collect_guard_fails, concurrent_steps, degree_steps, first_below, floods_in_window,
+    origin_index, rate_steps, run_compare, run_loaded, sensitivity_of, sensitivity_ok, size_steps,
+    sweep_banner, tx_limit,
 };
 pub use topology::{
     GeomEdge, GeomGraph, GeomSpec, connected_component, edge_count_at_radius, hop_distances,
