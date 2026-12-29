@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    { "id": 1, "position": { "x": 0, "y": 0 } },
+    { "id": 2, "position": { "x": 10, "y": 0 } }
+  ],
+  "links": [
+    { "src": 0, "dst": 1, "snr_db": 8, "rssi": -80, "loss_percent": 10 }
+  ],
+  "load": {
+    "duration_ms": 20000,
+    "events": [{ "at_ms": 0, "from": 0, "payload": "ping" }]
+  }
+}

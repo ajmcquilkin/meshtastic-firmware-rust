@@ -4,8 +4,9 @@ use mesh_wire::{Destination, PacketId};
 
 use crate::metrics::{Metrics, percentile, ratio_permille};
 use crate::scale::{ScaleOutcome, ScaleSpec, run_scale};
-use crate::topology::GeomSpec;
-use crate::{Instant, Sim, geometric_topology};
+use crate::scenario::Scenario;
+use crate::topology::{GeomGraph, GeomSpec};
+use crate::{Instant, Sim};
 
 pub const MS_PER_HOUR: u64 = 3_600_000;
 pub const THRESHOLD_90: u32 = 900;
@@ -421,7 +422,8 @@ pub fn run_compare(config: SweepConfig, spec: ScaleSpec) -> Result<AggMetrics, S
 }
 
 pub fn run_loaded(spec: ScaleSpec, load: LoadSpec) -> Result<AggMetrics, SendError> {
-    let mut sim = geometric_topology(spec.geom);
+    let graph = GeomGraph::generate(spec.geom);
+    let mut sim = Sim::from_scenario(&Scenario::from_graph(&graph), spec.runtime_seed);
     sim.set_event_cap(spec.event_cap);
     let n = sim.node_count();
     let total = floods_in_window(n, load.floods_per_node_per_hour, load.window_ms);

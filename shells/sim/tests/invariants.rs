@@ -281,6 +281,7 @@ fn always_connected_pair_hop_split() {
             loss_percent: 0,
             delay_ms: 0,
         },
+        runtime_seed: 1,
         source: 0,
         hop_limit: Hops::DEFAULT,
         until_ms: 5_000,
