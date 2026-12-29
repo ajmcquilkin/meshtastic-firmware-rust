@@ -13,7 +13,7 @@ Stock Meshtastic PhoneAPI stays on `0x94 0xC3` (2-byte big-endian length) and mu
 - `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. `scripts/verify.sh` discovers crates via `core/*/Cargo.toml` (no hardcoded package list).
 - Crate DAG (workspace deps from `cargo metadata`):
 <!-- BEGIN GENERATED: crate-dag -->
-`wire->[]`, `pb->[]`, `data->[pb]`, `crypto->[wire]`, `router->[wire]`, `node->[crypto,data,router,wire]`.
+`wire->[]`, `pb->[]`, `data->[pb]`, `crypto->[wire]`, `router->[wire]`, `modules->[data,router,wire]`, `node->[crypto,data,modules,router,wire]`.
 <!-- END GENERATED: crate-dag -->
 - `mesh-pb` is isolated micropb-gen output (`OUT_DIR` include, never committed) and is `--exclude`d from production clippy `-F clippy::allow_attributes`.
 - `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), `control` (transport-agnostic device commands/config), and `contract` trait invariants. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
@@ -36,7 +36,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 <!-- BEGIN GENERATED: rule-table -->
 | Id | Rule | Enforced by |
 |---|---|---|
-| `core-dag` | `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb` | `scripts/source_gates.py` `check_dag` |
+| `core-dag` | `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`; `mesh-modules` may depend only on `mesh-data` / `mesh-router` / `mesh-wire` | `scripts/source_gates.py` `check_dag` |
 | `core-async` | Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` `check_async` |
 | `core-alloc` | No `extern crate alloc` in `core/` | `scripts/source_gates.py` `check_extern_alloc` |
 | `crate-expect` | No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` `check_crate_expect` |

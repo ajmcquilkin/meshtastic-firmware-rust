@@ -437,6 +437,18 @@ def check_dag() -> int:
         if name == "mesh-pb" and workspace_deps:
             fail(f"{name} must have no workspace deps, found {workspace_deps}")
             errors += 1
+        if name == "mesh-modules":
+            allowed = {"mesh-data", "mesh-router", "mesh-wire"}
+            extra = set(workspace_deps) - allowed
+            if extra:
+                fail(
+                    f"mesh-modules may depend only on mesh-data, mesh-router, mesh-wire, "
+                    f"found {sorted(extra)}"
+                )
+                errors += 1
+        if name == "mesh-node" and "mesh-modules" not in workspace_deps:
+            fail("mesh-node must depend on mesh-modules")
+            errors += 1
     return errors
 
 
@@ -1097,7 +1109,7 @@ def check_rak_policy_allowlist() -> int:
 GATES: tuple[Gate, ...] = (
     Gate(
         "core-dag",
-        "`core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`",
+        "`core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`; `mesh-modules` may depend only on `mesh-data` / `mesh-router` / `mesh-wire`",
         check_dag,
         "check_dag",
     ),

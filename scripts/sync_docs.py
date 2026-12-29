@@ -30,7 +30,7 @@ TABLE_ROW_RE = re.compile(
 )
 REVIEW_ANCHOR_RE = re.compile(r"review-only \((REVIEW\.md#[a-z0-9-]+)\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-DAG_PREFERRED = ("wire", "pb", "data", "crypto", "router", "node")
+DAG_PREFERRED = ("wire", "pb", "data", "crypto", "router", "modules", "node")
 
 
 @dataclass(frozen=True)
@@ -397,7 +397,8 @@ def selftest() -> int:
     eq(
         format_dag(
             {
-                "mesh-node": ["mesh-crypto", "mesh-data", "mesh-router", "mesh-wire"],
+                "mesh-node": ["mesh-crypto", "mesh-data", "mesh-modules", "mesh-router", "mesh-wire"],
+                "mesh-modules": ["mesh-data", "mesh-router", "mesh-wire"],
                 "mesh-crypto": ["mesh-wire"],
                 "mesh-data": ["mesh-pb"],
                 "mesh-pb": [],
@@ -405,7 +406,7 @@ def selftest() -> int:
                 "mesh-wire": [],
             }
         ),
-        "`wire->[]`, `pb->[]`, `data->[pb]`, `crypto->[wire]`, `router->[wire]`, `node->[crypto,data,router,wire]`.",
+        "`wire->[]`, `pb->[]`, `data->[pb]`, `crypto->[wire]`, `router->[wire]`, `modules->[data,router,wire]`, `node->[crypto,data,modules,router,wire]`.",
         "format-dag",
     )
 

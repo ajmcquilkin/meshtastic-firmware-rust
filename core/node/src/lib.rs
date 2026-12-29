@@ -3,24 +3,23 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod broadcast;
 mod cipher;
 mod store;
-mod table;
 
 use mesh_data::{
     Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
-    encode_routing, encode_user,
+    encode_routing,
 };
+use mesh_modules::{NodeInfo, PortEvent, PortGates, PortModule, PortTx};
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
-pub use broadcast::{
-    Broadcast, BroadcastPolicy, BroadcastSkip, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS,
-    NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, PRIMARY_CHANNEL, PeriodicGates,
-    UnicastGates, util_ok,
-};
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
+pub use mesh_modules::{
+    Broadcast, BroadcastPolicy, BroadcastSkip, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS,
+    NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, NodeTable, PRIMARY_CHANNEL,
+    PeriodicGates, UnicastGates, util_ok,
+};
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
     Priority, QueueFull, RELAY_ECHO_SLOTS, RELAY_RETRY_MAX_SLOTS, RELAY_RETRY_MIN_SLOTS,
@@ -31,7 +30,6 @@ pub use mesh_wire::{
     PacketId, RelayByte, WireError,
 };
 pub use store::{NodeRecord, NodeStore, RamNodeStore};
-pub use table::NodeTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signal {
@@ -174,8 +172,7 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     id_counter: u16,
     pending: [Option<Pending>; PENDING_ACKS],
     max_hop_limit: Hops,
-    owner: Owner,
-    nodeinfo: Broadcast,
+    nodeinfo: NodeInfo,
     cad: CadTx,
 }
 
@@ -198,8 +195,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             id_counter: 0,
             pending: [None; PENDING_ACKS],
             max_hop_limit: Hops::DEFAULT,
-            owner: Owner::EMPTY,
-            nodeinfo: Broadcast::new(BroadcastPolicy::NODEINFO),
+            nodeinfo: NodeInfo::new(num),
             cad: CadTx::new(),
         }
     }
@@ -229,11 +225,11 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn set_owner(&mut self, owner: Owner) {
-        self.owner = owner;
+        self.nodeinfo.set_owner(owner);
     }
 
     pub fn owner(&self) -> Owner {
-        self.owner
+        self.nodeinfo.owner()
     }
 
     pub fn note_airtime(&mut self, now: Instant, len: usize) {
@@ -307,6 +303,16 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             wake = min_instant(wake, Some(slot.next_at));
         }
         min_instant(wake, self.nodeinfo.next_wake())
+    }
+
+    fn port_gates(&self, now: Instant, hops_used: Option<u8>) -> PortGates {
+        PortGates {
+            channel: PRIMARY_CHANNEL,
+            channel_util_percent: self.router.channel_util_percent(now),
+            air_util_percent: 0,
+            hop_limit: self.max_hop_limit.as_u8(),
+            hops_used,
+        }
     }
 
     fn send_inner(
@@ -402,24 +408,21 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn boot(&mut self, now: Instant) {
-        let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
+        if let Some(tx) = self
+            .nodeinfo
+            .handle(now, PortEvent::Boot, self.port_gates(now, None))
+        {
+            let _ = self.originate_nodeinfo(now, tx);
+        }
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
         self.router.arm_echo_retries(now, &mut self.rng);
-        if self
+        if let Some(tx) = self
             .nodeinfo
-            .allow_periodic(
-                now,
-                PeriodicGates {
-                    channel: PRIMARY_CHANNEL,
-                    channel_util_percent: self.router.channel_util_percent(now),
-                    air_util_percent: 0,
-                },
-            )
-            .is_ok()
+            .handle(now, PortEvent::Tick, self.port_gates(now, None))
         {
-            let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
+            let _ = self.originate_nodeinfo(now, tx);
         }
         match self.due_retry(now) {
             Some(id) => self.local_routing(now, RoutingError::MaxRetransmit, id, self.num.get()),
@@ -460,46 +463,40 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         nak_id
     }
 
-    fn originate_nodeinfo(
-        &mut self,
-        now: Instant,
-        dest: Destination,
-        want_response: bool,
-    ) -> Result<PacketId, SendError> {
+    fn originate_nodeinfo(&mut self, now: Instant, tx: PortTx) -> Result<PacketId, SendError> {
         let mut user = [0u8; PAYLOAD_CAP];
-        let n = encode_user(self.num.get(), self.owner, &mut user)
+        let n = self
+            .nodeinfo
+            .encode(&mut user)
             .map_err(|_| SendError::PayloadTooLong)?;
         let payload = user.get(..n).ok_or(SendError::PayloadTooLong)?;
         let msg = Outgoing {
-            dest,
+            dest: tx.dest,
             hop_limit: self.max_hop_limit,
             want_ack: false,
             channel: 0,
             id: None,
             data: Data {
-                portnum: PortNum::NODEINFO_APP,
+                portnum: self.nodeinfo.portnum(),
                 payload,
-                want_response,
+                want_response: tx.want_response,
                 bitfield: Some(0),
                 ..Data::default()
             },
         };
         let id = self.send_inner(now, &msg, false)?;
-        self.nodeinfo.mark(now, dest.is_broadcast());
+        self.nodeinfo.mark(now, tx.dest.is_broadcast());
         Ok(id)
     }
 
     fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
-        let gates = UnicastGates {
-            channel: PRIMARY_CHANNEL,
-            channel_util_percent: self.router.channel_util_percent(now),
-            hops_used,
-            hop_limit: self.max_hop_limit.as_u8(),
-        };
-        if self.nodeinfo.allow_unicast(now, gates).is_err() {
-            return;
+        if let Some(tx) = self.nodeinfo.handle(
+            now,
+            PortEvent::Unknown { from },
+            self.port_gates(now, hops_used),
+        ) {
+            let _ = self.originate_nodeinfo(now, tx);
         }
-        let _ = self.originate_nodeinfo(now, Destination::from(from), true);
     }
 
     fn local_routing(
