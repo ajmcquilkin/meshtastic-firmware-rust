@@ -31,7 +31,9 @@ use crate::radio::UdpMeshRadio;
 use crate::rng::HwRng;
 
 bind_interrupts!(struct Irqs {
-    SPIM3 => spim::InterruptHandler<peripherals::SPI3>;
+    // SPIM2, not SPIM3: nRF52840 erratum 198 corrupts SPIM3 TX when the CPU touches the
+    // same RAM AHB slave as the EasyDMA buffer. embassy-nrf has no 198 workaround.
+    SPI2 => spim::InterruptHandler<peripherals::SPI2>;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
 });
 
@@ -47,7 +49,7 @@ async fn main(spawner: Spawner) {
 
     // WisBlock 3V3_S is gated by P1.02 (WB_IO2). RAK13800 needs it high before SPI.
     let _io_power = net::enable_io_power(p.P1_02);
-    Timer::after(Duration::from_millis(20)).await;
+    Timer::after(Duration::from_millis(100)).await;
 
     let led = Output::new(p.P1_03, Level::Low, OutputDrive::Standard);
     // Must match bootloader WatchdogFlash: 30 s, Sleep=RUN, Halt=PAUSE, one RR handle.
@@ -68,7 +70,7 @@ async fn main(spawner: Spawner) {
     let mut spim_cfg = spim::Config::default();
     spim_cfg.frequency = spim::Frequency::M8;
     // RAK13800 W5100S on WisBlock IO SPI: SCK P0.03, MISO P0.29, MOSI P0.30, CS P0.26.
-    let spim = Spim::new(p.SPI3, Irqs, p.P0_03, p.P0_29, p.P0_30, spim_cfg);
+    let spim = Spim::new(p.SPI2, Irqs, p.P0_03, p.P0_29, p.P0_30, spim_cfg);
     let mac = board::mac_addr();
     // RST P0.21 (WB_IO3), INT P0.10 (WB_IO6, NFC pin; crate enables nfc-pins-as-gpio).
     let (device, eth_runner) = net::bring_up_wiznet(spim, p.P0_26, p.P0_21, p.P0_10, mac).await;
@@ -85,6 +87,7 @@ async fn main(spawner: Spawner) {
     );
     net::spawn_or_reset(&spawner, spawner.spawn(net::net_task(net_runner)));
 
+    logbuf::log(b"rak4631 main\n");
     logbuf::log(b"dhcp wait");
     let ip = net::wait_ipv4(stack).await;
     logbuf::log_ip(b"ipv4 ", ip);
