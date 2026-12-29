@@ -107,6 +107,11 @@ mod tests {
                 n: 67,
                 want: pb::PortNum::TelemetryApp,
             },
+            Case {
+                name: "neighborinfo",
+                n: 71,
+                want: pb::PortNum::NeighborinfoApp,
+            },
         ];
         for case in cases {
             assert_eq!(pb::PortNum(case.n), case.want, "case: {}", case.name);

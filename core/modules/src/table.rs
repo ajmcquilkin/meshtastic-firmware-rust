@@ -67,6 +67,17 @@ impl<V: Copy, const N: usize> NodeTable<V, N> {
         }
     }
 
+    pub fn expire_where(&mut self, mut stale: impl FnMut(Instant, &V) -> bool) {
+        for slot in self.slots.iter_mut() {
+            let drop = slot
+                .as_ref()
+                .is_some_and(|s| s.last_heard.is_some_and(|heard| stale(heard, &s.value)));
+            if drop {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.slots
             .iter()

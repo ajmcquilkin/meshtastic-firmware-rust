@@ -7,21 +7,26 @@ mod cipher;
 mod store;
 
 use mesh_data::{
-    Addressing, Data, DeviceMetrics, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery,
-    RoutingError, RxMeta, TelemetryConfig, encode_routing,
+    Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
+    decode_neighbor_info, encode_neighbor_info, encode_routing,
 };
-use mesh_modules::{NodeInfo, PortEvent, PortGates, PortModule, PortTx};
+use mesh_modules::{NeighborInfo, NodeInfo, PortEvent, PortGates, PortModule, PortTx};
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
-pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
+pub use mesh_data::{
+    DecodeError, DeviceMetrics, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD, NeighborInfoConfig,
+    TelemetryConfig,
+};
 pub use mesh_modules::{
     Battery, BatteryReading, Broadcast, BroadcastPolicy, BroadcastSkip, DeviceTelemetry,
-    MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS, NEIGHBOR_MAX_AGE_MS, NODEINFO_INTERVAL_MS,
-    NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor,
-    NeighborEntry, NeighborHear, Neighbors, NodeTable, NoopBattery, PRIMARY_CHANNEL, PeriodicGates,
-    TELEMETRY_INTERVAL_MS, TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS, UnicastGates,
-    lipo_percent, util_ok,
+    MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS, NEIGHBOR_MAX_AGE_MS, NEIGHBORINFO_INTERVAL_MS,
+    NEIGHBORINFO_POLITE_UTIL_PERCENT, NEIGHBORINFO_REPLY_THROTTLE_MS, NEIGHBORINFO_START_DELAY_MS,
+    NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK,
+    NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor, NeighborEntry, NeighborHear, Neighbors, NodeTable,
+    NoopBattery, PRIMARY_CHANNEL, PeriodicGates, TELEMETRY_INTERVAL_MS,
+    TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS, UnicastGates, lipo_percent,
+    max_age_ms, util_ok,
 };
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
@@ -178,7 +183,7 @@ pub struct Node<C, S, R, B = NoopBattery, const HISTORY: usize = DEFAULT_HISTORY
     pending: [Option<Pending>; PENDING_ACKS],
     max_hop_limit: Hops,
     nodeinfo: NodeInfo,
-    neighbors: Neighbors,
+    neighborinfo: NeighborInfo,
     telemetry: DeviceTelemetry,
     cad: CadTx,
     boot_at: Instant,
@@ -222,7 +227,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             pending: [None; PENDING_ACKS],
             max_hop_limit: Hops::DEFAULT,
             nodeinfo: NodeInfo::new(num),
-            neighbors: Neighbors::new(),
+            neighborinfo: NeighborInfo::new(num),
             telemetry: DeviceTelemetry::new(),
             cad: CadTx::new(),
             boot_at: Instant::ZERO,
@@ -258,7 +263,15 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
     }
 
     pub fn neighbors(&self) -> &Neighbors {
-        &self.neighbors
+        self.neighborinfo.neighbors()
+    }
+
+    pub fn set_tx_enabled(&mut self, enabled: bool) {
+        self.neighborinfo.set_tx_enabled(enabled);
+    }
+
+    pub fn set_neighbor_info(&mut self, now: Instant, cfg: NeighborInfoConfig) {
+        self.neighborinfo.set_config(now, cfg);
     }
 
     pub fn set_telemetry_config(&mut self, now: Instant, cfg: TelemetryConfig) {
@@ -335,9 +348,15 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         for slot in self.pending.iter().flatten() {
             wake = min_instant(wake, Some(slot.next_at));
         }
+        if self.echo_header.is_some() {
+            return Some(Instant::ZERO);
+        }
         min_instant(
-            min_instant(wake, self.nodeinfo.next_wake()),
-            self.telemetry.next_wake(),
+            min_instant(
+                min_instant(wake, self.nodeinfo.next_wake()),
+                self.telemetry.next_wake(),
+            ),
+            self.neighborinfo.next_wake(),
         )
     }
 
@@ -409,7 +428,9 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             Frame::new(&header, self.scratch.as_slice()).map_err(|_| SendError::PayloadTooLong)?;
         let priority = if data.portnum == PortNum::ROUTING_APP {
             Priority::ACK
-        } else if data.portnum == PortNum::TELEMETRY_APP {
+        } else if data.portnum == PortNum::NEIGHBORINFO_APP
+            || data.portnum == PortNum::TELEMETRY_APP
+        {
             Priority::BACKGROUND
         } else if want_ack {
             Priority::RELIABLE
@@ -452,10 +473,16 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             let _ = self.originate_nodeinfo(now, tx);
         }
         let _ = self.telemetry.handle(now, PortEvent::Boot, gates);
+        if let Some(tx) = self.neighborinfo.handle(now, PortEvent::Boot, gates) {
+            let _ = self.originate_neighborinfo(now, tx);
+        }
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
-        self.neighbors.expire(now);
+        if self.echo_header.is_some() {
+            return self.take_echo();
+        }
+        self.neighborinfo.expire(now);
         if let Some(tx) = self
             .nodeinfo
             .handle(now, PortEvent::Tick, self.port_gates(now, None))
@@ -469,7 +496,20 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             let _ = self.originate_telemetry(now, tx);
         }
         if self.echo_header.is_some() {
+            let _ = self
+                .neighborinfo
+                .handle(now, PortEvent::Tick, self.port_gates(now, None));
             return self.take_echo();
+        }
+        if let Some(tx) = self
+            .neighborinfo
+            .handle(now, PortEvent::Tick, self.port_gates(now, None))
+        {
+            let dest = tx.dest;
+            let _ = self.originate_neighborinfo(now, tx);
+            if dest.is_no_lora() {
+                return self.take_echo();
+            }
         }
         match self.due_retry(now) {
             Some(id) => self.local_routing(now, RoutingError::MaxRetransmit, id, self.num.get()),
@@ -536,9 +576,62 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         Ok(id)
     }
 
+    fn originate_neighborinfo(&mut self, now: Instant, tx: PortTx) -> Result<PacketId, SendError> {
+        let mut user = [0u8; PAYLOAD_CAP];
+        let n = self
+            .neighborinfo
+            .encode(&mut user)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let payload = user.get(..n).ok_or(SendError::PayloadTooLong)?;
+        let dest = tx.dest;
+        let data = Data {
+            portnum: self.neighborinfo.portnum(),
+            payload,
+            want_response: tx.want_response,
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut encoded = [0u8; PAYLOAD_CAP];
+        let dn = data
+            .encode(&mut encoded)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let bytes = encoded.get(..dn).ok_or(SendError::PayloadTooLong)?;
+        let msg = Outgoing {
+            dest,
+            hop_limit: self.max_hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data,
+        };
+        let id = if dest.is_no_lora() {
+            self.next_packet_id()
+        } else {
+            self.send_inner(now, &msg, false)?
+        };
+        self.echo
+            .fill_from_slice(bytes)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        self.echo_header = Some(Header {
+            to: dest,
+            from: self.num,
+            id: Some(id),
+            hop_limit: self.max_hop_limit,
+            hop_start: self.max_hop_limit,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: Some(self.num.relay_byte()),
+        });
+        self.neighborinfo
+            .mark(now, dest.is_broadcast() || dest.is_no_lora());
+        Ok(id)
+    }
+
     fn note_neighbor(&mut self, now: Instant, header: Header, snr: Snr, has_bitfield: bool) {
-        self.neighbors.expire(now);
-        let _ = self.neighbors.hear(
+        self.neighborinfo.expire(now);
+        let _ = self.neighborinfo.hear(
             now,
             NeighborHear {
                 from: header.from,
@@ -612,8 +705,15 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
 
     fn take_echo(&mut self) -> Option<Effect<'_>> {
         let header = self.echo_header.take()?;
+        let addressing = if header.to.as_u32() == self.num.get() {
+            Addressing::ToUs
+        } else if header.to.is_broadcast() || header.to.is_no_lora() {
+            Addressing::Broadcast
+        } else {
+            Addressing::Overheard
+        };
         Some(Effect::Received(ClassifiedRx {
-            addressing: Addressing::Broadcast,
+            addressing,
             meta: RxMeta {
                 duplicate: false,
                 relayed_by_us: false,
@@ -777,6 +877,11 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
                 let portnum = decoded.portnum;
                 let request_id = decoded.request_id;
                 let has_bitfield = decoded.bitfield.is_some();
+                let ni = (portnum == PortNum::NEIGHBORINFO_APP)
+                    .then(|| decode_neighbor_info(decoded.payload).ok())
+                    .flatten();
+                let want_ni_reply =
+                    decoded.want_response && ni.as_ref().is_some_and(|info| !info.is_dummy());
                 let hear_frame = if should_stamp_traceroute(&decoded, &header, addressing) {
                     let mut payload_copy = [0u8; DATA_MAX_PAYLOAD];
                     let payload_n = decoded.payload.len();
@@ -787,6 +892,17 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
                         ..decoded
                     };
                     self.stamp_traceroute_relay(&header, &data, signal, slot)
+                        .unwrap_or(frame)
+                } else if should_stamp_neighborinfo(&decoded, &header, addressing) {
+                    let mut payload_copy = [0u8; DATA_MAX_PAYLOAD];
+                    let payload_n = decoded.payload.len();
+                    let dst = payload_copy.get_mut(..payload_n)?;
+                    dst.copy_from_slice(decoded.payload);
+                    let data = Data {
+                        payload: payload_copy.get(..payload_n)?,
+                        ..decoded
+                    };
+                    self.stamp_neighborinfo_relay(&header, &data, slot)
                         .unwrap_or(frame)
                 } else {
                     frame
@@ -806,7 +922,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
                 }
                 let unknown = sender.is_none();
                 let want_ack = header.want_ack && addressing == Addressing::ToUs;
-                if want_ack || unknown {
+                if want_ack || unknown || want_ni_reply {
                     let mut saved = [0u8; PAYLOAD_CAP];
                     let n = self.scratch.len();
                     let dst = saved.get_mut(..n)?;
@@ -822,9 +938,30 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
                             hops_away(header.hop_start, header.hop_limit, has_bitfield),
                         );
                     }
+                    if want_ni_reply
+                        && let Some(tx) = self.neighborinfo.alloc_reply(
+                            now,
+                            header.from,
+                            self.port_gates(
+                                now,
+                                hops_away(header.hop_start, header.hop_limit, has_bitfield),
+                            ),
+                        )
+                    {
+                        let _ = self.originate_neighborinfo(now, tx);
+                    }
                     let _ = self.scratch.fill_from_slice(saved.get(..n).unwrap_or(&[]));
                 }
                 self.note_neighbor(now, header, signal.snr, has_bitfield);
+                if let Some(info) = ni.filter(|info| !info.is_dummy()) {
+                    let _ = self.neighborinfo.hear_info(
+                        now,
+                        header.from,
+                        NodeNum::new(info.last_sent_by_id),
+                        signal.snr,
+                        info.node_broadcast_interval_secs,
+                    );
+                }
                 Some(Effect::Received(ClassifiedRx {
                     addressing,
                     meta: RxMeta {
@@ -947,6 +1084,74 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         self.scratch = plaintext;
         Some(sealed)
     }
+
+    fn stamp_neighborinfo_relay(
+        &mut self,
+        header: &Header,
+        data: &Data<'_>,
+        slot: KeySlot,
+    ) -> Option<Frame> {
+        let orig = self.scratch;
+        let mut info = match decode_neighbor_info(data.payload) {
+            Ok(info) => info,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        if info.is_dummy() {
+            self.scratch = orig;
+            return None;
+        }
+        info.last_sent_by_id = self.num.get();
+        let mut ni_bytes = [0u8; DATA_MAX_PAYLOAD];
+        let rn = match encode_neighbor_info(&info, true, &mut ni_bytes) {
+            Ok(n) => n,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        let Some(payload) = ni_bytes.get(..rn) else {
+            self.scratch = orig;
+            return None;
+        };
+        let stamped = Data { payload, ..*data };
+        let mut data_bytes = [0u8; PAYLOAD_CAP];
+        let dn = match stamped.encode(&mut data_bytes) {
+            Ok(n) => n,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        let Some(plain) = data_bytes.get(..dn) else {
+            self.scratch = orig;
+            return None;
+        };
+        if self.scratch.fill_from_slice(plain).is_err() {
+            self.scratch = orig;
+            return None;
+        }
+        let plaintext = self.scratch;
+        if self
+            .cipher
+            .seal(slot, header, None, 0, &mut self.scratch)
+            .is_err()
+        {
+            self.scratch = orig;
+            return None;
+        }
+        let sealed = match Frame::new(header, self.scratch.as_slice()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                self.scratch = orig;
+                return None;
+            }
+        };
+        self.scratch = plaintext;
+        Some(sealed)
+    }
 }
 
 fn data_is_valid(bytes: &[u8]) -> bool {
@@ -960,6 +1165,7 @@ fn tx_class_for(data: &Data<'_>) -> TxClass {
     match data.portnum {
         PortNum::TextMessageApp | PortNum::TextMessageCompressedApp => TxClass::text(),
         PortNum::RoutingApp => TxClass::once(Priority::ACK),
+        PortNum::NeighborInfoApp | PortNum::TelemetryApp => TxClass::once(Priority::BACKGROUND),
         _ => TxClass::once(Priority::DEFAULT),
     }
 }
@@ -968,6 +1174,13 @@ fn should_stamp_traceroute(data: &Data<'_>, header: &Header, addressing: Address
     data.portnum == PortNum::TRACEROUTE_APP
         && addressing != Addressing::ToUs
         && header.hop_limit.as_u8() > 0
+}
+
+fn should_stamp_neighborinfo(data: &Data<'_>, header: &Header, addressing: Addressing) -> bool {
+    data.portnum == PortNum::NEIGHBORINFO_APP
+        && addressing != Addressing::ToUs
+        && header.hop_limit.as_u8() > 0
+        && decode_neighbor_info(data.payload).is_ok_and(|info| !info.is_dummy())
 }
 
 fn uptime_seconds(boot_at: Instant, now: Instant) -> u32 {
@@ -2369,6 +2582,7 @@ mod tests {
                     num: NodeNum::new(9).expect("n"),
                     last_heard: Instant::from_millis(10),
                     snr: Snr::from_quarter_db(8),
+                    interval_secs: 0,
                 }),
                 want_prior: None,
             },
@@ -2402,6 +2616,7 @@ mod tests {
                     num: NodeNum::new(11).expect("n"),
                     last_heard: Instant::from_millis(20),
                     snr: Snr::from_quarter_db(12),
+                    interval_secs: 0,
                 }),
             },
             Case {
@@ -2419,6 +2634,7 @@ mod tests {
                     num: NodeNum::new(9).expect("n"),
                     last_heard: Instant::from_millis(10),
                     snr: Snr::from_quarter_db(8),
+                    interval_secs: 0,
                 }),
                 want_prior: None,
             },
@@ -2625,6 +2841,361 @@ mod tests {
                 assert_eq!(rx_discovery(tx.payload()), want, "tx {}", case.name);
             } else {
                 assert!(n.next_wake().is_none(), "tx {}", case.name);
+            }
+        }
+    }
+
+    fn neighborinfo_frame(
+        from: u32,
+        last_sent_by: u32,
+        interval: u32,
+        hop_start: u8,
+        hop_limit: u8,
+        dummy: bool,
+        want_response: bool,
+    ) -> Frame {
+        let from_num = NodeNum::new(from).expect("from");
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: from_num,
+            id: PacketId::new(7),
+            hop_limit: Hops::new(hop_limit).expect("lim"),
+            hop_start: Hops::new(hop_start).expect("start"),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: Some(from_num.relay_byte()),
+        };
+        let mut info = mesh_data::NeighborInfo {
+            node_id: from,
+            last_sent_by_id: last_sent_by,
+            node_broadcast_interval_secs: interval,
+            neighbors: Default::default(),
+        };
+        info.neighbors
+            .push(mesh_data::Neighbor {
+                node_id: if dummy { 0 } else { 11 },
+                snr_quarter_db: 0,
+                last_rx_time: 0,
+                node_broadcast_interval_secs: 0,
+            })
+            .expect("n");
+        let mut ni = [0u8; 64];
+        let nn = encode_neighbor_info(&info, true, &mut ni).expect("ni");
+        let data = Data {
+            portnum: PortNum::NEIGHBORINFO_APP,
+            payload: ni.get(..nn).expect("p"),
+            want_response,
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut buf = [0u8; 128];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    fn decode_ni(payload: &[u8]) -> mesh_data::NeighborInfo {
+        let data = Data::decode(payload).expect("data");
+        assert_eq!(data.portnum, PortNum::NEIGHBORINFO_APP);
+        decode_neighbor_info(data.payload).expect("ni")
+    }
+
+    fn drain_before(n: &mut Node<NoopCipher, Slot, Seq>, until: Instant) {
+        while let Some(wake) = n.next_wake() {
+            if wake >= until {
+                break;
+            }
+            if take_tx(n, wake).is_none() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn neighborinfo_tx_rx_echo_and_relay() {
+        struct Case {
+            name: &'static str,
+            kind: &'static str,
+            tx_enabled: bool,
+            enabled: bool,
+            seed: bool,
+            dummy: bool,
+            hop_limit: u8,
+            interval: u32,
+        }
+        let cases = [
+            Case {
+                name: "lora_tx_after_start_delay",
+                kind: "tx",
+                tx_enabled: true,
+                enabled: true,
+                seed: true,
+                dummy: false,
+                hop_limit: 3,
+                interval: 0,
+            },
+            Case {
+                name: "tx_disabled_phone_echo",
+                kind: "echo",
+                tx_enabled: false,
+                enabled: true,
+                seed: true,
+                dummy: false,
+                hop_limit: 3,
+                interval: 0,
+            },
+            Case {
+                name: "module_disabled",
+                kind: "none",
+                tx_enabled: true,
+                enabled: false,
+                seed: true,
+                dummy: false,
+                hop_limit: 3,
+                interval: 0,
+            },
+            Case {
+                name: "rx_stores_interval",
+                kind: "rx",
+                tx_enabled: false,
+                enabled: true,
+                seed: false,
+                dummy: false,
+                hop_limit: 3,
+                interval: 3_600,
+            },
+            Case {
+                name: "dummy_skips_hear_info",
+                kind: "dummy",
+                tx_enabled: false,
+                enabled: true,
+                seed: false,
+                dummy: true,
+                hop_limit: 3,
+                interval: 21_600,
+            },
+            Case {
+                name: "relay_rewrites_last_sent_by",
+                kind: "relay",
+                tx_enabled: false,
+                enabled: true,
+                seed: false,
+                dummy: false,
+                hop_limit: 3,
+                interval: 21_600,
+            },
+        ];
+        for case in cases {
+            let mut n = node();
+            n.set_tx_enabled(case.tx_enabled);
+            n.set_telemetry_config(
+                Instant::ZERO,
+                TelemetryConfig {
+                    enabled: false,
+                    device_update_interval_secs: 0,
+                },
+            );
+            n.set_neighbor_info(
+                Instant::ZERO,
+                NeighborInfoConfig {
+                    enabled: case.enabled,
+                    update_interval_secs: 0,
+                    transmit_over_lora: true,
+                },
+            );
+            if case.seed {
+                let frame = neighbor_frame(9, 1, 3, 3, None, Some(0));
+                let _ = n.step(
+                    Instant::from_millis(1),
+                    Event::Received {
+                        bytes: frame.as_bytes(),
+                        signal: rx_signal(),
+                    },
+                );
+                assert_eq!(n.neighbors().len(), 1, "seed {}", case.name);
+            }
+            match case.kind {
+                "tx" => {
+                    n.boot(Instant::ZERO);
+                    let at = Instant::from_millis(NEIGHBORINFO_START_DELAY_MS);
+                    drain_before(&mut n, at);
+                    let tx = match n.step(at, Event::Tick) {
+                        Some(Effect::Cad) => {
+                            let wake = n.next_wake().unwrap_or(at);
+                            match n.step(wake, Event::CadDone { busy: false }) {
+                                Some(Effect::Transmit(frame)) => {
+                                    let frame = *frame;
+                                    let _ = n.step(
+                                        wake,
+                                        Event::TxReport(TxReport::lora_only(Leg::Sent)),
+                                    );
+                                    frame
+                                }
+                                other => panic!("{} cad: {other:?}", case.name),
+                            }
+                        }
+                        Some(Effect::Transmit(frame)) => {
+                            let frame = *frame;
+                            let _ = n.step(at, Event::TxReport(TxReport::lora_only(Leg::Sent)));
+                            frame
+                        }
+                        None => {
+                            match n.step(at, Event::Tick) {
+                                Some(Effect::Received(_)) => {}
+                                other => panic!("{} echo: {other:?}", case.name),
+                            }
+                            let wake = n.next_wake().expect(case.name);
+                            take_tx(&mut n, wake).expect(case.name)
+                        }
+                        other => panic!("{} tick: {other:?}", case.name),
+                    };
+                    let got = decode_ni(tx.payload());
+                    let mut want = mesh_data::NeighborInfo {
+                        node_id: 2,
+                        last_sent_by_id: 2,
+                        node_broadcast_interval_secs: NEIGHBOR_INTERVAL_SECS,
+                        neighbors: Default::default(),
+                    };
+                    want.neighbors
+                        .push(mesh_data::Neighbor {
+                            node_id: 9,
+                            snr_quarter_db: 20,
+                            last_rx_time: 0,
+                            node_broadcast_interval_secs: 0,
+                        })
+                        .expect("n");
+                    assert_eq!(got, want, "{}", case.name);
+                    assert_eq!(
+                        tx.header().expect("h").to,
+                        Destination::BROADCAST,
+                        "{}",
+                        case.name
+                    );
+                }
+                "echo" => {
+                    n.boot(Instant::ZERO);
+                    drain_before(&mut n, Instant::from_millis(NEIGHBORINFO_START_DELAY_MS));
+                    match n.step(
+                        Instant::from_millis(NEIGHBORINFO_START_DELAY_MS),
+                        Event::Tick,
+                    ) {
+                        Some(Effect::Received(rx)) => {
+                            assert_eq!(rx.addressing, Addressing::Broadcast, "{}", case.name);
+                            let got = decode_ni(rx.payload);
+                            assert_eq!(got.node_id, 2, "{}", case.name);
+                            assert_eq!(got.last_sent_by_id, 2, "{}", case.name);
+                            assert_eq!(
+                                rx.header.to,
+                                Destination::BROADCAST_NO_LORA,
+                                "{}",
+                                case.name
+                            );
+                        }
+                        other => panic!("{}: {other:?}", case.name),
+                    }
+                }
+                "none" => {
+                    n.boot(Instant::ZERO);
+                    drain_before(&mut n, Instant::from_millis(NEIGHBORINFO_START_DELAY_MS));
+                    assert!(
+                        n.step(
+                            Instant::from_millis(NEIGHBORINFO_START_DELAY_MS),
+                            Event::Tick
+                        )
+                        .is_none(),
+                        "{}",
+                        case.name
+                    );
+                }
+                "rx" => {
+                    let peer = NodeNum::new(9).expect("p");
+                    n.store_mut().record_mut(peer);
+                    let frame = neighborinfo_frame(
+                        9,
+                        9,
+                        case.interval,
+                        3,
+                        case.hop_limit,
+                        case.dummy,
+                        false,
+                    );
+                    let _ = n.step(
+                        Instant::from_millis(5),
+                        Event::Received {
+                            bytes: frame.as_bytes(),
+                            signal: rx_signal(),
+                        },
+                    );
+                    assert_eq!(
+                        n.neighbors().get(peer),
+                        Some(NeighborEntry {
+                            num: peer,
+                            last_heard: Instant::from_millis(5),
+                            snr: Snr::from_quarter_db(20),
+                            interval_secs: case.interval,
+                        }),
+                        "{}",
+                        case.name
+                    );
+                }
+                "dummy" => {
+                    let peer = NodeNum::new(9).expect("p");
+                    n.store_mut().record_mut(peer);
+                    let frame = neighborinfo_frame(
+                        9,
+                        9,
+                        case.interval,
+                        3,
+                        case.hop_limit,
+                        case.dummy,
+                        false,
+                    );
+                    let _ = n.step(
+                        Instant::from_millis(5),
+                        Event::Received {
+                            bytes: frame.as_bytes(),
+                            signal: rx_signal(),
+                        },
+                    );
+                    assert_eq!(
+                        n.neighbors().get(peer),
+                        Some(NeighborEntry {
+                            num: peer,
+                            last_heard: Instant::from_millis(5),
+                            snr: Snr::from_quarter_db(20),
+                            interval_secs: 0,
+                        }),
+                        "{}",
+                        case.name
+                    );
+                }
+                "relay" => {
+                    let peer = NodeNum::new(9).expect("p");
+                    n.store_mut().record_mut(peer);
+                    let frame = neighborinfo_frame(
+                        9,
+                        9,
+                        case.interval,
+                        3,
+                        case.hop_limit,
+                        case.dummy,
+                        false,
+                    );
+                    let _ = n.step(
+                        Instant::ZERO,
+                        Event::Received {
+                            bytes: frame.as_bytes(),
+                            signal: rx_signal(),
+                        },
+                    );
+                    let wake = n.next_wake().expect(case.name);
+                    let tx = take_tx(&mut n, wake).expect(case.name);
+                    let got = decode_ni(tx.payload());
+                    assert_eq!(got.last_sent_by_id, 2, "{}", case.name);
+                    assert_eq!(got.node_id, 9, "{}", case.name);
+                }
+                other => panic!("kind {other}"),
             }
         }
     }

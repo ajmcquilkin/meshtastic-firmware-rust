@@ -151,6 +151,18 @@ fn main() {
             Config::new().skip(true),
         )
         .configure(
+            ".meshtastic.NeighborInfo",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.NeighborInfo.neighbors",
+            Config::new().max_len(10),
+        )
+        .configure(
+            ".meshtastic.Neighbor",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
             ".meshtastic.RouteDiscovery",
             Config::new().skip(false).no_accessors(true),
         )

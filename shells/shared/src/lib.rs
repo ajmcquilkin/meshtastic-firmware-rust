@@ -10,7 +10,7 @@ mod run;
 pub mod sx1262;
 pub mod udp_mesh;
 
-use mesh_data::{Owner, TelemetryConfig};
+use mesh_data::{NeighborInfoConfig, Owner, TelemetryConfig};
 use mesh_node::{ClassifiedRx, Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, Hops, PacketId};
@@ -76,6 +76,8 @@ pub trait ClientInterface {
 pub struct NodeSettings {
     pub max_hop_limit: Hops,
     pub owner: Owner,
+    pub tx_enabled: bool,
+    pub neighbor_info: NeighborInfoConfig,
     pub telemetry: TelemetryConfig,
 }
 

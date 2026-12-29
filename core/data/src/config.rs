@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 const HEADER_LEN: usize = 12;
-const PAYLOAD: usize = 74;
+const PAYLOAD: usize = 80;
 const TELEMETRY_OFF: usize = 69;
+const NEIGHBOR_OFF: usize = 74;
 const SHORT_MAX: usize = 5;
 const LONG_MAX: usize = 24;
 const PUBKEY_MAX: usize = 32;
@@ -222,11 +223,27 @@ impl TelemetryConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeighborInfoConfig {
+    pub enabled: bool,
+    pub update_interval_secs: u32,
+    pub transmit_over_lora: bool,
+}
+
+impl NeighborInfoConfig {
+    pub const FACTORY: Self = Self {
+        enabled: true,
+        update_interval_secs: 0,
+        transmit_over_lora: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
     pub owner: Owner,
     pub telemetry: TelemetryConfig,
+    pub neighbor_info: NeighborInfoConfig,
 }
 
 impl DeviceConfig {
@@ -235,6 +252,7 @@ impl DeviceConfig {
         ext: ConfigExt::FACTORY,
         owner: Owner::EMPTY,
         telemetry: TelemetryConfig::FACTORY,
+        neighbor_info: NeighborInfoConfig::FACTORY,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
@@ -297,6 +315,17 @@ impl DeviceConfig {
             TELEMETRY_OFF.saturating_add(1),
             &self.telemetry.device_update_interval_secs.to_le_bytes(),
         )?;
+        if let Some(b) = payload.get_mut(NEIGHBOR_OFF) {
+            *b = u8::from(self.neighbor_info.enabled);
+        }
+        copy_at(
+            &mut payload,
+            NEIGHBOR_OFF.saturating_add(1),
+            &self.neighbor_info.update_interval_secs.to_le_bytes(),
+        )?;
+        if let Some(b) = payload.get_mut(NEIGHBOR_OFF.saturating_add(5)) {
+            *b = u8::from(self.neighbor_info.transmit_over_lora);
+        }
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
         copy_at(dst, 4, &VERSION.to_le_bytes())?;
@@ -362,6 +391,19 @@ impl DeviceConfig {
                 get(payload, TELEMETRY_OFF.saturating_add(4))?,
             ]),
         };
+        let neighbor_info = NeighborInfoConfig {
+            enabled: *payload.get(NEIGHBOR_OFF).ok_or(PersistError::Corrupt)? != 0,
+            update_interval_secs: u32::from_le_bytes([
+                get(payload, NEIGHBOR_OFF.saturating_add(1))?,
+                get(payload, NEIGHBOR_OFF.saturating_add(2))?,
+                get(payload, NEIGHBOR_OFF.saturating_add(3))?,
+                get(payload, NEIGHBOR_OFF.saturating_add(4))?,
+            ]),
+            transmit_over_lora: *payload
+                .get(NEIGHBOR_OFF.saturating_add(5))
+                .ok_or(PersistError::Corrupt)?
+                != 0,
+        };
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
@@ -374,6 +416,7 @@ impl DeviceConfig {
             },
             owner,
             telemetry,
+            neighbor_info,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -549,6 +592,7 @@ mod tests {
                 },
                 owner: Owner::EMPTY,
                 telemetry: TelemetryConfig::FACTORY,
+                neighbor_info: NeighborInfoConfig::FACTORY,
             }
         );
         DeviceConfig::FACTORY.validate().unwrap();
@@ -677,6 +721,7 @@ mod tests {
                     },
                     owner: Owner::EMPTY,
                     telemetry: TelemetryConfig::FACTORY,
+                    neighbor_info: NeighborInfoConfig::FACTORY,
                 };
                 assert_eq!(cfg.validate(), Ok(()), "case: {}", case.name);
             } else {
@@ -795,6 +840,24 @@ mod tests {
             telemetry: TelemetryConfig {
                 enabled: false,
                 device_update_interval_secs: 900,
+            },
+            ..DeviceConfig::FACTORY
+        };
+        let mut buf = [0u8; PERSIST_MAX];
+        let n = cfg.encode_persist(&mut buf).unwrap();
+        assert_eq!(
+            DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
+            cfg
+        );
+    }
+
+    #[test]
+    fn persist_neighbor_info_round_trip() {
+        let cfg = DeviceConfig {
+            neighbor_info: NeighborInfoConfig {
+                enabled: false,
+                update_interval_secs: 14_400,
+                transmit_over_lora: false,
             },
             ..DeviceConfig::FACTORY
         };
