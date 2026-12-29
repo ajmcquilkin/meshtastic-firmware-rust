@@ -68,6 +68,10 @@ Never name `shells/shared` `driver`. The package is `mesh-shell-shared`.
 
 Agent-facing docs describe only what exists. Removed-token regression guards live in `scripts/source_gates.py` `check_removed_surfaces`.
 
+## Primitive reuse
+
+Reuse shared `core/modules` primitives (`Broadcast` / `BroadcastPolicy`, `NodeTable`, `PortModule`, `TimeSource`, `PositionSource`, `Neighbors`) rather than hand-rolling per-module timers, tables, or clocks.
+
 ## Fix forward
 
 Fix forward on `main`. No backward-compat shims for this project's own earlier firmware.

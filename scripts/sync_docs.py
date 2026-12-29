@@ -77,6 +77,11 @@ REVIEW_ONLY: tuple[Registered, ...] = (
         "review-only (REVIEW.md#current-surfaces)",
     ),
     Registered(
+        "review-primitive-reuse",
+        "Reuse shared `core/modules` primitives (`Broadcast`/`BroadcastPolicy`, `NodeTable`, `PortModule`, `TimeSource`, `PositionSource`, `Neighbors`) rather than hand-rolling per-module timers, tables, or clocks",
+        "review-only (REVIEW.md#primitive-reuse)",
+    ),
+    Registered(
         "review-thin-core",
         "Push protocol logic into `#![no_std]` `core/`; shells stay thin",
         "review-only (REVIEW.md#thin-core)",
