@@ -17,7 +17,8 @@ pub use classify::{
 };
 pub use config::{
     ConfigExt, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT, HOP_LIMIT_MAX,
-    LoRaConfig, ModemPreset, Owner, PERSIST_MAX, PersistError, RamConfigStore, RegionCode,
+    LoRaConfig, LoRaPatch, ModemPreset, Owner, PERSIST_MAX, PersistError, RamConfigStore,
+    RegionCode,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
