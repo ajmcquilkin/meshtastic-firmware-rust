@@ -35,6 +35,7 @@ fn main() {
     let portnums_proto = proto_root.join("meshtastic/portnums.proto");
     let config_proto = proto_root.join("meshtastic/config.proto");
     let admin_proto = proto_root.join("meshtastic/admin.proto");
+    let channel_proto = proto_root.join("meshtastic/channel.proto");
     let out = PathBuf::from(req_var("OUT_DIR")).join("meshtastic.rs");
 
     println!("cargo:rerun-if-changed={}", proto_root.display());
@@ -42,6 +43,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", portnums_proto.display());
     println!("cargo:rerun-if-changed={}", config_proto.display());
     println!("cargo:rerun-if-changed={}", admin_proto.display());
+    println!("cargo:rerun-if-changed={}", channel_proto.display());
 
     let mut generator = Generator::new();
     generator
@@ -95,12 +97,9 @@ fn main() {
         )
         .configure_many(
             &[
-                ".meshtastic.FromRadio.node_info",
                 ".meshtastic.FromRadio.moduleConfig",
-                ".meshtastic.FromRadio.channel",
                 ".meshtastic.FromRadio.queueStatus",
                 ".meshtastic.FromRadio.xmodemPacket",
-                ".meshtastic.FromRadio.metadata",
                 ".meshtastic.FromRadio.mqttClientProxyMessage",
                 ".meshtastic.FromRadio.fileInfo",
                 ".meshtastic.FromRadio.clientNotification",
@@ -109,6 +108,109 @@ fn main() {
                 ".meshtastic.FromRadio.region_presets",
                 ".meshtastic.FromRadio.display_frame",
                 ".meshtastic.FromRadio.display_palette",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.HardwareModel",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure(
+            ".meshtastic.User",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(".meshtastic.User.id", Config::new().max_bytes(16))
+        .configure(".meshtastic.User.long_name", Config::new().max_bytes(24))
+        .configure(".meshtastic.User.short_name", Config::new().max_bytes(5))
+        .configure_many(
+            &[
+                ".meshtastic.User.macaddr",
+                ".meshtastic.User.is_licensed",
+                ".meshtastic.User.role",
+                ".meshtastic.User.public_key",
+                ".meshtastic.User.is_unmessagable",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.NodeInfo",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.NodeInfo.position",
+                ".meshtastic.NodeInfo.snr",
+                ".meshtastic.NodeInfo.last_heard",
+                ".meshtastic.NodeInfo.device_metrics",
+                ".meshtastic.NodeInfo.channel",
+                ".meshtastic.NodeInfo.via_mqtt",
+                ".meshtastic.NodeInfo.hops_away",
+                ".meshtastic.NodeInfo.is_favorite",
+                ".meshtastic.NodeInfo.is_ignored",
+                ".meshtastic.NodeInfo.is_key_manually_verified",
+                ".meshtastic.NodeInfo.is_muted",
+                ".meshtastic.NodeInfo.has_xeddsa_signed",
+                ".meshtastic.NodeInfo.heard_on_current_lora",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.DeviceMetadata",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.DeviceMetadata.firmware_version",
+            Config::new().max_bytes(16),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.DeviceMetadata.device_state_version",
+                ".meshtastic.DeviceMetadata.canShutdown",
+                ".meshtastic.DeviceMetadata.hasWifi",
+                ".meshtastic.DeviceMetadata.hasBluetooth",
+                ".meshtastic.DeviceMetadata.hasEthernet",
+                ".meshtastic.DeviceMetadata.role",
+                ".meshtastic.DeviceMetadata.position_flags",
+                ".meshtastic.DeviceMetadata.hasRemoteHardware",
+                ".meshtastic.DeviceMetadata.hasPKC",
+                ".meshtastic.DeviceMetadata.excluded_modules",
+                ".meshtastic.DeviceMetadata.has_xeddsa",
+                ".meshtastic.DeviceMetadata.display",
+                ".meshtastic.DeviceMetadata.ble_address",
+                ".meshtastic.DeviceMetadata.bootloader_version",
+                ".meshtastic.DisplayInfo",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.Channel",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.Channel.Role",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure(
+            ".meshtastic.ChannelSettings",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.ChannelSettings.psk",
+            Config::new().max_bytes(32),
+        )
+        .configure(
+            ".meshtastic.ChannelSettings.name",
+            Config::new().max_bytes(12),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.ChannelSettings.channel_num",
+                ".meshtastic.ChannelSettings.id",
+                ".meshtastic.ChannelSettings.uplink_enabled",
+                ".meshtastic.ChannelSettings.downlink_enabled",
+                ".meshtastic.ChannelSettings.module_settings",
+                ".meshtastic.ChannelSettings.use_aead",
+                ".meshtastic.ModuleSettings",
             ],
             Config::new().skip(true),
         )
@@ -174,15 +276,20 @@ fn main() {
             ".meshtastic.Config.LoRaConfig",
             Config::new().skip(false).no_accessors(true),
         )
+        .configure(
+            ".meshtastic.Config.LoRaConfig.RegionCode",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure(
+            ".meshtastic.Config.LoRaConfig.ModemPreset",
+            Config::new().skip(false).enum_unsigned(true),
+        )
         .configure_many(
             &[
-                ".meshtastic.Config.LoRaConfig.use_preset",
-                ".meshtastic.Config.LoRaConfig.modem_preset",
                 ".meshtastic.Config.LoRaConfig.bandwidth",
                 ".meshtastic.Config.LoRaConfig.spread_factor",
                 ".meshtastic.Config.LoRaConfig.coding_rate",
                 ".meshtastic.Config.LoRaConfig.frequency_offset",
-                ".meshtastic.Config.LoRaConfig.region",
                 ".meshtastic.Config.LoRaConfig.hop_limit",
                 ".meshtastic.Config.LoRaConfig.tx_power",
                 ".meshtastic.Config.LoRaConfig.channel_num",
@@ -196,8 +303,6 @@ fn main() {
                 ".meshtastic.Config.LoRaConfig.fem_lna_mode",
                 ".meshtastic.Config.LoRaConfig.serial_hal_only",
                 ".meshtastic.Config.LoRaConfig.transparent_mode",
-                ".meshtastic.Config.LoRaConfig.RegionCode",
-                ".meshtastic.Config.LoRaConfig.ModemPreset",
                 ".meshtastic.Config.LoRaConfig.FEM_LNA_Mode",
             ],
             Config::new().skip(true),
@@ -311,14 +416,44 @@ fn main() {
 
     req_io(
         generator.compile_protos(
-            &[portnums_proto, mesh_proto, config_proto, admin_proto],
+            &[
+                portnums_proto,
+                mesh_proto,
+                config_proto,
+                admin_proto,
+                channel_proto,
+            ],
             &out,
         ),
         "micropb-gen",
     );
 
     strip_proto_docs(&out);
+    strip_eq_parens(&out);
     reorder_mesh_packet_encode(&out);
+}
+
+fn strip_eq_parens(path: &Path) {
+    let src = req_io(std::fs::read_to_string(path), &format!("{path:?}"));
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("ret &= (")
+            .and_then(|rest| rest.strip_suffix(");"))
+        {
+            let indent_len = line.len().saturating_sub(line.trim_start().len());
+            let indent = line.get(..indent_len).unwrap_or("");
+            out.push_str(indent);
+            out.push_str("ret &= ");
+            out.push_str(inner);
+            out.push_str(";\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    req_io(std::fs::write(path, out), &format!("{path:?}"));
 }
 
 fn strip_proto_docs(path: &Path) {

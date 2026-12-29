@@ -29,7 +29,7 @@ PLACEHOLDER_RE = re.compile(
 )
 DEVICE_PREFIXES = (
     "shells/rak4631/",
-    "scripts/ota-",
+    "scripts/ota",
     "scripts/sign-ota",
 )
 
@@ -108,11 +108,11 @@ def main() -> int:
 
 def _selftest() -> int:
     cases = (
-        ("Not recorded yet. HTTP + USB serial on 192.168.2.5 after ajserver-001.", True),
-        ("not yet run on hardware at 192.168.2.5 with HTTP and USB serial.", True),
+        ("Not recorded yet. TCP PhoneAPI + USB serial on 192.168.2.5 after ajserver-001.", True),
+        ("not yet run on hardware at 192.168.2.5 with TCP and USB serial.", True),
         (
-            "192.168.2.5 GET / -> mesh-rak4631 lora_tx=inhibit; "
-            "POST /lora/tx arm -> 200 armed; USB CDC PhoneAPI 0x94 0xC3 want_config replied.",
+            "192.168.2.5 meshtastic --host 192.168.2.5 --info -> MyInfo + LoRaConfig "
+            "tx_enabled=false; USB CDC PhoneAPI 0x94 0xC3 want_config replied.",
             False,
         ),
     )

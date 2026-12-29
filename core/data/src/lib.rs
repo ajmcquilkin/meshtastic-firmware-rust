@@ -6,16 +6,23 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod config;
 mod packet;
 mod phone;
 
+pub use config::{
+    ConfigStore, DeviceConfig, LoRaConfig, ModemPreset, PERSIST_MAX, PersistError, RamConfigStore,
+    RegionCode,
+};
 pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
 pub use phone::{
-    FrameDecoder, FrameError, FromRadio, HEADER_LEN as PHONE_HEADER_LEN, MAX_TO_FROM_RADIO,
-    MOTA_MAGIC, START1, START2, ToRadio, decode_to_radio, encode_frame, encode_from_radio,
-    encode_to_radio_get_lora_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
-    encode_to_radio_set_lora_tx, encode_to_radio_text, encode_to_radio_want_config,
-    looks_like_mota, looks_like_phoneapi,
+    ConfigKind, DecodedFromRadio, FrameDecoder, FrameError, FromRadio,
+    HEADER_LEN as PHONE_HEADER_LEN, HW_MODEL_RAK4631, MAX_TO_FROM_RADIO, MOTA_MAGIC, START1,
+    START2, StreamKind, StreamScan, ToRadio, WANT_CONFIG_FRAMES, decode_from_radio,
+    decode_to_radio, encode_frame, encode_from_radio, encode_from_radio_id,
+    encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
+    encode_to_radio_set_config, encode_to_radio_text, encode_to_radio_want_config, looks_like_mota,
+    looks_like_phoneapi,
 };
 
 use mesh_pb::meshtastic_ as pb;

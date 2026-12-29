@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use core::future::pending;
-use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, Ordering};
+use core::sync::atomic::{AtomicI8, AtomicI16, Ordering};
 
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::spim::Spim;
@@ -19,17 +19,13 @@ use mesh_shell_shared::sx1262::{
 use mesh_wire::Frame;
 
 use crate::logbuf;
+use crate::persist;
 
-pub static TX_ARMED: AtomicBool = AtomicBool::new(false);
 static LAST_RSSI: AtomicI16 = AtomicI16::new(0);
 static LAST_SNR_Q: AtomicI8 = AtomicI8::new(0);
 
 pub fn tx_armed() -> bool {
-    TX_ARMED.load(Ordering::Relaxed)
-}
-
-pub fn set_tx_armed(armed: bool) {
-    TX_ARMED.store(armed, Ordering::Relaxed);
+    persist::tx_enabled()
 }
 
 pub fn last_rssi_dbm() -> i16 {

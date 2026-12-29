@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use core::cell::RefCell;
+
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
+use mesh_data::{DeviceConfig, PERSIST_MAX};
+use mesh_shell_shared::control::ControlError;
+
+use crate::net::FlashMutex;
+
+pub const FLASH_START: u32 = 0x000F_2000;
+pub const FLASH_END: u32 = 0x000F_3000;
+
+static LIVE: Mutex<CriticalSectionRawMutex, RefCell<DeviceConfig>> =
+    Mutex::new(RefCell::new(DeviceConfig::FACTORY));
+
+pub fn live() -> DeviceConfig {
+    LIVE.lock(|c| *c.borrow())
+}
+
+pub fn apply_live(cfg: DeviceConfig) {
+    LIVE.lock(|c| *c.borrow_mut() = cfg);
+}
+
+pub fn tx_enabled() -> bool {
+    live().lora.tx_enabled
+}
+
+pub async fn load(flash: &FlashMutex) -> DeviceConfig {
+    let mut buf = [0u8; PERSIST_MAX];
+    {
+        let mut nvm = flash.lock().await;
+        if nvm.read(FLASH_START, &mut buf).await.is_err() {
+            return DeviceConfig::FACTORY;
+        }
+    }
+    DeviceConfig::decode_persist(&buf).unwrap_or(DeviceConfig::FACTORY)
+}
+
+pub async fn save(flash: &FlashMutex, cfg: &DeviceConfig) -> Result<(), ControlError> {
+    cfg.validate().map_err(|_| ControlError::Invalid)?;
+    let mut blob = [0u8; PERSIST_MAX];
+    let n = cfg
+        .encode_persist(&mut blob)
+        .map_err(|_| ControlError::Invalid)?;
+    let padded = n.checked_add(3).ok_or(ControlError::Invalid)? & !3usize;
+    if padded > PERSIST_MAX || padded == 0 {
+        return Err(ControlError::Invalid);
+    }
+    let mut nvm = flash.lock().await;
+    nvm.erase(FLASH_START, FLASH_END)
+        .await
+        .map_err(|_| ControlError::Busy)?;
+    let slice = blob.get(..padded).ok_or(ControlError::Invalid)?;
+    nvm.write(FLASH_START, slice)
+        .await
+        .map_err(|_| ControlError::Busy)?;
+    Ok(())
+}

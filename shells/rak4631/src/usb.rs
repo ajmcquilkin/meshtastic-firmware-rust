@@ -9,7 +9,8 @@ use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
 use mesh_data::{
-    FrameDecoder, MAX_TO_FROM_RADIO, encode_frame, looks_like_mota, looks_like_phoneapi,
+    FrameDecoder, MAX_TO_FROM_RADIO, MOTA_MAGIC, START1, START2, StreamKind, StreamScan,
+    encode_frame,
 };
 use mesh_rak4631_ota::{HEADER_LEN, Header, ImageSource, OtaError, read_exact};
 use mesh_shell_shared::control::{
@@ -20,6 +21,7 @@ use crate::device::{self, BoardDevice};
 use crate::logbuf;
 use crate::net::FlashMutex;
 use crate::ota_apply::apply_ota;
+use crate::persist;
 
 type Cdc<'d> = CdcAcmClass<'d, Driver<'d, HardwareVbusDetect>>;
 
@@ -62,7 +64,7 @@ pub async fn usb_task(usbd: Peri<'static, USBD>, flash: &'static FlashMutex) {
 
 struct CdcSrc<'a, 'd> {
     class: &'a mut Cdc<'d>,
-    prefix: [u8; 64],
+    prefix: [u8; 128],
     prefix_len: usize,
     prefix_off: usize,
     pkt: [u8; 64],
@@ -109,9 +111,8 @@ impl ImageSource for CdcSrc<'_, '_> {
 }
 
 async fn handle_cdc<'d>(class: &mut Cdc<'d>, flash: &'static FlashMutex) -> Result<(), ()> {
-    let mut peek = [0u8; 64];
-    let mut n = 0usize;
-    while n < 4 {
+    let mut scan = StreamScan::new();
+    loop {
         let mut pkt = [0u8; 64];
         let got = match class.read_packet(&mut pkt).await {
             Ok(0) | Err(EndpointError::Disabled) => return Err(()),
@@ -119,39 +120,39 @@ async fn handle_cdc<'d>(class: &mut Cdc<'d>, flash: &'static FlashMutex) -> Resu
             Ok(g) => g,
         };
         let src = pkt.get(..got).ok_or(())?;
-        let dst = peek.get_mut(n..).ok_or(())?;
-        let take = core::cmp::min(dst.len(), src.len());
-        let d = dst.get_mut(..take).ok_or(())?;
-        let s = src.get(..take).ok_or(())?;
-        d.copy_from_slice(s);
-        n = n.saturating_add(take);
-        if n >= 2 && looks_like_phoneapi(peek.get(..n).unwrap_or(&[])) {
-            break;
+        for (i, &b) in src.iter().enumerate() {
+            match scan.push(b) {
+                Some(StreamKind::PhoneApi) => {
+                    let rest = src.get(i.saturating_add(1)..).unwrap_or(&[]);
+                    return handle_phoneapi(class, rest, flash).await;
+                }
+                Some(StreamKind::Mota) => {
+                    let rest = src.get(i.saturating_add(1)..).unwrap_or(&[]);
+                    return handle_ota(class, rest, flash).await;
+                }
+                None => {}
+            }
         }
-        if n >= 4 {
-            break;
-        }
     }
-    let prefix = peek.get(..n).unwrap_or(&[]);
-    if looks_like_phoneapi(prefix) {
-        return handle_phoneapi(class, prefix).await;
-    }
-    if looks_like_mota(prefix) {
-        return handle_ota(class, prefix, flash).await;
-    }
-    write_err(class, b"magic").await;
-    Err(())
 }
 
 async fn handle_ota<'d>(
     class: &mut Cdc<'d>,
-    prefix: &[u8],
+    rest: &[u8],
     flash: &'static FlashMutex,
 ) -> Result<(), ()> {
-    let mut pre = [0u8; 64];
-    let pn = core::cmp::min(prefix.len(), pre.len());
-    if let (Some(d), Some(s)) = (pre.get_mut(..pn), prefix.get(..pn)) {
+    let mut pre = [0u8; 128];
+    let mut pn = 0usize;
+    for &b in MOTA_MAGIC {
+        if let Some(slot) = pre.get_mut(pn) {
+            *slot = b;
+            pn = pn.saturating_add(1);
+        }
+    }
+    let take = core::cmp::min(rest.len(), pre.len().saturating_sub(pn));
+    if let (Some(d), Some(s)) = (pre.get_mut(pn..pn.saturating_add(take)), rest.get(..take)) {
         d.copy_from_slice(s);
+        pn = pn.saturating_add(take);
     }
     let mut src = CdcSrc {
         class,
@@ -187,11 +188,18 @@ async fn handle_ota<'d>(
     }
 }
 
-async fn handle_phoneapi<'d>(class: &mut Cdc<'d>, prefix: &[u8]) -> Result<(), ()> {
+async fn handle_phoneapi<'d>(
+    class: &mut Cdc<'d>,
+    rest: &[u8],
+    flash: &'static FlashMutex,
+) -> Result<(), ()> {
     let mut dev = BoardDevice::new(None);
     let mut dec = FrameDecoder::new();
-    for b in prefix {
-        feed_phone(class, &mut dev, &mut dec, *b).await?;
+    for b in [START1, START2] {
+        feed_phone(class, &mut dev, &mut dec, flash, b).await?;
+    }
+    for &b in rest {
+        feed_phone(class, &mut dev, &mut dec, flash, b).await?;
     }
     loop {
         let mut pkt = [0u8; 64];
@@ -201,8 +209,8 @@ async fn handle_phoneapi<'d>(class: &mut Cdc<'d>, prefix: &[u8]) -> Result<(), (
             Ok(n) => n,
         };
         let chunk = pkt.get(..n).unwrap_or(&[]);
-        for b in chunk {
-            feed_phone(class, &mut dev, &mut dec, *b).await?;
+        for &b in chunk {
+            feed_phone(class, &mut dev, &mut dec, flash, b).await?;
         }
     }
 }
@@ -211,6 +219,7 @@ async fn feed_phone<'d>(
     class: &mut Cdc<'d>,
     dev: &mut BoardDevice,
     dec: &mut FrameDecoder,
+    flash: &'static FlashMutex,
     byte: u8,
 ) -> Result<(), ()> {
     match dec.push(byte) {
@@ -219,7 +228,7 @@ async fn feed_phone<'d>(
             let n = payload.len();
             let dst = local.get_mut(..n).ok_or(())?;
             dst.copy_from_slice(payload);
-            apply_phone(class, dev, dst).await
+            apply_phone(class, dev, flash, dst).await
         }
         Ok(None) => Ok(()),
         Err(_) => Err(()),
@@ -229,10 +238,14 @@ async fn feed_phone<'d>(
 async fn apply_phone<'d>(
     class: &mut Cdc<'d>,
     dev: &mut BoardDevice,
+    flash: &'static FlashMutex,
     payload: &[u8],
 ) -> Result<(), ()> {
     let cmd = to_command_bytes(payload).map_err(|_| ())?;
     let outcome = handle(dev, cmd).map_err(|_| ())?;
+    if matches!(outcome, Outcome::ConfigSet | Outcome::Reboot) {
+        persist::save(flash, &dev.config()).await.map_err(|_| ())?;
+    }
     write_phone_outcome(class, dev, outcome).await?;
     if outcome == Outcome::Reboot {
         device::reboot();
@@ -246,7 +259,7 @@ async fn write_phone_outcome<'d>(
     outcome: Outcome,
 ) -> Result<(), ()> {
     if let Outcome::ConfigNonce(nonce) = outcome {
-        let mut packed = [0u8; 256];
+        let mut packed = [0u8; 512];
         let lens = encode_want_config_frames(dev, nonce, &mut packed).map_err(|_| ())?;
         let mut off = 0usize;
         for n in lens {
@@ -256,15 +269,8 @@ async fn write_phone_outcome<'d>(
         }
         return Ok(());
     }
-    let mut logs = [0u8; 256];
-    let n = if outcome == Outcome::Logs {
-        dev.snapshot_logs(&mut logs)
-    } else {
-        0
-    };
-    let logs = logs.get(..n).unwrap_or(&[]);
     let mut payload = [0u8; 256];
-    let pn = encode_phone_outcome(dev, outcome, logs, &mut payload).map_err(|_| ())?;
+    let pn = encode_phone_outcome(dev, outcome, &mut payload).map_err(|_| ())?;
     if pn == 0 {
         return Ok(());
     }

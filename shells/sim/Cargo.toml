@@ -12,5 +12,8 @@ mesh-node = { path = "../../core/node" }
 mesh-router = { path = "../../core/router" }
 mesh-wire = { path = "../../core/wire" }
 
+[dev-dependencies]
+mesh-shell-shared = { path = "../shared" }
+
 [lints]
 workspace = true

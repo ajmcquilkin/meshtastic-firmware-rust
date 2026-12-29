@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::config::{DeviceConfig, LoRaConfig, ModemPreset, PersistError, RegionCode};
 use crate::{DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
 use mesh_pb::meshtastic_ as pb;
 use micropb::MessageDecode;
@@ -11,6 +12,10 @@ pub const MAX_TO_FROM_RADIO: usize = 512;
 const ADMIN_PORT: u32 = 6;
 const TEXT_PORT: u32 = 1;
 const CONFIG_LORA: u32 = 5;
+pub const HW_MODEL_RAK4631: u32 = 9;
+pub const CHANNEL_ROLE_PRIMARY: u32 = 1;
+pub const WANT_CONFIG_FRAMES: usize = 6;
+const FIRMWARE_VERSION: &str = "0.0.0-rust";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
@@ -20,20 +25,43 @@ pub enum FrameError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigKind {
+    Lora,
+}
+
+impl ConfigKind {
+    pub const fn from_u32(n: u32) -> Option<Self> {
+        match n {
+            CONFIG_LORA => Some(Self::Lora),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Lora => CONFIG_LORA,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToRadio<'a> {
     WantConfig(u32),
     Disconnect,
     Heartbeat { nonce: u32 },
     SendText(&'a [u8]),
-    SetLoraTx(bool),
-    GetLoraConfig,
+    SetConfig(DeviceConfig),
+    GetConfig(ConfigKind),
     Reboot { seconds: i32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromRadio<'a> {
     MyInfo { node_num: u32 },
-    LoraTx { armed: bool },
+    NodeInfo { node_num: u32 },
+    Metadata,
+    Config(DeviceConfig),
+    ChannelPrimary,
     LogRecord(&'a [u8]),
     ConfigComplete(u32),
     Rebooted,
@@ -72,57 +100,102 @@ fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
         Some(pb::AdminMessage_::PayloadVariant::RebootSeconds(seconds)) => {
             Ok(ToRadio::Reboot { seconds })
         }
-        Some(pb::AdminMessage_::PayloadVariant::GetConfigRequest(kind))
-            if kind.0 == CONFIG_LORA =>
-        {
-            Ok(ToRadio::GetLoraConfig)
+        Some(pb::AdminMessage_::PayloadVariant::GetConfigRequest(kind)) => {
+            let kind = ConfigKind::from_u32(kind.0).ok_or(DecodeError::BadWireType)?;
+            Ok(ToRadio::GetConfig(kind))
         }
-        Some(pb::AdminMessage_::PayloadVariant::SetConfig(cfg)) => match cfg.payload_variant {
-            Some(pb::Config_::PayloadVariant::Lora(lora)) => {
-                Ok(ToRadio::SetLoraTx(lora.tx_enabled))
-            }
-            _ => Err(DecodeError::BadWireType),
-        },
+        Some(pb::AdminMessage_::PayloadVariant::SetConfig(cfg)) => {
+            Ok(ToRadio::SetConfig(device_config_from_pb(&cfg)?))
+        }
         _ => Err(DecodeError::BadWireType),
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedFromRadio {
+    MyInfo { radio_id: u32, node_num: u32 },
+    NodeInfo { radio_id: u32, node_num: u32 },
+    Metadata { radio_id: u32 },
+    Config { radio_id: u32, cfg: DeviceConfig },
+    Channel { radio_id: u32 },
+    ConfigComplete { radio_id: u32, nonce: u32 },
+    Other { radio_id: u32 },
+}
+
+pub fn decode_from_radio(bytes: &[u8]) -> Result<DecodedFromRadio, DecodeError> {
+    let mut msg = pb::FromRadio::default();
+    msg.decode_from_bytes(bytes).map_err(map_decode)?;
+    let radio_id = msg.id;
+    match msg.payload_variant {
+        Some(pb::FromRadio_::PayloadVariant::MyInfo(info)) => Ok(DecodedFromRadio::MyInfo {
+            radio_id,
+            node_num: info.my_node_num,
+        }),
+        Some(pb::FromRadio_::PayloadVariant::NodeInfo(info)) => Ok(DecodedFromRadio::NodeInfo {
+            radio_id,
+            node_num: info.num,
+        }),
+        Some(pb::FromRadio_::PayloadVariant::Metadata(_)) => {
+            Ok(DecodedFromRadio::Metadata { radio_id })
+        }
+        Some(pb::FromRadio_::PayloadVariant::Config(cfg)) => Ok(DecodedFromRadio::Config {
+            radio_id,
+            cfg: device_config_from_pb(&cfg)?,
+        }),
+        Some(pb::FromRadio_::PayloadVariant::Channel(_)) => {
+            Ok(DecodedFromRadio::Channel { radio_id })
+        }
+        Some(pb::FromRadio_::PayloadVariant::ConfigCompleteId(nonce)) => {
+            Ok(DecodedFromRadio::ConfigComplete { radio_id, nonce })
+        }
+        _ => Ok(DecodedFromRadio::Other { radio_id }),
+    }
+}
+
 pub fn encode_from_radio(msg: FromRadio<'_>, out: &mut [u8]) -> Result<usize, EncodeError> {
-    let encoded = match msg {
-        FromRadio::MyInfo { node_num } => pb::FromRadio {
-            payload_variant: Some(pb::FromRadio_::PayloadVariant::MyInfo(pb::MyNodeInfo {
+    encode_from_radio_id(0, msg, out)
+}
+
+pub fn encode_from_radio_id(
+    id: u32,
+    msg: FromRadio<'_>,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let payload_variant = match msg {
+        FromRadio::MyInfo { node_num } => {
+            Some(pb::FromRadio_::PayloadVariant::MyInfo(pb::MyNodeInfo {
                 my_node_num: node_num,
-            })),
-            ..pb::FromRadio::default()
-        },
-        FromRadio::LoraTx { armed } => pb::FromRadio {
-            payload_variant: Some(pb::FromRadio_::PayloadVariant::Config(pb::Config {
-                payload_variant: Some(pb::Config_::PayloadVariant::Lora(pb::Config_::LoRaConfig {
-                    tx_enabled: armed,
-                })),
-            })),
-            ..pb::FromRadio::default()
-        },
+            }))
+        }
+        FromRadio::NodeInfo { node_num } => Some(pb::FromRadio_::PayloadVariant::NodeInfo(
+            node_info_to_pb(node_num)?,
+        )),
+        FromRadio::Metadata => Some(pb::FromRadio_::PayloadVariant::Metadata(
+            device_metadata_to_pb()?,
+        )),
+        FromRadio::Config(cfg) => Some(pb::FromRadio_::PayloadVariant::Config(config_to_pb(cfg))),
+        FromRadio::ChannelPrimary => Some(pb::FromRadio_::PayloadVariant::Channel(
+            primary_channel_to_pb()?,
+        )),
         FromRadio::LogRecord(text) => {
             let s = core::str::from_utf8(text).map_err(|_| EncodeError::PayloadTooLong)?;
             let message = heapless::String::try_from(s).map_err(|_| EncodeError::PayloadTooLong)?;
-            pb::FromRadio {
-                payload_variant: Some(pb::FromRadio_::PayloadVariant::LogRecord(pb::LogRecord {
-                    message,
-                })),
-                ..pb::FromRadio::default()
-            }
+            Some(pb::FromRadio_::PayloadVariant::LogRecord(pb::LogRecord {
+                message,
+            }))
         }
-        FromRadio::ConfigComplete(id) => pb::FromRadio {
-            payload_variant: Some(pb::FromRadio_::PayloadVariant::ConfigCompleteId(id)),
-            ..pb::FromRadio::default()
-        },
-        FromRadio::Rebooted => pb::FromRadio {
-            payload_variant: Some(pb::FromRadio_::PayloadVariant::Rebooted(true)),
-            ..pb::FromRadio::default()
-        },
+        FromRadio::ConfigComplete(nonce) => {
+            Some(pb::FromRadio_::PayloadVariant::ConfigCompleteId(nonce))
+        }
+        FromRadio::Rebooted => Some(pb::FromRadio_::PayloadVariant::Rebooted(true)),
     };
-    encode_pb(&encoded, out)
+    encode_pb(
+        &pb::FromRadio {
+            id,
+            payload_variant,
+        },
+        out,
+    )
 }
 
 pub fn encode_to_radio_want_config(id: u32, out: &mut [u8]) -> Result<usize, EncodeError> {
@@ -145,24 +218,141 @@ pub fn encode_to_radio_text(text: &[u8], out: &mut [u8]) -> Result<usize, Encode
     encode_to_radio_decoded(PortNum::TEXT_MESSAGE_APP, text, out)
 }
 
-pub fn encode_to_radio_set_lora_tx(armed: bool, out: &mut [u8]) -> Result<usize, EncodeError> {
+pub fn encode_to_radio_set_config(cfg: DeviceConfig, out: &mut [u8]) -> Result<usize, EncodeError> {
     let admin = pb::AdminMessage {
-        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetConfig(pb::Config {
-            payload_variant: Some(pb::Config_::PayloadVariant::Lora(pb::Config_::LoRaConfig {
-                tx_enabled: armed,
-            })),
-        })),
+        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetConfig(config_to_pb(
+            cfg,
+        ))),
     };
     encode_admin_packet(&admin, out)
 }
 
-pub fn encode_to_radio_get_lora_config(out: &mut [u8]) -> Result<usize, EncodeError> {
+pub fn encode_to_radio_get_config(kind: ConfigKind, out: &mut [u8]) -> Result<usize, EncodeError> {
     let admin = pb::AdminMessage {
         payload_variant: Some(pb::AdminMessage_::PayloadVariant::GetConfigRequest(
-            pb::AdminMessage_::ConfigType(CONFIG_LORA),
+            pb::AdminMessage_::ConfigType(kind.as_u32()),
         )),
     };
     encode_admin_packet(&admin, out)
+}
+
+fn config_to_pb(cfg: DeviceConfig) -> pb::Config {
+    pb::Config {
+        payload_variant: Some(pb::Config_::PayloadVariant::Lora(pb::Config_::LoRaConfig {
+            tx_enabled: cfg.lora.tx_enabled,
+            use_preset: true,
+            modem_preset: pb::Config_::LoRaConfig_::ModemPreset(cfg.lora.modem_preset.as_u32()),
+            region: pb::Config_::LoRaConfig_::RegionCode(cfg.lora.region.as_u32()),
+        })),
+    }
+}
+
+fn node_info_to_pb(node_num: u32) -> Result<pb::NodeInfo, EncodeError> {
+    let mut info = pb::NodeInfo {
+        num: node_num,
+        user: user_to_pb(node_num)?,
+        ..pb::NodeInfo::default()
+    };
+    info._has.set_user();
+    Ok(info)
+}
+
+fn user_to_pb(node_num: u32) -> Result<pb::User, EncodeError> {
+    let mut id = heapless::String::<16>::new();
+    id.push('!').map_err(|_| EncodeError::PayloadTooLong)?;
+    push_hex_u32(&mut id, node_num)?;
+    let mut short_name = heapless::String::<5>::new();
+    push_hex_u16(&mut short_name, (node_num & 0xffff) as u16)?;
+    let long_name =
+        heapless::String::try_from("RAK4631").map_err(|_| EncodeError::PayloadTooLong)?;
+    Ok(pb::User {
+        id,
+        long_name,
+        short_name,
+        hw_model: pb::HardwareModel(HW_MODEL_RAK4631),
+    })
+}
+
+fn device_metadata_to_pb() -> Result<pb::DeviceMetadata, EncodeError> {
+    let firmware_version =
+        heapless::String::try_from(FIRMWARE_VERSION).map_err(|_| EncodeError::PayloadTooLong)?;
+    Ok(pb::DeviceMetadata {
+        firmware_version,
+        hw_model: pb::HardwareModel(HW_MODEL_RAK4631),
+    })
+}
+
+fn primary_channel_to_pb() -> Result<pb::Channel, EncodeError> {
+    let mut psk = heapless::Vec::<u8, 32>::new();
+    psk.push(1).map_err(|_| EncodeError::PayloadTooLong)?;
+    let mut ch = pb::Channel {
+        index: 0,
+        settings: pb::ChannelSettings {
+            psk,
+            name: heapless::String::new(),
+        },
+        role: pb::Channel_::Role(CHANNEL_ROLE_PRIMARY),
+        ..pb::Channel::default()
+    };
+    ch._has.set_settings();
+    Ok(ch)
+}
+
+fn push_hex_u32(out: &mut heapless::String<16>, n: u32) -> Result<(), EncodeError> {
+    for b in n.to_be_bytes() {
+        push_hex_byte(out, b)?;
+    }
+    Ok(())
+}
+
+fn push_hex_u16(out: &mut heapless::String<5>, n: u16) -> Result<(), EncodeError> {
+    for b in n.to_be_bytes() {
+        push_hex_byte(out, b)?;
+    }
+    Ok(())
+}
+
+fn push_hex_byte<const N: usize>(out: &mut heapless::String<N>, b: u8) -> Result<(), EncodeError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
+    let lo = HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0');
+    out.push(char::from(hi))
+        .map_err(|_| EncodeError::PayloadTooLong)?;
+    out.push(char::from(lo))
+        .map_err(|_| EncodeError::PayloadTooLong)?;
+    Ok(())
+}
+
+fn device_config_from_pb(cfg: &pb::Config) -> Result<DeviceConfig, DecodeError> {
+    match cfg.payload_variant {
+        Some(pb::Config_::PayloadVariant::Lora(lora)) => {
+            let region = u8::try_from(lora.region.0)
+                .ok()
+                .and_then(RegionCode::from_u8)
+                .ok_or(DecodeError::BadWireType)?;
+            let modem_preset = u8::try_from(lora.modem_preset.0)
+                .ok()
+                .and_then(ModemPreset::from_u8)
+                .ok_or(DecodeError::BadWireType)?;
+            let cfg = DeviceConfig {
+                lora: LoRaConfig {
+                    tx_enabled: lora.tx_enabled,
+                    region,
+                    modem_preset,
+                },
+            };
+            cfg.validate().map_err(map_persist)?;
+            Ok(cfg)
+        }
+        _ => Err(DecodeError::BadWireType),
+    }
+}
+
+fn map_persist(err: PersistError) -> DecodeError {
+    match err {
+        PersistError::Invalid | PersistError::Corrupt => DecodeError::BadWireType,
+        PersistError::BufferFull => DecodeError::PayloadTooLong,
+    }
 }
 
 pub fn encode_to_radio_reboot(seconds: i32, out: &mut [u8]) -> Result<usize, EncodeError> {
@@ -334,9 +524,55 @@ pub fn looks_like_mota(prefix: &[u8]) -> bool {
     prefix.len() >= 4 && prefix.get(..4) == Some(MOTA_MAGIC.as_slice())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    PhoneApi,
+    Mota,
+}
+
+pub struct StreamScan {
+    mota: u8,
+    phone: u8,
+}
+
+impl Default for StreamScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamScan {
+    pub const fn new() -> Self {
+        Self { mota: 0, phone: 0 }
+    }
+
+    pub fn push(&mut self, byte: u8) -> Option<StreamKind> {
+        let expect = MOTA_MAGIC.get(usize::from(self.mota)).copied();
+        if expect == Some(byte) {
+            self.mota = self.mota.saturating_add(1);
+            if self.mota == 4 {
+                return Some(StreamKind::Mota);
+            }
+        } else if MOTA_MAGIC.first().copied() == Some(byte) {
+            self.mota = 1;
+        } else {
+            self.mota = 0;
+        }
+        match self.phone {
+            0 if byte == START1 => self.phone = 1,
+            1 if byte == START2 => return Some(StreamKind::PhoneApi),
+            1 if byte == START1 => {}
+            _ => self.phone = 0,
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{FIRMWARE_VERSION, pb};
+    use micropb::MessageDecode;
 
     fn round_trip_to(msg: ToRadio<'_>) {
         let mut buf = [0u8; MAX_TO_FROM_RADIO];
@@ -344,8 +580,8 @@ mod tests {
             ToRadio::WantConfig(id) => encode_to_radio_want_config(id, &mut buf).unwrap(),
             ToRadio::Heartbeat { nonce } => encode_to_radio_heartbeat(nonce, &mut buf).unwrap(),
             ToRadio::SendText(t) => encode_to_radio_text(t, &mut buf).unwrap(),
-            ToRadio::SetLoraTx(armed) => encode_to_radio_set_lora_tx(armed, &mut buf).unwrap(),
-            ToRadio::GetLoraConfig => encode_to_radio_get_lora_config(&mut buf).unwrap(),
+            ToRadio::SetConfig(cfg) => encode_to_radio_set_config(cfg, &mut buf).unwrap(),
+            ToRadio::GetConfig(kind) => encode_to_radio_get_config(kind, &mut buf).unwrap(),
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
             ToRadio::Disconnect => panic!("disconnect encode not used in tests"),
         };
@@ -366,9 +602,16 @@ mod tests {
     #[test]
     fn text_and_admin_round_trip() {
         round_trip_to(ToRadio::SendText(b"hi"));
-        round_trip_to(ToRadio::SetLoraTx(true));
-        round_trip_to(ToRadio::SetLoraTx(false));
-        round_trip_to(ToRadio::GetLoraConfig);
+        let on = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+            },
+        };
+        round_trip_to(ToRadio::SetConfig(on));
+        round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY));
+        round_trip_to(ToRadio::GetConfig(ConfigKind::Lora));
         round_trip_to(ToRadio::Reboot { seconds: 1 });
     }
 
@@ -421,16 +664,112 @@ mod tests {
     }
 
     #[test]
-    fn from_radio_lora_tx_encodes_config() {
+    fn from_radio_config_encodes_lora() {
         let mut buf = [0u8; 64];
-        let n = encode_from_radio(FromRadio::LoraTx { armed: true }, &mut buf).unwrap();
+        let cfg = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+            },
+        };
+        let n = encode_from_radio(FromRadio::Config(cfg), &mut buf).unwrap();
         let mut msg = pb::FromRadio::default();
         msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
         match msg.payload_variant {
-            Some(pb::FromRadio_::PayloadVariant::Config(cfg)) => match cfg.payload_variant {
-                Some(pb::Config_::PayloadVariant::Lora(lora)) => assert!(lora.tx_enabled),
+            Some(pb::FromRadio_::PayloadVariant::Config(got)) => match got.payload_variant {
+                Some(pb::Config_::PayloadVariant::Lora(lora)) => {
+                    assert!(lora.tx_enabled);
+                    assert_eq!(lora.region.0, 1);
+                    assert_eq!(lora.modem_preset.0, 0);
+                }
                 other => panic!("{other:?}"),
             },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_scan_skips_wake_then_phoneapi() {
+        let mut scan = StreamScan::new();
+        for _ in 0..32 {
+            assert_eq!(scan.push(START2), None);
+        }
+        assert_eq!(scan.push(START1), None);
+        assert_eq!(scan.push(START2), Some(StreamKind::PhoneApi));
+    }
+
+    #[test]
+    fn stream_scan_mota() {
+        let mut scan = StreamScan::new();
+        assert_eq!(scan.push(b'M'), None);
+        assert_eq!(scan.push(b'O'), None);
+        assert_eq!(scan.push(b'T'), None);
+        assert_eq!(scan.push(b'A'), Some(StreamKind::Mota));
+    }
+
+    #[test]
+    fn config_complete_echoes_random_want_config_id() {
+        let nonce = 0xA1B2_C3D4;
+        let mut buf = [0u8; 32];
+        let n = encode_from_radio_id(6, FromRadio::ConfigComplete(nonce), &mut buf).unwrap();
+        match decode_from_radio(buf.get(..n).unwrap()).unwrap() {
+            DecodedFromRadio::ConfigComplete {
+                radio_id,
+                nonce: got,
+            } => {
+                assert_eq!(radio_id, 6);
+                assert_eq!(got, nonce);
+                assert_ne!(got, 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn want_config_identity_frames_round_trip() {
+        let node = 0x1234_5678;
+        let mut buf = [0u8; 128];
+        let n = encode_from_radio_id(1, FromRadio::MyInfo { node_num: node }, &mut buf).unwrap();
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::MyInfo {
+                radio_id: 1,
+                node_num: node
+            }
+        );
+        let n = encode_from_radio_id(2, FromRadio::NodeInfo { node_num: node }, &mut buf).unwrap();
+        let mut fr = pb::FromRadio::default();
+        fr.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
+        match fr.payload_variant {
+            Some(pb::FromRadio_::PayloadVariant::NodeInfo(info)) => {
+                assert_eq!(info.num, node);
+                assert_eq!(info.user.id.as_str(), "!12345678");
+                assert_eq!(info.user.long_name.as_str(), "RAK4631");
+                assert_eq!(info.user.short_name.as_str(), "5678");
+                assert_eq!(info.user.hw_model.0, HW_MODEL_RAK4631);
+            }
+            other => panic!("{other:?}"),
+        }
+        let n = encode_from_radio_id(3, FromRadio::Metadata, &mut buf).unwrap();
+        fr = pb::FromRadio::default();
+        fr.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
+        match fr.payload_variant {
+            Some(pb::FromRadio_::PayloadVariant::Metadata(meta)) => {
+                assert_eq!(meta.firmware_version.as_str(), FIRMWARE_VERSION);
+                assert_eq!(meta.hw_model.0, HW_MODEL_RAK4631);
+            }
+            other => panic!("{other:?}"),
+        }
+        let n = encode_from_radio_id(4, FromRadio::ChannelPrimary, &mut buf).unwrap();
+        fr = pb::FromRadio::default();
+        fr.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
+        match fr.payload_variant {
+            Some(pb::FromRadio_::PayloadVariant::Channel(ch)) => {
+                assert_eq!(ch.index, 0);
+                assert_eq!(ch.role.0, CHANNEL_ROLE_PRIMARY);
+                assert_eq!(ch.settings.psk.as_slice(), &[1]);
+            }
             other => panic!("{other:?}"),
         }
     }

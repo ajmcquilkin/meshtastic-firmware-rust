@@ -18,18 +18,25 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Delay, Duration, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write;
-use mesh_data::{FrameDecoder, encode_frame};
-use mesh_rak4631_ota::{ACTIVE_BYTES, HEADER_LEN, Header, ImageSource, OtaError, read_exact};
+use mesh_data::{
+    FrameDecoder, MAX_TO_FROM_RADIO, MOTA_MAGIC, START1, START2, StreamKind, StreamScan,
+    encode_frame,
+};
+use mesh_rak4631_ota::{HEADER_LEN, Header, ImageSource, OtaError, read_exact};
 use mesh_shell_shared::control::{
-    Device as ControlDevice, HttpKind, Outcome, encode_phone_outcome, encode_want_config_frames,
-    format_status, handle, http_error, http_result, parse_http, to_command_bytes,
+    Device as ControlDevice, Outcome, encode_phone_outcome, encode_want_config_frames, handle,
+    to_command_bytes,
 };
 use static_cell::StaticCell;
 
 use crate::device::{self, BoardDevice};
 use crate::logbuf;
 use crate::ota_apply::apply_ota;
+use crate::persist;
 use crate::radio::{MESH_GROUP, MESH_GROUP_SCOPED, MESH_PORT};
+
+pub const PHONE_TCP_PORT: u16 = 4403;
+pub const PHONE_TCP_LEGACY_PORT: u16 = 4404;
 
 type EthSpi = ExclusiveDevice<Spim<'static>, Output<'static>, Delay>;
 pub type WiznetRunner = Runner<'static, W5100S, EthSpi, Input<'static>, Output<'static>>;
@@ -62,85 +69,57 @@ pub async fn wdt_task(mut wdt: WatchdogHandle, mut led: Output<'static>) -> ! {
 }
 
 #[embassy_executor::task]
-pub async fn log_task(stack: Stack<'static>) -> ! {
-    let mut rx_buf = [0u8; 512];
-    let mut tx_buf = [0u8; 1024];
-    loop {
-        let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        sock.set_timeout(Some(Duration::from_secs(60)));
-        if sock.accept(4404).await.is_err() {
-            Timer::after(Duration::from_millis(100)).await;
-            continue;
-        }
-        logbuf::log(b"log client");
-        let mut peek = [0u8; 64];
-        match embassy_time::with_timeout(Duration::from_millis(400), sock.read(&mut peek)).await {
-            Ok(Ok(n)) if n >= 2 && mesh_data::looks_like_phoneapi(peek.get(..n).unwrap_or(&[])) => {
-                let ipv4 = stack.config_v4().map(|c| c.address.address().octets());
-                let _ = phoneapi_tcp(&mut sock, peek.get(..n).unwrap_or(&[]), ipv4).await;
-                continue;
-            }
-            _ => {}
-        }
-        let _ = dump_logs(&mut sock).await;
-        loop {
-            // Reap a dead client even if no new log line arrives (PULSE-only wait
-            // left :4404 without a listener after the first disconnect).
-            let _ = embassy_time::with_timeout(Duration::from_secs(1), logbuf::PULSE.wait()).await;
-            if dump_logs(&mut sock).await.is_err() {
-                break;
-            }
-        }
-    }
+pub async fn phone_4403_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
+    serve_phone(stack, flash, PHONE_TCP_PORT).await
 }
 
 #[embassy_executor::task]
-pub async fn http_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
+pub async fn phone_4404_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
+    serve_phone(stack, flash, PHONE_TCP_LEGACY_PORT).await
+}
+
+async fn serve_phone(stack: Stack<'static>, flash: &'static FlashMutex, port: u16) -> ! {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 2048];
     loop {
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
         sock.set_timeout(Some(Duration::from_secs(120)));
-        if sock.accept(80).await.is_err() {
+        if sock.accept(port).await.is_err() {
             Timer::after(Duration::from_millis(100)).await;
             continue;
         }
-        let mut req = [0u8; 1536];
-        let n = match sock.read(&mut req).await {
-            Ok(0) | Err(_) => continue,
-            Ok(n) => n,
-        };
-        let Some(head) = req.get(..n) else {
-            continue;
-        };
+        logbuf::log(b"tcp client");
         let ipv4 = stack.config_v4().map(|c| c.address.address().octets());
-        let mut dev = BoardDevice::new(ipv4);
-        match parse_http(head) {
-            Ok(HttpKind::Ota) => handle_ota(&mut sock, head, flash).await,
-            Ok(HttpKind::NotFound) => {
-                let _ =
-                    write_http(&mut sock, b"404 Not Found", b"text/plain", b"not found\n").await;
-            }
-            Ok(HttpKind::Command(cmd)) => match handle(&mut dev, cmd) {
-                Ok(outcome) => {
-                    let reboot = outcome == Outcome::Reboot;
-                    let _ = write_control_http(&mut sock, &dev, outcome).await;
-                    if reboot {
-                        finish_http(&mut sock).await;
-                        device::reboot();
-                    }
+        let _ = handle_tcp(&mut sock, flash, ipv4).await;
+    }
+}
+
+async fn handle_tcp(
+    sock: &mut TcpSocket<'_>,
+    flash: &'static FlashMutex,
+    ipv4: Option<[u8; 4]>,
+) -> Result<(), ()> {
+    let mut scan = StreamScan::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let n = sock.read(&mut buf).await.map_err(|_| ())?;
+        if n == 0 {
+            return Ok(());
+        }
+        let chunk = buf.get(..n).unwrap_or(&[]);
+        for (i, &b) in chunk.iter().enumerate() {
+            match scan.push(b) {
+                Some(StreamKind::PhoneApi) => {
+                    let rest = chunk.get(i.saturating_add(1)..).unwrap_or(&[]);
+                    return phoneapi_tcp(sock, rest, ipv4, flash).await;
                 }
-                Err(err) => {
-                    let (st, ct, body) = http_error(err);
-                    let _ = write_http(&mut sock, st, ct, body).await;
+                Some(StreamKind::Mota) => {
+                    let rest = chunk.get(i.saturating_add(1)..).unwrap_or(&[]);
+                    return handle_ota(sock, rest, flash).await;
                 }
-            },
-            Err(err) => {
-                let (st, ct, body) = http_error(err);
-                let _ = write_http(&mut sock, st, ct, body).await;
+                None => {}
             }
         }
-        finish_http(&mut sock).await;
     }
 }
 
@@ -210,57 +189,19 @@ pub fn enable_io_power(pin: Peri<'static, P1_02>) -> Output<'static> {
     Output::new(pin, Level::High, OutputDrive::Standard)
 }
 
-async fn dump_logs(sock: &mut TcpSocket<'_>) -> Result<(), ()> {
-    let mut snap = [0u8; 1024];
-    let n = logbuf::RING.lock().await.snapshot(&mut snap);
-    let body = snap.get(..n).unwrap_or(&[]);
-    sock.write_all(body).await.map_err(|_| ())
-}
-
-async fn write_control_http(
-    sock: &mut TcpSocket<'_>,
-    dev: &BoardDevice,
-    outcome: Outcome,
-) -> Result<(), ()> {
-    match outcome {
-        Outcome::Status => {
-            let mut body = [0u8; 384];
-            let n = format_status(dev, &mut body);
-            let slice = body.get(..n).unwrap_or(&[]);
-            write_http(sock, b"200 OK", b"text/plain", slice).await
-        }
-        Outcome::Logs => {
-            let mut snap = [0u8; 1024];
-            let k = dev.snapshot_logs(&mut snap);
-            let body = snap.get(..k).unwrap_or(&[]);
-            write_http(sock, b"200 OK", b"text/plain", body).await
-        }
-        other => {
-            let (st, ct, body) = http_result(other);
-            write_http(sock, st, ct, body).await
-        }
-    }
-}
-
 async fn phoneapi_tcp(
     sock: &mut TcpSocket<'_>,
-    prefix: &[u8],
+    rest: &[u8],
     ipv4: Option<[u8; 4]>,
+    flash: &'static FlashMutex,
 ) -> Result<(), ()> {
     let mut dev = BoardDevice::new(ipv4);
     let mut dec = FrameDecoder::new();
-    for b in prefix {
-        match dec.push(*b) {
-            Ok(Some(payload)) => {
-                let mut local = [0u8; mesh_data::MAX_TO_FROM_RADIO];
-                let n = payload.len();
-                let dst = local.get_mut(..n).ok_or(())?;
-                dst.copy_from_slice(payload);
-                apply_phoneapi(sock, &mut dev, dst).await?;
-            }
-            Ok(None) => {}
-            Err(_) => return Err(()),
-        }
+    for b in [START1, START2] {
+        feed_phone(sock, &mut dev, &mut dec, flash, b).await?;
+    }
+    for &b in rest {
+        feed_phone(sock, &mut dev, &mut dec, flash, b).await?;
     }
     let mut buf = [0u8; 256];
     loop {
@@ -269,29 +210,43 @@ async fn phoneapi_tcp(
             return Ok(());
         }
         let chunk = buf.get(..n).unwrap_or(&[]);
-        for b in chunk {
-            match dec.push(*b) {
-                Ok(Some(payload)) => {
-                    let mut local = [0u8; mesh_data::MAX_TO_FROM_RADIO];
-                    let n = payload.len();
-                    let dst = local.get_mut(..n).ok_or(())?;
-                    dst.copy_from_slice(payload);
-                    apply_phoneapi(sock, &mut dev, dst).await?;
-                }
-                Ok(None) => {}
-                Err(_) => return Err(()),
-            }
+        for &b in chunk {
+            feed_phone(sock, &mut dev, &mut dec, flash, b).await?;
         }
+    }
+}
+
+async fn feed_phone(
+    sock: &mut TcpSocket<'_>,
+    dev: &mut BoardDevice,
+    dec: &mut FrameDecoder,
+    flash: &'static FlashMutex,
+    byte: u8,
+) -> Result<(), ()> {
+    match dec.push(byte) {
+        Ok(Some(payload)) => {
+            let mut local = [0u8; MAX_TO_FROM_RADIO];
+            let n = payload.len();
+            let dst = local.get_mut(..n).ok_or(())?;
+            dst.copy_from_slice(payload);
+            apply_phoneapi(sock, dev, flash, dst).await
+        }
+        Ok(None) => Ok(()),
+        Err(_) => Err(()),
     }
 }
 
 async fn apply_phoneapi(
     sock: &mut TcpSocket<'_>,
     dev: &mut BoardDevice,
+    flash: &'static FlashMutex,
     payload: &[u8],
 ) -> Result<(), ()> {
     let cmd = to_command_bytes(payload).map_err(|_| ())?;
     let outcome = handle(dev, cmd).map_err(|_| ())?;
+    if matches!(outcome, Outcome::ConfigSet | Outcome::Reboot) {
+        persist::save(flash, &dev.config()).await.map_err(|_| ())?;
+    }
     write_phone_outcome(sock, dev, outcome).await?;
     if outcome == Outcome::Reboot {
         device::reboot();
@@ -305,7 +260,7 @@ async fn write_phone_outcome(
     outcome: Outcome,
 ) -> Result<(), ()> {
     if let Outcome::ConfigNonce(nonce) = outcome {
-        let mut packed = [0u8; 256];
+        let mut packed = [0u8; 512];
         let lens = encode_want_config_frames(dev, nonce, &mut packed).map_err(|_| ())?;
         let mut off = 0usize;
         for n in lens {
@@ -315,15 +270,8 @@ async fn write_phone_outcome(
         }
         return Ok(());
     }
-    let mut logs = [0u8; 256];
-    let n = if outcome == Outcome::Logs {
-        dev.snapshot_logs(&mut logs)
-    } else {
-        0
-    };
-    let logs = logs.get(..n).unwrap_or(&[]);
     let mut payload = [0u8; 256];
-    let pn = encode_phone_outcome(dev, outcome, logs, &mut payload).map_err(|_| ())?;
+    let pn = encode_phone_outcome(dev, outcome, &mut payload).map_err(|_| ())?;
     if pn == 0 {
         return Ok(());
     }
@@ -338,42 +286,25 @@ async fn write_phone_frame(sock: &mut TcpSocket<'_>, payload: &[u8]) -> Result<(
         .map_err(|_| ())
 }
 
-async fn write_http(
-    sock: &mut TcpSocket<'_>,
-    status: &[u8],
-    ctype: &[u8],
-    body: &[u8],
-) -> Result<(), ()> {
-    let mut hdr = [0u8; 160];
-    let mut pos = 0;
-    pos = copy(&mut hdr, pos, b"HTTP/1.0 ");
-    pos = copy(&mut hdr, pos, status);
-    pos = copy(&mut hdr, pos, b"\r\nContent-Type: ");
-    pos = copy(&mut hdr, pos, ctype);
-    pos = copy(&mut hdr, pos, b"\r\nContent-Length: ");
-    pos = write_num(&mut hdr, pos, body.len() as u32);
-    pos = copy(&mut hdr, pos, b"\r\nConnection: close\r\n\r\n");
-    let h = hdr.get(..pos).ok_or(())?;
-    sock.write_all(h).await.map_err(|_| ())?;
-    sock.write_all(body).await.map_err(|_| ())?;
-    Ok(())
-}
-
-struct HttpSrc<'a, 's> {
+struct TcpSrc<'a, 's> {
     sock: &'a mut TcpSocket<'s>,
-    prefix: &'a [u8],
-    off: usize,
+    prefix: [u8; 256],
+    prefix_len: usize,
+    prefix_off: usize,
 }
 
-impl ImageSource for HttpSrc<'_, '_> {
+impl ImageSource for TcpSrc<'_, '_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, OtaError> {
-        if self.off < self.prefix.len() {
-            let src = self.prefix.get(self.off..).unwrap_or(&[]);
+        if self.prefix_off < self.prefix_len {
+            let src = self
+                .prefix
+                .get(self.prefix_off..self.prefix_len)
+                .unwrap_or(&[]);
             let n = core::cmp::min(buf.len(), src.len());
             let dst = buf.get_mut(..n).ok_or(OtaError::Align)?;
             let src = src.get(..n).ok_or(OtaError::Align)?;
             dst.copy_from_slice(src);
-            self.off = self.off.saturating_add(n);
+            self.prefix_off = self.prefix_off.saturating_add(n);
             return Ok(n);
         }
         match self.sock.read(buf).await {
@@ -383,192 +314,62 @@ impl ImageSource for HttpSrc<'_, '_> {
     }
 }
 
-fn ota_http_status(err: OtaError) -> (&'static [u8], &'static [u8]) {
-    match err {
-        OtaError::Empty | OtaError::Magic | OtaError::Version => {
-            (b"400 Bad Request", b"need MOTA signed image\n")
-        }
-        OtaError::Oversize => (b"413 Payload Too Large", b"size\n"),
-        OtaError::Truncated => (b"400 Bad Request", b"trunc\n"),
-        OtaError::Crc | OtaError::Signature => (b"422 Unprocessable Entity", b"sig\n"),
-        OtaError::Busy => (b"503 Service Unavailable", b"busy\n"),
-        OtaError::Align | OtaError::Write | OtaError::Source => {
-            (b"500 Internal Server Error", b"ota write fail\n")
-        }
-    }
-}
-
-async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static FlashMutex) {
+async fn handle_ota(
+    sock: &mut TcpSocket<'_>,
+    rest: &[u8],
+    flash: &'static FlashMutex,
+) -> Result<(), ()> {
     sock.set_timeout(None);
-    let Some(total) = content_length(first) else {
-        let _ = write_http(
-            sock,
-            b"411 Length Required",
-            b"text/plain",
-            b"need Content-Length\n",
-        )
-        .await;
-        return;
-    };
-    if total < HEADER_LEN || total > HEADER_LEN.saturating_add(ACTIVE_BYTES) {
-        let _ = write_http(sock, b"413 Payload Too Large", b"text/plain", b"size\n").await;
-        return;
+    let mut prefix = [0u8; 256];
+    let mut pos = 0usize;
+    for &b in MOTA_MAGIC {
+        if let Some(slot) = prefix.get_mut(pos) {
+            *slot = b;
+            pos = pos.saturating_add(1);
+        }
     }
-    let leftover = body_after(first).unwrap_or(&[]);
-    let mut src = HttpSrc {
+    let take = core::cmp::min(rest.len(), prefix.len().saturating_sub(pos));
+    if let (Some(d), Some(s)) = (
+        prefix.get_mut(pos..pos.saturating_add(take)),
+        rest.get(..take),
+    ) {
+        d.copy_from_slice(s);
+        pos = pos.saturating_add(take);
+    }
+    let mut src = TcpSrc {
         sock,
-        prefix: leftover,
-        off: 0,
+        prefix,
+        prefix_len: pos,
+        prefix_off: 0,
     };
     let mut hdr_buf = [0u8; HEADER_LEN];
     if read_exact(&mut src, &mut hdr_buf).await.is_err() {
-        let _ = write_http(src.sock, b"400 Bad Request", b"text/plain", b"trunc\n").await;
-        return;
+        write_ota_err(sock, b"trunc").await;
+        return Err(());
     }
     let header = match Header::decode(&hdr_buf) {
         Ok(h) => h,
-        Err(e) => {
-            let (st, body) = ota_http_status(e);
-            let _ = write_http(src.sock, st, b"text/plain", body).await;
-            return;
+        Err(err) => {
+            write_ota_err(sock, err.as_str().as_bytes()).await;
+            return Err(());
         }
     };
-    let want = HEADER_LEN.saturating_add(header.image_len as usize);
-    if total < want {
-        let _ = write_http(src.sock, b"400 Bad Request", b"text/plain", b"trunc\n").await;
-        return;
-    }
     match apply_ota(&mut src, flash, &header).await {
         Ok(()) => {
             logbuf::log(b"ota marked");
-            let _ = write_http(src.sock, b"200 OK", b"text/plain", b"updated; rebooting\n").await;
-            finish_http(src.sock).await;
             device::reboot();
         }
-        Err(e) => {
-            let (st, body) = ota_http_status(e);
-            let _ = write_http(src.sock, st, b"text/plain", body).await;
+        Err(err) => {
+            write_ota_err(sock, err.as_str().as_bytes()).await;
+            Err(())
         }
     }
 }
 
-async fn finish_http(sock: &mut TcpSocket<'_>) {
-    // Dropping TcpSocket aborts (RST) and can discard an unflushed response.
-    let _ = sock.flush().await;
-    sock.close();
-    let _ = sock.flush().await;
-}
-
-fn body_after(head: &[u8]) -> Option<&[u8]> {
-    const SEP: &[u8] = b"\r\n\r\n";
-    let mut i: usize = 0;
-    while i.saturating_add(SEP.len()) <= head.len() {
-        if head.get(i..i.saturating_add(4)) == Some(SEP) {
-            return head.get(i.saturating_add(4)..);
-        }
-        i = i.saturating_add(1);
-    }
-    None
-}
-
-fn content_length(head: &[u8]) -> Option<usize> {
-    let mut rest = head;
-    while let Some(idx) = find(rest, b"\r\n") {
-        let line = rest.get(..idx)?;
-        rest = rest.get(idx.saturating_add(2)..)?;
-        if starts_ci(line, b"content-length:") {
-            let v = line.get(15..)?;
-            return parse_usize(trim_body(v));
-        }
-    }
-    None
-}
-
-fn starts_ci(hay: &[u8], needle: &[u8]) -> bool {
-    if hay.len() < needle.len() {
-        return false;
-    }
-    hay.iter()
-        .zip(needle.iter())
-        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    let last = hay.len().saturating_sub(needle.len());
-    for i in 0..=last {
-        if hay.get(i..i.saturating_add(needle.len())) == Some(needle) {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn parse_usize(s: &[u8]) -> Option<usize> {
-    let mut n: usize = 0;
-    if s.is_empty() {
-        return None;
-    }
-    for b in s {
-        if *b < b'0' || *b > b'9' {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add(usize::from(*b - b'0'))?;
-    }
-    Some(n)
-}
-
-fn trim_body(s: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = s.len();
-    while start < end && s.get(start).copied().unwrap_or(0) <= b' ' {
-        start = start.saturating_add(1);
-    }
-    while end > start && s.get(end.saturating_sub(1)).copied().unwrap_or(0) <= b' ' {
-        end = end.saturating_sub(1);
-    }
-    s.get(start..end).unwrap_or(&[])
-}
-
-fn copy(buf: &mut [u8], pos: usize, bytes: &[u8]) -> usize {
-    let Some(dst) = buf.get_mut(pos..) else {
-        return pos;
-    };
-    let n = core::cmp::min(dst.len(), bytes.len());
-    if let (Some(d), Some(s)) = (dst.get_mut(..n), bytes.get(..n)) {
-        d.copy_from_slice(s);
-        return pos.saturating_add(n);
-    }
-    pos
-}
-
-fn write_num(buf: &mut [u8], pos: usize, mut n: u32) -> usize {
-    let mut digits = [0u8; 10];
-    let mut i = 0usize;
-    if n == 0 {
-        if let Some(slot) = digits.get_mut(0) {
-            *slot = b'0';
-            i = 1;
-        }
-    } else {
-        while n > 0 && i < digits.len() {
-            if let Some(slot) = digits.get_mut(i) {
-                *slot = b'0' + (n % 10) as u8;
-                i = i.saturating_add(1);
-            }
-            n /= 10;
-        }
-    }
-    let mut out = pos;
-    while i > 0 {
-        i = i.saturating_sub(1);
-        if let Some(&d) = digits.get(i) {
-            out = copy(buf, out, &[d]);
-        }
-    }
-    out
+async fn write_ota_err(sock: &mut TcpSocket<'_>, msg: &[u8]) {
+    let _ = sock.write_all(b"ERR ").await;
+    let _ = sock.write_all(msg).await;
+    let _ = sock.write_all(b"\n").await;
 }
 
 pub async fn wait_ipv4(stack: Stack<'static>) -> [u8; 4] {

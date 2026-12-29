@@ -7,6 +7,7 @@ use core::task::Poll;
 
 use crate::control::{Command, ControlError, Device, Outcome, handle};
 use crate::{ClientInterface, Clock, Radio};
+use mesh_data::DeviceConfig;
 use mesh_node::{Delivery, PacketId, SendError};
 use mesh_router::Instant;
 
@@ -72,7 +73,7 @@ pub fn assert_client_accepts_delivery<I: ClientInterface>(
 }
 
 pub fn assert_control_boot_tx_inhibited<D: Device>(dev: &D) -> Result<(), ContractError> {
-    if dev.lora_tx_armed() {
+    if dev.config().lora.tx_enabled {
         return Err(ContractError::ControlMismatch);
     }
     Ok(())
@@ -84,6 +85,16 @@ pub fn assert_control_handle<D: Device>(
     want: Result<Outcome, ControlError>,
 ) -> Result<(), ContractError> {
     if handle(dev, cmd) != want {
+        return Err(ContractError::ControlMismatch);
+    }
+    Ok(())
+}
+
+pub fn assert_config_persists_across_reboot<D: Device>(
+    rebooted: &D,
+    want: DeviceConfig,
+) -> Result<(), ContractError> {
+    if rebooted.config() != want {
         return Err(ContractError::ControlMismatch);
     }
     Ok(())

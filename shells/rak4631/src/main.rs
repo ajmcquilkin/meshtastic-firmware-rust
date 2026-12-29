@@ -12,6 +12,7 @@ mod net;
 mod node_store;
 mod ota_apply;
 mod ota_key;
+mod persist;
 mod radio;
 mod rng;
 mod usb;
@@ -105,13 +106,20 @@ async fn main(spawner: Spawner) {
     logbuf::log_ip(b"ipv4 ", ip);
 
     let flash = net::init_flash(p.NVMC);
+    let cfg = persist::load(flash).await;
+    persist::apply_live(cfg);
+    if cfg.lora.tx_enabled {
+        logbuf::log(b"cfg tx arm");
+    } else {
+        logbuf::log(b"cfg tx inhibit");
+    }
     if net::confirm_boot(flash).await {
         device::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(wdt_handle, led)));
     }
     net::join_mesh(stack).await;
 
-    device::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));
-    device::spawn_or_reset(&spawner, spawner.spawn(net::http_task(stack, flash)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::phone_4403_task(stack, flash)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::phone_4404_task(stack, flash)));
     device::spawn_or_reset(&spawner, spawner.spawn(usb::usb_task(p.USBD, flash)));
 
     let self_num = board::node_num();
@@ -159,7 +167,11 @@ async fn main(spawner: Spawner) {
     if lora_radio.init().await.is_err() {
         logbuf::log(b"sx1262 init fail");
     }
-    logbuf::log(b"lora tx inhibit");
+    if persist::tx_enabled() {
+        logbuf::log(b"lora tx arm");
+    } else {
+        logbuf::log(b"lora tx inhibit");
+    }
     let udp_radio = UdpMeshRadio::new(sock, self_num);
     let mut radio = MuxRadio::new(lora_radio, udp_radio);
     let clock = EmbassyClock;
