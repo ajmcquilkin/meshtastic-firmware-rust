@@ -113,6 +113,13 @@ stock_file = "src/mesh/NextHopRouter.cpp"
 stock_line = 59
 kind = "relay-rules"
 
+[[scenarios]]
+name = "traceroute_relay_appends_id_and_snr"
+stock_version = "2.7.26"
+stock_file = "src/modules/TraceRouteModule.cpp"
+stock_line = 141
+kind = "relay-rules"
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"

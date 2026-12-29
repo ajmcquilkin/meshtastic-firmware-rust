@@ -15,7 +15,7 @@ use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxRep
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
-pub use mesh_data::{Data, Owner, PortNum, RoutingError};
+pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
     Outgoing, SendError, Snr, TX_QUEUE,
