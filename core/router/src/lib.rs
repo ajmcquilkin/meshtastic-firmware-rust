@@ -12,7 +12,7 @@ mod tx;
 
 use core::num::NonZeroU8;
 
-use mesh_wire::{Frame, NodeNum};
+use mesh_wire::{Frame, NodeNum, RelayByte};
 
 use history::{History, OpaqueSeen};
 use queue::{TxQueue, TxSlot};
@@ -204,16 +204,21 @@ impl<const HISTORY: usize> Router<HISTORY> {
         if let Some(prev) = self.history.find(from, pid) {
             if hop > prev.hop {
                 self.history.record(from, pid, hop);
-                let mut relayed = *frame;
-                let replaced = match relayed.relay_mutate(self.self_num.relay_byte(), None) {
-                    Some(hops) => {
-                        self.queue
-                            .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
+                if self.should_relay(header.next_hop) {
+                    let mut relayed = *frame;
+                    let replaced = match relayed.relay_mutate(
+                        self.self_num.relay_byte(),
+                        self.outgoing_next_hop(header.next_hop),
+                    ) {
+                        Some(hops) => {
+                            self.queue
+                                .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
+                        }
+                        None => false,
+                    };
+                    if !replaced {
+                        self.enqueue_relay(now, frame, snr, class, false, rng);
                     }
-                    None => false,
-                };
-                if !replaced {
-                    self.enqueue_relay(now, frame, snr, class, false, rng);
                 }
             } else if originator_retry && !self.queue.contains(from, pid) {
                 self.enqueue_relay(now, frame, snr, class, false, rng);
@@ -396,9 +401,15 @@ impl<const HISTORY: usize> Router<HISTORY> {
         if self.queue.contains(header.from.get(), id.get()) {
             return;
         }
+        if !self.should_relay(header.next_hop) {
+            return;
+        }
         let mut relayed = *frame;
         if relayed
-            .relay_mutate(self.self_num.relay_byte(), None)
+            .relay_mutate(
+                self.self_num.relay_byte(),
+                self.outgoing_next_hop(header.next_hop),
+            )
             .is_none()
         {
             return;
@@ -421,6 +432,21 @@ impl<const HISTORY: usize> Router<HISTORY> {
             tx_after: now.saturating_add_millis(delay),
         };
         let _ = self.queue.push(slot);
+    }
+
+    fn should_relay(&self, next_hop: Option<RelayByte>) -> bool {
+        match next_hop {
+            None => true,
+            Some(nh) => nh == self.self_num.relay_byte(),
+        }
+    }
+
+    fn outgoing_next_hop(&self, incoming: Option<RelayByte>) -> Option<RelayByte> {
+        match incoming {
+            None => None,
+            Some(nh) if nh == self.self_num.relay_byte() => None,
+            Some(_) => incoming,
+        }
     }
 
     fn local_delay(&self, now: Instant, rng: &mut impl Rng) -> u64 {
@@ -588,6 +614,7 @@ mod tests {
         assert_eq!(h.hop_limit.as_u8(), 2);
         assert_eq!(h.hop_start.as_u8(), 3);
         assert_eq!(h.from, node(2));
+        assert_eq!(h.next_hop, None);
         assert_eq!(h.relay_node, Some(node(1).relay_byte()));
         assert_eq!(tx.payload(), b"x");
     }
@@ -807,6 +834,16 @@ mod tests {
     }
 
     fn frame_to(from: u32, to: Destination, id: u32, hop: u8) -> Frame {
+        frame_to_next(from, to, id, hop, None)
+    }
+
+    fn frame_to_next(
+        from: u32,
+        to: Destination,
+        id: u32,
+        hop: u8,
+        next_hop: Option<RelayByte>,
+    ) -> Frame {
         let header = Header {
             to,
             from: node(from),
@@ -816,10 +853,118 @@ mod tests {
             want_ack: false,
             via_mqtt: false,
             channel: ChannelHash::new(8),
-            next_hop: None,
+            next_hop,
             relay_node: None,
         };
         Frame::new(&header, b"x").expect("frame")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NextHopWant {
+        receipt: Receipt,
+        queued: usize,
+        tx_next_hop: Option<Option<RelayByte>>,
+    }
+
+    #[test]
+    fn next_hop_honor_and_preserve() {
+        let us = node(1).relay_byte();
+        let other = RelayByte::from_wire(0xAA).expect("other");
+        let dest = Destination::from(node(9));
+        struct Case {
+            name: &'static str,
+            frame: Frame,
+            want: NextHopWant,
+        }
+        let cases = [
+            Case {
+                name: "flood_broadcast",
+                frame: frame_from(2, 10, 3),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_us_broadcast",
+                frame: frame_to_next(2, Destination::BROADCAST, 11, 3, Some(us)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_other_broadcast",
+                frame: frame_to_next(2, Destination::BROADCAST, 12, 3, Some(other)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 0,
+                    tx_next_hop: None,
+                },
+            },
+            Case {
+                name: "named_us_unicast",
+                frame: frame_to_next(2, dest, 13, 3, Some(us)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_other_unicast",
+                frame: frame_to_next(2, dest, 14, 3, Some(other)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 0,
+                    tx_next_hop: None,
+                },
+            },
+            Case {
+                name: "flood_unicast",
+                frame: frame_to_next(2, dest, 15, 3, None),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            let receipt = r.hear(
+                Instant::ZERO,
+                &case.frame,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng,
+            );
+            let tx_next_hop = if r.queued() == 0 {
+                None
+            } else {
+                let due = r.next_wake().expect("wake");
+                Some(
+                    r.transmit_due(due)
+                        .expect("due")
+                        .header()
+                        .expect("header")
+                        .next_hop,
+                )
+            };
+            assert_eq!(
+                NextHopWant {
+                    receipt,
+                    queued: r.queued(),
+                    tx_next_hop,
+                },
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]

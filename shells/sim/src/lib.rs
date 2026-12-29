@@ -20,7 +20,7 @@ pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
     Outgoing, SendError, Snr, TX_QUEUE,
 };
-pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
+pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{Metrics, duplicate_extras, percentile};
 pub use node_store::{STORE, SimStore};
 pub use radio::Link;

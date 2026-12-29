@@ -57,6 +57,27 @@ stock_file = "src/mesh/RadioLibInterface.cpp"
 stock_line = 392
 kind = "router-timing"
 
+[[scenarios]]
+name = "relay_only_if_next_hop_unset_or_us"
+stock_version = "2.7.26"
+stock_file = "src/mesh/NextHopRouter.cpp"
+stock_line = 133
+kind = "relay-rules"
+
+[[scenarios]]
+name = "flood_send_preserves_next_hop"
+stock_version = "2.7.26"
+stock_file = "src/mesh/FloodingRouter.cpp"
+stock_line = 22
+kind = "relay-rules"
+
+[[scenarios]]
+name = "named_next_hop_rewrites_via_getnexthop"
+stock_version = "2.7.26"
+stock_file = "src/mesh/NextHopRouter.cpp"
+stock_line = 26
+kind = "relay-rules"
+
 [[divergences]]
 name = "tx_after_deadline_not_extended_on_rx"
 baseline = "2.7.26"
