@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Managed-flood router: history, TX queue, opaque seen, SNR backoff.
+//! Managed-flood router: history, TX queue, SNR backoff.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -14,7 +14,7 @@ use core::num::NonZeroU8;
 
 use mesh_wire::{Frame, NodeNum, RelayByte};
 
-use history::{History, OpaqueSeen};
+use history::History;
 use queue::{TxQueue, TxSlot};
 
 pub use cad::{CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, CadAction, CadTx};
@@ -30,7 +30,6 @@ pub const MIN_HISTORY: usize = 100;
 /// nRF52840 packet-history size.
 pub const DEFAULT_HISTORY: usize = 240;
 pub const TX_QUEUE: usize = 16;
-pub const OPAQUE_SEEN: usize = 32;
 pub const AIRTIME_LIMIT_PERCENT: u8 = 40;
 
 pub trait Rng {
@@ -144,7 +143,6 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     self_num: NodeNum,
     modem: Modem,
     history: History<HISTORY>,
-    opaque: OpaqueSeen,
     queue: TxQueue,
     air: [AirSample; UTIL_BINS],
     air_head: usize,
@@ -159,7 +157,6 @@ impl<const HISTORY: usize> Router<HISTORY> {
             self_num,
             modem,
             history: History::new(),
-            opaque: OpaqueSeen::new(),
             queue: TxQueue::new(),
             air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
             air_head: 0,
@@ -234,7 +231,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn opaque_seen(&self, from: u32, id: u32) -> bool {
-        self.opaque.contains(from, id)
+        self.history.find(from, id).is_some()
     }
 
     pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
@@ -250,14 +247,16 @@ impl<const HISTORY: usize> Router<HISTORY> {
         }
         let from = header.from.get();
         let pid = id.get();
+        let hop = header.hop_limit.as_u8();
         let originator_retry =
             header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
-        if self.opaque.contains(from, pid) && !originator_retry {
+        if self.history.find(from, pid).is_some() {
+            if originator_retry && !self.queue.contains(from, pid) {
+                self.enqueue_relay(now, frame, snr, TxClass::once(Priority::DEFAULT), true, rng);
+            }
             return;
         }
-        if !self.opaque.contains(from, pid) {
-            self.opaque.record(from, pid);
-        }
+        self.history.record(from, pid, hop);
         self.enqueue_relay(now, frame, snr, TxClass::once(Priority::DEFAULT), true, rng);
     }
 
@@ -1054,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_seen_and_wrap() {
+    fn opaque_seen_uses_main_history() {
         let mut r = router();
         let mut rng = Seq(1);
         let f = frame_from(2, 4, 3);
@@ -1073,16 +1072,102 @@ mod tests {
             Snr::from_db(0),
             &mut rng,
         );
-        for i in 0..OPAQUE_SEEN {
+        for i in 0..32 {
             let id = 100 + u32::try_from(i).expect("id");
             r.hear_opaque(
                 Instant::ZERO,
-                &frame_from(7, id, 3),
+                &frame_from(7, id, 0),
+                Snr::from_db(0),
+                &mut rng,
+            );
+        }
+        assert!(
+            r.opaque_seen(2, 4),
+            "32 extra records must not evict; table is HISTORY not 32"
+        );
+        for i in 0..DEFAULT_HISTORY {
+            let id = 200 + u32::try_from(i).expect("id");
+            r.hear_opaque(
+                Instant::ZERO,
+                &frame_from(8, id, 0),
                 Snr::from_db(0),
                 &mut rng,
             );
         }
         assert!(!r.opaque_seen(2, 4));
+    }
+
+    #[test]
+    fn decoded_and_opaque_share_one_history() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Want {
+            second: Option<Receipt>,
+            queued: usize,
+            seen: bool,
+        }
+        struct Case {
+            name: &'static str,
+            opaque_first: bool,
+            want: Want,
+        }
+        let f = frame_hops(2, 11, 2, 3, None);
+        let cases = [
+            Case {
+                name: "opaque_then_decoded",
+                opaque_first: true,
+                want: Want {
+                    second: Some(Receipt::Duplicate),
+                    queued: 1,
+                    seen: true,
+                },
+            },
+            Case {
+                name: "decoded_then_opaque",
+                opaque_first: false,
+                want: Want {
+                    second: None,
+                    queued: 1,
+                    seen: true,
+                },
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            let second = if case.opaque_first {
+                r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+                Some(r.hear(
+                    Instant::ZERO,
+                    &f,
+                    Snr::from_db(-4),
+                    TxClass::text(),
+                    &mut rng,
+                ))
+            } else {
+                assert_eq!(
+                    r.hear(
+                        Instant::ZERO,
+                        &f,
+                        Snr::from_db(-4),
+                        TxClass::text(),
+                        &mut rng
+                    ),
+                    Receipt::Heard
+                );
+                r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+                None
+            };
+            assert_eq!(
+                Want {
+                    second,
+                    queued: r.queued(),
+                    seen: r.opaque_seen(2, 11),
+                },
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]

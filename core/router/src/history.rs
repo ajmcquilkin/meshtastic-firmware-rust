@@ -46,34 +46,3 @@ impl<const N: usize> History<N> {
         };
     }
 }
-
-pub struct OpaqueSeen {
-    recs: [(u32, u32); crate::OPAQUE_SEEN],
-    head: usize,
-}
-
-impl OpaqueSeen {
-    pub const fn new() -> Self {
-        Self {
-            recs: [(0, 0); crate::OPAQUE_SEEN],
-            head: 0,
-        }
-    }
-
-    pub fn contains(&self, from: u32, id: u32) -> bool {
-        self.recs.iter().any(|&(f, i)| f == from && i == id)
-    }
-
-    pub fn record(&mut self, from: u32, id: u32) {
-        if self.contains(from, id) {
-            return;
-        }
-        if let Some(slot) = self.recs.get_mut(self.head) {
-            *slot = (from, id);
-        }
-        self.head = match self.head.checked_add(1) {
-            Some(h) if h < crate::OPAQUE_SEEN => h,
-            _ => 0,
-        };
-    }
-}

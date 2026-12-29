@@ -300,3 +300,58 @@ fn next_hop_named_other_is_not_forwarded() {
         let _ = (ia, ic);
     }
 }
+
+#[test]
+fn opaque_history_is_not_a_32_entry_table() {
+    let mut sim = Sim::new(0x4849_5354);
+    let a = n(0xA1);
+    let b = n(0xB2);
+    let ia = sim.add_node(a, 1, &[1]).expect("a");
+    let ib = sim.add_node(b, 2, &[1]).expect("b");
+    sim.link(ia, ib, Snr::from_db(0), 0, 0);
+    let first = Frame::new(
+        &Header {
+            to: Destination::BROADCAST,
+            from: a,
+            id: PacketId::new(1),
+            hop_limit: Hops::new(2).expect("hop"),
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        },
+        b"\xffopaque",
+    )
+    .expect("first");
+    sim.inject_rx(ib, Instant::ZERO, first.as_bytes(), Snr::from_db(-8));
+    for i in 2..=40 {
+        let id = u32::try_from(i).expect("id");
+        let f = Frame::new(
+            &Header {
+                to: Destination::BROADCAST,
+                from: a,
+                id: PacketId::new(id),
+                hop_limit: Hops::ZERO,
+                hop_start: Hops::ZERO,
+                want_ack: false,
+                via_mqtt: false,
+                channel: ChannelHash::new(8),
+                next_hop: None,
+                relay_node: None,
+            },
+            b"\xffopaque",
+        )
+        .expect("later");
+        sim.inject_rx(ib, Instant::ZERO, f.as_bytes(), Snr::from_db(-8));
+    }
+    sim.inject_rx(ib, Instant::ZERO, first.as_bytes(), Snr::from_db(-8));
+    sim.run_until(Instant::from_millis(10_000));
+    let first_tx = sim
+        .txs
+        .iter()
+        .filter(|t| t.sender == b && t.header.id == PacketId::new(1))
+        .count();
+    assert_eq!(first_tx, 1);
+}
