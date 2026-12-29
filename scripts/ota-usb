@@ -14,6 +14,7 @@ $OTA_VERIFY_PUBKEY.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 import stat
@@ -282,10 +283,17 @@ def find_port(explicit: str | None) -> str:
         return env
     import glob
 
-    cands = sorted(glob.glob("/dev/ttyACM*")) + sorted(glob.glob("/dev/cu.usbmodem*"))
-    if not cands:
-        raise SystemExit("no /dev/ttyACM* (set --port)")
-    return cands[0]
+    # App CDC is VID:PID 1209:4631 (by-id *mesh-rak4631*). Never pick a random
+    # ttyACM* — hosts may also have a CH343/CH9102 (1a86:55d4) T-LoRa.
+    by_id = sorted(glob.glob("/dev/serial/by-id/*mesh-rak4631*"))
+    if len(by_id) == 1:
+        return by_id[0]
+    if len(by_id) > 1:
+        raise SystemExit(f"multiple RAK4631 CDC ports: {by_id} (set --port)")
+    raise SystemExit(
+        "no /dev/serial/by-id/*mesh-rak4631* (VID:PID 1209:4631). "
+        "Do not guess /dev/ttyACM0. Set --port or RAK4631_CDC."
+    )
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -294,6 +302,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     blob = sign_image(seed, image)
     port = find_port(args.port)
     fd = open_cdc(port)
+    buf = b""
     try:
         sent = 0
         while sent < len(blob):
@@ -301,22 +310,34 @@ def cmd_send(args: argparse.Namespace) -> int:
             if n == 0:
                 raise SystemExit("cdc write stalled")
             sent += n
-        os.fsync(fd)
-        buf = b""
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            # Board resets as soon as MOTA is accepted; CDC can vanish here.
+            if e.errno not in (errno.EINVAL, errno.EIO, errno.ENODEV, errno.ENXIO):
+                raise
         while b"\n" not in buf:
-            chunk = os.read(fd, 64)
+            try:
+                chunk = os.read(fd, 64)
+            except OSError:
+                break
             if not chunk:
                 break
             buf += chunk
             if len(buf) > 256:
                 break
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     line = buf.decode("ascii", "replace").strip()
-    print(line or "(no response)")
-    if not line.startswith("OK"):
+    print(line or "(no response; USB reset after full write)")
+    if line.startswith("ERR"):
         return 1
-    return 0
+    if line.startswith("OK") or sent == len(blob):
+        return 0
+    return 1
 
 
 def cmd_http(args: argparse.Namespace) -> int:
