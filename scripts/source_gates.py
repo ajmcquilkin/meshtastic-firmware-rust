@@ -449,6 +449,378 @@ def git_ls_files(*patterns: str) -> list[str]:
     return [p.decode() for p in raw.split(b"\0") if p]
 
 
+AGENT_DOC_RELATIVE = (
+    "AGENTS.md",
+    "REVIEW.md",
+    "README.md",
+)
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+INLINE_TICK_RE = re.compile(r"`([^`]+)`")
+PATH_SUFFIX_RE = re.compile(r"\.(rs|md|mdc|py|sh|toml|yml|yaml|lock|proto)$")
+MESH_CRATE_RE = re.compile(r"^mesh-[a-z0-9-]+$")
+EMBASSY_CRATE_RE = re.compile(r"^embassy-[a-z0-9-]+$")
+MACRO_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*!$")
+GENERIC_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)<([^>]+)>$")
+DOTTED_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+SNAKE_RE = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
+SCREAMING_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
+PASCAL_RE = re.compile(r"^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$")
+ALLCAPS_RE = re.compile(r"^[A-Z]{2,}$")
+PLACEHOLDER_RE = re.compile(r"\{[^}]*\}")
+FORBIDDEN_COMMENT_TOKENS = frozenset({"TODO", "FIXME", "HACK", "XXX"})
+# Tokens that classify as path/crate/ident but are intentional external or
+# generated names. Each value is the reviewable reason it is not in-tree.
+REFERENCED_NAME_ALLOWLIST: dict[str, str] = {
+    "CreateAgent": "Cursor Cloud API, not in this repo",
+    "ManagePullRequest": "Cursor tool, not in this repo",
+    "get_ci_status": "ManagePullRequest action, not in this repo",
+    "model_options": "CreateAgent parameter, not in this repo",
+    "subagent_type": "CreateAgent parameter, not in this repo",
+    "poteto-mode/SKILL.md": "pstack plugin path, not in this repo",
+    "target/interop-udp-capture.hex": "interop.sh capture output, not committed",
+    "/tmp/mesh-verify-$RUN_ID/": "ephemeral local evidence directory",
+}
+
+
+def agent_doc_files() -> list[Path]:
+    files = [ROOT / rel for rel in AGENT_DOC_RELATIVE]
+    rules = ROOT / ".cursor" / "rules"
+    if rules.is_dir():
+        files.extend(sorted(rules.glob("*.mdc")))
+    skills = ROOT / ".cursor" / "skills"
+    if skills.is_dir():
+        files.extend(sorted(skills.rglob("SKILL.md")))
+    return [path for path in files if path.is_file()]
+
+
+def strip_frontmatter(text: str) -> str:
+    if not text.startswith("---"):
+        return text
+    end = text.find("\n---", 3)
+    if end < 0:
+        return text
+    prefix = text[: end + 4]
+    return ("\n" * prefix.count("\n")) + text[end + 4 :]
+
+
+def extract_backticks(text: str) -> list[tuple[int, str]]:
+    tokens: list[tuple[int, str]] = []
+    in_fence: tuple[str, int] | None = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        fence = FENCE_RE.match(line)
+        if fence is not None:
+            mark = fence.group(1)[0]
+            n = len(fence.group(1))
+            if in_fence is None:
+                in_fence = (mark, n)
+            elif in_fence[0] == mark and n >= in_fence[1]:
+                in_fence = None
+            continue
+        if in_fence is not None:
+            continue
+        for match in INLINE_TICK_RE.finditer(line):
+            tokens.append((lineno, match.group(1)))
+    return tokens
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    i = 0
+    out: list[str] = ["^"]
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            out.append("(?:.+/)?")
+            i += 3
+            continue
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        ch = pattern[i]
+        if ch == "*":
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def tracked_files_and_dirs() -> tuple[set[str], set[str]]:
+    files = set(git_ls_files())
+    dirs: set[str] = set()
+    for rel in files:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+    return files, dirs
+
+
+def looks_like_path(token: str) -> bool:
+    if "->" in token or " " in token or ":" in token:
+        return False
+    if token.startswith(("http://", "https://", "#")):
+        return False
+    if re.fullmatch(r"/+", token):
+        return False
+    if re.fullmatch(r"/[A-Za-z][A-Za-z0-9_-]*", token):
+        return False
+    if re.fullmatch(r"\.[A-Za-z0-9]+", token):
+        return False
+    raw = token.removeprefix("./").split("#", 1)[0]
+    if not raw:
+        return False
+    if "/" in raw or "?" in raw:
+        return True
+    if "*" in raw:
+        return False
+    return PATH_SUFFIX_RE.search(raw) is not None
+
+
+def looks_like_crate(token: str) -> bool:
+    return (
+        token in THIRD_PARTY_ALLOWLIST
+        or MESH_CRATE_RE.fullmatch(token) is not None
+        or EMBASSY_CRATE_RE.fullmatch(token) is not None
+    )
+
+
+def looks_like_ident(token: str) -> bool:
+    if " " in token or "=" in token or token.startswith(("-", "0x", "::")):
+        return False
+    if "clippy::" in token:
+        return False
+    stripped = PLACEHOLDER_RE.sub("", token)
+    if MACRO_RE.fullmatch(stripped):
+        return True
+    if GENERIC_RE.fullmatch(stripped):
+        return True
+    if DOTTED_RE.fullmatch(stripped):
+        return True
+    if SNAKE_RE.fullmatch(stripped):
+        return True
+    if SCREAMING_SNAKE_RE.fullmatch(stripped):
+        return True
+    if PASCAL_RE.fullmatch(stripped):
+        return True
+    if ALLCAPS_RE.fullmatch(stripped) and stripped not in FORBIDDEN_COMMENT_TOKENS:
+        return True
+    return False
+
+
+def classify_token(token: str, files: set[str], dirs: set[str]) -> str | None:
+    raw = token.removeprefix("./").split("#", 1)[0].rstrip("/")
+    if looks_like_path(token) or raw in files or raw in dirs:
+        return "path"
+    if looks_like_crate(token):
+        return "crate"
+    if looks_like_ident(token):
+        return "ident"
+    return None
+
+
+def path_exists(token: str, files: set[str], dirs: set[str]) -> bool:
+    raw = token.removeprefix("./").split("#", 1)[0]
+    trailing_dir = raw.endswith("/")
+    raw = raw.rstrip("/")
+    if not raw:
+        return False
+    if "*" in raw or "?" in raw:
+        rx = glob_to_regex(raw)
+        return any(rx.match(f) for f in files) or any(rx.match(d) for d in dirs)
+    if raw in files or raw in dirs:
+        return True
+    if trailing_dir:
+        return any(f.startswith(raw + "/") for f in files)
+    if "/" not in raw:
+        suffix = "/" + raw
+        return any(f == raw or f.endswith(suffix) for f in files)
+    return False
+
+
+def cargo_package_names() -> set[str]:
+    names: set[str] = set()
+    manifests = (ROOT / "Cargo.toml", ROOT / "shells" / "rak4631" / "Cargo.toml")
+    for manifest in manifests:
+        meta = json.loads(
+            subprocess.check_output(
+                [
+                    "cargo",
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--no-deps",
+                    "--locked",
+                    "--manifest-path",
+                    str(manifest),
+                ],
+                cwd=ROOT,
+                text=True,
+            )
+        )
+        workspace_ids = set(meta["workspace_members"])
+        for pkg in meta["packages"]:
+            if pkg["id"] not in workspace_ids:
+                continue
+            names.add(pkg["name"])
+            for dep in pkg["dependencies"]:
+                names.add(dep["name"])
+    return names
+
+
+def ident_haystack() -> str:
+    chunks: list[str] = []
+    for root_name in ("core", "shells", "scripts"):
+        root = ROOT / root_name
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file() or "target" in path.parts:
+                continue
+            try:
+                chunks.append(path.read_text(encoding="utf-8"))
+            except UnicodeDecodeError:
+                continue
+    return "\n".join(chunks)
+
+
+def ident_needles(token: str) -> list[str]:
+    stripped = PLACEHOLDER_RE.sub("", token)
+    needles = [stripped]
+    if stripped.endswith("!"):
+        needles.append(stripped[:-1])
+    generic = GENERIC_RE.fullmatch(stripped)
+    if generic is not None:
+        needles.append(generic.group(1))
+        needles.append(generic.group(2))
+    if "." in stripped:
+        needles.append(stripped.rsplit(".", 1)[-1])
+    seen: set[str] = set()
+    out: list[str] = []
+    for needle in needles:
+        if needle and needle not in seen:
+            seen.add(needle)
+            out.append(needle)
+    return out
+
+
+def ident_in_haystack(needle: str, haystack: str) -> bool:
+    pattern = re.escape(needle)
+    if needle[0].isalnum() or needle[0] == "_":
+        pattern = r"\b" + pattern
+    if needle[-1].isalnum() or needle[-1] == "_":
+        pattern = pattern + r"\b"
+    return re.search(pattern, haystack) is not None
+
+
+def ident_exists(token: str, haystack: str) -> bool:
+    return any(ident_in_haystack(needle, haystack) for needle in ident_needles(token))
+
+
+def check_referenced_names() -> int:
+    errors = selftest_referenced_names()
+    files, dirs = tracked_files_and_dirs()
+    packages = cargo_package_names()
+    haystack = ident_haystack()
+    seen_tokens: set[str] = set()
+    for path in agent_doc_files():
+        rel = path.relative_to(ROOT).as_posix()
+        text = strip_frontmatter(path.read_text(encoding="utf-8"))
+        for lineno, token in extract_backticks(text):
+            seen_tokens.add(token)
+            if token in REFERENCED_NAME_ALLOWLIST:
+                continue
+            kind = classify_token(token, files, dirs)
+            if kind is None:
+                continue
+            if kind == "path":
+                if not path_exists(token, files, dirs):
+                    fail(f"{rel}:{lineno}: path `{token}` is not in git ls-files")
+                    errors += 1
+            elif kind == "crate":
+                if token not in packages and token not in THIRD_PARTY_ALLOWLIST:
+                    fail(
+                        f"{rel}:{lineno}: crate `{token}` is not a cargo metadata package"
+                    )
+                    errors += 1
+            elif not ident_exists(token, haystack):
+                fail(
+                    f"{rel}:{lineno}: identifier `{token}` not found in "
+                    "core/, shells/, or scripts/"
+                )
+                errors += 1
+    for token, reason in REFERENCED_NAME_ALLOWLIST.items():
+        if not reason.strip():
+            fail(f"referenced-name allowlist `{token}` needs a reason")
+            errors += 1
+        if classify_token(token, files, dirs) is None:
+            fail(
+                f"referenced-name allowlist `{token}` is not a path, crate, or identifier"
+            )
+            errors += 1
+        if token not in seen_tokens:
+            fail(f"referenced-name allowlist `{token}` is unused")
+            errors += 1
+    return errors
+
+
+def selftest_referenced_names() -> int:
+    errors = 0
+
+    def eq(got: object, want: object, label: str) -> None:
+        nonlocal errors
+        if got != want:
+            fail(f"selftest: {label}: got {got!r} want {want!r}")
+            errors += 1
+
+    fenced = "pre `keep`\n```rust\n`skip`\n```\npost `also`\n"
+    eq(extract_backticks(fenced), [(1, "keep"), (5, "also")], "extract-fences")
+    files = {
+        "scripts/verify.sh",
+        "core/node/Cargo.toml",
+        "LICENSE-MIT",
+        "shells/sim/src/radio.rs",
+    }
+    dirs = {"core", "core/node", "scripts", "shells", "shells/rak4631", "shells/sim", "shells/sim/src"}
+    eq(classify_token("scripts/verify.sh", files, dirs), "path", "class-path")
+    eq(classify_token("core/*", files, dirs), "path", "class-glob")
+    eq(classify_token("LICENSE-MIT", files, dirs), "path", "class-tracked")
+    eq(classify_token("mesh-wire", files, dirs), "crate", "class-crate")
+    eq(classify_token("aes", files, dirs), "crate", "class-aes")
+    eq(classify_token("embassy-boot-nrf", files, dirs), "crate", "class-embassy")
+    eq(classify_token("Radio", files, dirs), "ident", "class-pascal")
+    eq(classify_token("check_dag", files, dirs), "ident", "class-snake")
+    eq(classify_token("AdminMessage.set_owner", files, dirs), "ident", "class-dotted")
+    eq(classify_token("panic!", files, dirs), "ident", "class-macro")
+    eq(classify_token("--locked", files, dirs), None, "ignore-flag")
+    eq(classify_token("0xC4", files, dirs), None, "ignore-hex")
+    eq(classify_token("async fn", files, dirs), None, "ignore-prose")
+    eq(classify_token("watch-pr", files, dirs), None, "ignore-kebab-tool")
+    eq(classify_token("core-dag", files, dirs), None, "ignore-check-id")
+    eq(classify_token("wire->[]", files, dirs), None, "ignore-dag")
+    eq(classify_token(".proto", files, dirs), None, "ignore-ext")
+    eq(classify_token("/deslop", files, dirs), None, "ignore-slash-cmd")
+    eq(classify_token("//", files, dirs), None, "ignore-line-comment")
+    eq(classify_token("///", files, dirs), None, "ignore-doc-comment")
+    eq(classify_token("meshtastic/meshtasticd:beta", files, dirs), None, "ignore-docker")
+    eq(classify_token("_has.set_*", files, dirs), None, "ignore-method-glob")
+    eq(path_exists("core/*", files, dirs), True, "glob-core")
+    eq(path_exists("core/*/Cargo.toml", files, dirs), True, "glob-manifest")
+    eq(path_exists("radio.rs", files, dirs), True, "basename")
+    eq(path_exists("missing.rs", files, dirs), False, "missing-path")
+    eq(ident_needles("meshrs.v1.Hello{version}"), ["meshrs.v1.Hello", "Hello"], "needles")
+    eq(ident_exists("set_owner", "fn set_owner(&mut self)"), True, "ident-hit")
+    eq(ident_exists("MissingType", "fn set_owner(&mut self)"), False, "ident-miss")
+    eq(
+        any(rx.search("listen on 4404") for rx, name in REMOVED_SURFACES if name == "4404"),
+        True,
+        "removed-doc-4404",
+    )
+    return errors
+
+
 TRANSPORT_FILES = (
     ROOT / "shells" / "rak4631" / "src" / "net.rs",
     ROOT / "shells" / "rak4631" / "src" / "usb.rs",
@@ -522,6 +894,14 @@ def check_removed_surfaces() -> int:
         text = path.read_text(encoding="utf-8")
         code, _ = scan_rust(text)
         for lineno, line in enumerate(code.splitlines(), 1):
+            for regex, name in REMOVED_SURFACES:
+                if regex.search(line):
+                    fail(f"{rel}:{lineno}: {name} is not a current surface")
+                    errors += 1
+    for path in agent_doc_files():
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
             for regex, name in REMOVED_SURFACES:
                 if regex.search(line):
                     fail(f"{rel}:{lineno}: {name} is not a current surface")
@@ -765,7 +1145,7 @@ GATES: tuple[Gate, ...] = (
     ),
     Gate(
         "removed-surfaces",
-        "Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only)",
+        "Removed-surface tokens must not return in `shells/rak4631` Rust or agent-facing docs (`AGENTS.md`, `REVIEW.md`, `README.md`, `.cursor/rules/*.mdc`, `.cursor/skills/**/SKILL.md`)",
         check_removed_surfaces,
         "check_removed_surfaces",
     ),
@@ -787,6 +1167,12 @@ GATES: tuple[Gate, ...] = (
         check_rak_policy_allowlist,
         "check_rak_policy_allowlist",
     ),
+    Gate(
+        "referenced-names",
+        "Backticked paths, crates, and Rust identifiers in `AGENTS.md`, `REVIEW.md`, `README.md`, `.cursor/rules/*.mdc`, and `.cursor/skills/**/SKILL.md` must exist",
+        check_referenced_names,
+        "check_referenced_names",
+    ),
 )
 
 
@@ -794,6 +1180,12 @@ def main(argv: list[str]) -> int:
     if argv[1:] == ["--list-thumb-packages"]:
         for name in list_thumb_packages():
             print(name)
+        return 0
+    if argv[1:] == ["--selftest"]:
+        errors = selftest_referenced_names()
+        if errors:
+            fail(f"{errors} selftest violation(s)")
+            return 1
         return 0
 
     errors = 0
