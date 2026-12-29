@@ -70,7 +70,7 @@ fn sim_config_set_get_validate_persist() {
     assert_control_boot_tx_inhibited(&dev).unwrap();
     assert_control_handle(
         &mut dev,
-        Command::SetConfig(armed()),
+        Command::SetConfig(armed().into()),
         Ok(Outcome::ConfigSet),
     )
     .unwrap();
@@ -119,7 +119,7 @@ fn sim_config_ext_set_get_persist_and_stock_does_not_own_it() {
         Ok(MeshrsOutcome::ConfigExt)
     );
     assert_eq!(dev.config().ext, ext);
-    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    handle(&mut dev, Command::SetConfig(armed().into())).unwrap();
     assert_eq!(dev.config().ext.firehose_mode, FirehoseMode::ALL);
     let rebooted = SimDevice::new(dev.store);
     assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
@@ -135,7 +135,7 @@ fn sim_set_owner_persists_across_reboot() {
         Ok(Outcome::OwnerSet)
     );
     assert_eq!(dev.config().owner, owner);
-    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    handle(&mut dev, Command::SetConfig(armed().into())).unwrap();
     assert_eq!(dev.config().owner, owner);
     let rebooted = SimDevice::new(dev.store);
     assert_eq!(rebooted.config().owner, owner);

@@ -171,6 +171,43 @@ impl Owner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoRaPatch {
+    pub tx_enabled: Option<bool>,
+    pub region: Option<RegionCode>,
+    pub modem_preset: Option<ModemPreset>,
+    pub hop_limit: Option<u8>,
+}
+
+impl LoRaPatch {
+    pub const EMPTY: Self = Self {
+        tx_enabled: None,
+        region: None,
+        modem_preset: None,
+        hop_limit: None,
+    };
+
+    pub fn merge(self, base: LoRaConfig) -> LoRaConfig {
+        LoRaConfig {
+            tx_enabled: self.tx_enabled.unwrap_or(base.tx_enabled),
+            region: self.region.unwrap_or(base.region),
+            modem_preset: self.modem_preset.unwrap_or(base.modem_preset),
+            hop_limit: self.hop_limit.unwrap_or(base.hop_limit),
+        }
+    }
+}
+
+impl From<LoRaConfig> for LoRaPatch {
+    fn from(lora: LoRaConfig) -> Self {
+        Self {
+            tx_enabled: Some(lora.tx_enabled),
+            region: Some(lora.region),
+            modem_preset: Some(lora.modem_preset),
+            hop_limit: Some(lora.hop_limit),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
@@ -312,6 +349,12 @@ impl DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self::FACTORY
+    }
+}
+
+impl From<DeviceConfig> for LoRaPatch {
+    fn from(cfg: DeviceConfig) -> Self {
+        Self::from(cfg.lora)
     }
 }
 
@@ -577,5 +620,72 @@ mod tests {
         a.save(&cfg).unwrap();
         let b = a;
         assert_eq!(b.load(), cfg);
+    }
+
+    #[test]
+    fn lora_patch_preserves_unspecified_fields() {
+        let base = LoRaConfig {
+            tx_enabled: false,
+            region: RegionCode::EU_868,
+            modem_preset: ModemPreset::SHORT_FAST,
+            hop_limit: 5,
+        };
+        let only_tx = LoRaPatch {
+            tx_enabled: Some(true),
+            ..LoRaPatch::EMPTY
+        };
+        assert_eq!(
+            only_tx.merge(base),
+            LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::EU_868,
+                modem_preset: ModemPreset::SHORT_FAST,
+                hop_limit: 5,
+            }
+        );
+        let only_region = LoRaPatch {
+            region: Some(RegionCode::US),
+            ..LoRaPatch::EMPTY
+        };
+        assert_eq!(
+            only_region.merge(base),
+            LoRaConfig {
+                tx_enabled: false,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::SHORT_FAST,
+                hop_limit: 5,
+            }
+        );
+        let only_preset = LoRaPatch {
+            modem_preset: Some(ModemPreset::LONG_FAST),
+            ..LoRaPatch::EMPTY
+        };
+        assert_eq!(
+            only_preset.merge(base),
+            LoRaConfig {
+                tx_enabled: false,
+                region: RegionCode::EU_868,
+                modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: 5,
+            }
+        );
+        let only_hop = LoRaPatch {
+            hop_limit: Some(2),
+            ..LoRaPatch::EMPTY
+        };
+        assert_eq!(
+            only_hop.merge(base),
+            LoRaConfig {
+                tx_enabled: false,
+                region: RegionCode::EU_868,
+                modem_preset: ModemPreset::SHORT_FAST,
+                hop_limit: 2,
+            }
+        );
+        assert_eq!(LoRaPatch::EMPTY.merge(base), base);
+        assert_eq!(
+            LoRaPatch::from(base).merge(DeviceConfig::FACTORY.lora),
+            base
+        );
     }
 }

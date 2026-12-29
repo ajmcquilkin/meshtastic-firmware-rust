@@ -71,7 +71,7 @@ fn host_config_set_get_validate_persist() {
     assert_eq!(dev.config(), DeviceConfig::FACTORY);
     assert_control_handle(
         &mut dev,
-        Command::SetConfig(armed()),
+        Command::SetConfig(armed().into()),
         Ok(Outcome::ConfigSet),
     )
     .unwrap();
@@ -87,7 +87,7 @@ fn host_config_set_get_validate_persist() {
     assert_config_persists_across_reboot(&rebooted, armed()).unwrap();
     let mut blank = HostDevice::new(RamConfigStore::new());
     assert_eq!(
-        handle(&mut blank, Command::SetConfig(DeviceConfig::FACTORY)),
+        handle(&mut blank, Command::SetConfig(DeviceConfig::FACTORY.into())),
         Ok(Outcome::ConfigSet)
     );
     assert!(!blank.config().lora.tx_enabled);
@@ -104,7 +104,7 @@ fn host_config_ext_set_get_persist_and_stock_does_not_own_it() {
         Ok(MeshrsOutcome::ConfigExtSet)
     );
     assert_eq!(dev.config().ext, ext);
-    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    handle(&mut dev, Command::SetConfig(armed().into())).unwrap();
     assert_eq!(dev.config().ext.firehose_mode, FirehoseMode::ALL);
     let rebooted = HostDevice::new(dev.store);
     assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
@@ -120,7 +120,7 @@ fn host_set_owner_persists_across_reboot() {
         Ok(Outcome::OwnerSet)
     );
     assert_eq!(dev.config().owner, owner);
-    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    handle(&mut dev, Command::SetConfig(armed().into())).unwrap();
     assert_eq!(dev.config().owner, owner);
     let rebooted = HostDevice::new(dev.store);
     assert_eq!(rebooted.config().owner, owner);

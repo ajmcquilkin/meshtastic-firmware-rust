@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use mesh_data::{
-    ClientPacket, ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, MESHRS_VERSION,
-    MeshrsFromRadio, MeshrsToRadio, Owner, PersistError, ToRadio, WANT_CONFIG_FRAMES,
-    decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id, encode_meshrs_from_radio,
+    ClientPacket, ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, LoRaPatch,
+    MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, Owner, PersistError, ToRadio,
+    WANT_CONFIG_FRAMES, decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id,
+    encode_meshrs_from_radio,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub enum ControlError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
-    SetConfig(DeviceConfig),
+    SetConfig(LoRaPatch),
     GetConfig(ConfigKind),
     SendPacket(ClientPacket<'a>),
     SetOwner(Owner),
@@ -64,9 +65,9 @@ pub trait Device {
 
 pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, ControlError> {
     match cmd {
-        Command::SetConfig(cfg) => {
+        Command::SetConfig(patch) => {
             let mut live = dev.config();
-            live.lora = cfg.lora;
+            live.lora = patch.merge(live.lora);
             live.validate().map_err(map_persist)?;
             dev.set_config(live)?;
             Ok(Outcome::ConfigSet)
@@ -138,7 +139,7 @@ pub fn encode_meshrs_outcome<D: Device>(
 
 pub fn from_to_radio(msg: ToRadio<'_>) -> Result<Command<'_>, ControlError> {
     match msg {
-        ToRadio::SetConfig(cfg) => Ok(Command::SetConfig(cfg)),
+        ToRadio::SetConfig(patch) => Ok(Command::SetConfig(patch)),
         ToRadio::GetConfig(kind) => Ok(Command::GetConfig(kind)),
         ToRadio::Packet(pkt) => Ok(Command::SendPacket(pkt)),
         ToRadio::SetOwner(owner) => Ok(Command::SetOwner(owner)),
@@ -225,8 +226,8 @@ mod tests {
     };
     use mesh_data::{
         ConfigExt, ConfigStore, DecodedFromRadio, FirehoseMode, FrameDecoder, FrameKind,
-        LoRaConfig, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore, RegionCode,
-        WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
+        LoRaConfig, LoRaPatch, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore,
+        RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
         encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
         encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_owner,
         encode_to_radio_want_config,
@@ -334,7 +335,7 @@ mod tests {
         let mut fake = Fake::default();
         assert_control_handle(
             &mut Fake::default(),
-            Command::SetConfig(armed()),
+            Command::SetConfig(armed().into()),
             Ok(Outcome::ConfigSet),
         )
         .unwrap();
@@ -567,7 +568,7 @@ mod tests {
         let payload = phone_cmd(|b| encode_to_radio_set_owner(owner, b));
         assert_eq!(drive_phone(&mut fake, &payload), Ok(Outcome::OwnerSet));
         assert_eq!(fake.config().owner, owner);
-        handle(&mut fake, Command::SetConfig(armed())).unwrap();
+        handle(&mut fake, Command::SetConfig(armed().into())).unwrap();
         assert_eq!(fake.config().owner, owner);
         let store = fake.store;
         let rebooted = Fake {
@@ -584,8 +585,44 @@ mod tests {
             firehose_mode: FirehoseMode::ALL,
         };
         handle_meshrs(&mut fake, MeshrsCommand::SetConfigExt(ext)).unwrap();
-        handle(&mut fake, Command::SetConfig(armed())).unwrap();
+        handle(&mut fake, Command::SetConfig(armed().into())).unwrap();
         assert_eq!(fake.config().ext.firehose_mode, FirehoseMode::ALL);
         assert!(fake.config().lora.tx_enabled);
+    }
+
+    #[test]
+    fn partial_lora_patch_preserves_region_and_preset() {
+        let mut fake = Fake::default();
+        handle(
+            &mut fake,
+            Command::SetConfig(
+                DeviceConfig {
+                    lora: LoRaConfig {
+                        tx_enabled: false,
+                        region: RegionCode::EU_868,
+                        modem_preset: ModemPreset::SHORT_FAST,
+                        hop_limit: 5,
+                    },
+                    ..DeviceConfig::FACTORY
+                }
+                .into(),
+            ),
+        )
+        .unwrap();
+        handle(
+            &mut fake,
+            Command::SetConfig(LoRaPatch {
+                tx_enabled: Some(true),
+                region: None,
+                modem_preset: None,
+                hop_limit: None,
+            }),
+        )
+        .unwrap();
+        let cfg = fake.config();
+        assert!(cfg.lora.tx_enabled);
+        assert_eq!(cfg.lora.region, RegionCode::EU_868);
+        assert_eq!(cfg.lora.modem_preset, ModemPreset::SHORT_FAST);
+        assert_eq!(cfg.lora.hop_limit, 5);
     }
 }

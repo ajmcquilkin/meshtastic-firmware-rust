@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::config::{DeviceConfig, LoRaConfig, ModemPreset, Owner, PersistError, RegionCode};
+use crate::config::{
+    DeviceConfig, LoRaConfig, LoRaPatch, ModemPreset, Owner, PersistError, RegionCode,
+};
 use crate::{Data, DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
 use mesh_pb::meshtastic_ as pb;
 use micropb::MessageDecode;
@@ -12,6 +14,13 @@ pub const MAX_TO_FROM_RADIO: usize = 512;
 
 const ADMIN_PORT: u32 = 6;
 const CONFIG_LORA: u32 = 5;
+const ADMIN_SET_CONFIG: u32 = 34;
+const CONFIG_LORA_FIELD: u32 = 6;
+const LORA_USE_PRESET: u32 = 1;
+const LORA_MODEM_PRESET: u32 = 2;
+const LORA_REGION: u32 = 7;
+const LORA_HOP_LIMIT: u32 = 8;
+const LORA_TX_ENABLED: u32 = 9;
 pub const HW_MODEL_RAK4631: u32 = 9;
 pub const CHANNEL_ROLE_PRIMARY: u32 = 1;
 pub const WANT_CONFIG_FRAMES: usize = 6;
@@ -115,7 +124,7 @@ pub enum ToRadio<'a> {
     Disconnect,
     Heartbeat { nonce: u32 },
     Packet(ClientPacket<'a>),
-    SetConfig(DeviceConfig),
+    SetConfig(LoRaPatch),
     GetConfig(ConfigKind),
     SetOwner(Owner),
     Reboot { seconds: i32 },
@@ -189,8 +198,8 @@ fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
             let kind = ConfigKind::from_u32(kind.0).ok_or(DecodeError::BadWireType)?;
             Ok(ToRadio::GetConfig(kind))
         }
-        Some(pb::AdminMessage_::PayloadVariant::SetConfig(cfg)) => {
-            Ok(ToRadio::SetConfig(device_config_from_pb(&cfg)?))
+        Some(pb::AdminMessage_::PayloadVariant::SetConfig(_)) => {
+            Ok(ToRadio::SetConfig(lora_patch_from_admin(bytes)?))
         }
         Some(pb::AdminMessage_::PayloadVariant::SetOwner(user)) => {
             Ok(ToRadio::SetOwner(owner_from_user(&user)?))
@@ -376,12 +385,69 @@ fn client_packet_to_pb(pkt: ClientPacket<'_>) -> Result<pb::MeshPacket, EncodeEr
 }
 
 pub fn encode_to_radio_set_config(cfg: DeviceConfig, out: &mut [u8]) -> Result<usize, EncodeError> {
-    let admin = pb::AdminMessage {
-        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetConfig(config_to_pb(
-            cfg,
-        ))),
-    };
-    encode_admin_packet(&admin, out)
+    encode_admin_set_config_patch(cfg.into(), out)
+}
+
+fn encode_admin_set_config_patch(patch: LoRaPatch, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let mut lora = [0u8; 32];
+    let ln = encode_lora_patch_bytes(patch, &mut lora)?;
+    let lora_bytes = lora.get(..ln).ok_or(EncodeError::BufferFull)?;
+    let mut cfg = [0u8; 40];
+    let cn = encode_len_field(&mut cfg, CONFIG_LORA_FIELD, lora_bytes)?;
+    let cfg_bytes = cfg.get(..cn).ok_or(EncodeError::BufferFull)?;
+    let mut admin = [0u8; 48];
+    let an = encode_len_field(&mut admin, ADMIN_SET_CONFIG, cfg_bytes)?;
+    let admin_bytes = admin.get(..an).ok_or(EncodeError::BufferFull)?;
+    encode_to_radio_decoded(PortNum::ADMIN_APP, admin_bytes, out)
+}
+
+fn encode_lora_patch_bytes(patch: LoRaPatch, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let mut i = 0usize;
+    put_key_varint(out, &mut i, LORA_USE_PRESET, 1)?;
+    if let Some(p) = patch.modem_preset {
+        put_key_varint(out, &mut i, LORA_MODEM_PRESET, u64::from(p.as_u32()))?;
+    }
+    if let Some(r) = patch.region {
+        put_key_varint(out, &mut i, LORA_REGION, u64::from(r.as_u32()))?;
+    }
+    if let Some(hop) = patch.hop_limit {
+        put_key_varint(out, &mut i, LORA_HOP_LIMIT, u64::from(hop))?;
+    }
+    if let Some(tx) = patch.tx_enabled {
+        put_key_varint(out, &mut i, LORA_TX_ENABLED, u64::from(tx))?;
+    }
+    Ok(i)
+}
+
+fn encode_len_field(out: &mut [u8], field: u32, inner: &[u8]) -> Result<usize, EncodeError> {
+    let mut i = 0usize;
+    put_varint(out, &mut i, (u64::from(field) << 3) | 2)?;
+    put_varint(out, &mut i, inner.len() as u64)?;
+    let dst = out
+        .get_mut(i..i.saturating_add(inner.len()))
+        .ok_or(EncodeError::BufferFull)?;
+    dst.copy_from_slice(inner);
+    Ok(i.saturating_add(inner.len()))
+}
+
+fn put_key_varint(out: &mut [u8], i: &mut usize, field: u32, val: u64) -> Result<(), EncodeError> {
+    put_varint(out, i, u64::from(field) << 3)?;
+    put_varint(out, i, val)
+}
+
+fn put_varint(out: &mut [u8], i: &mut usize, mut n: u64) -> Result<(), EncodeError> {
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        *out.get_mut(*i).ok_or(EncodeError::BufferFull)? = b;
+        *i = i.saturating_add(1);
+        if n == 0 {
+            return Ok(());
+        }
+    }
 }
 
 pub fn encode_to_radio_get_config(kind: ConfigKind, out: &mut [u8]) -> Result<usize, EncodeError> {
@@ -509,6 +575,115 @@ fn push_hex_byte<const N: usize>(out: &mut heapless::String<N>, b: u8) -> Result
     out.push(char::from(lo))
         .map_err(|_| EncodeError::PayloadTooLong)?;
     Ok(())
+}
+
+fn lora_patch_from_admin(bytes: &[u8]) -> Result<LoRaPatch, DecodeError> {
+    let config = find_len_field(bytes, ADMIN_SET_CONFIG)?.ok_or(DecodeError::BadWireType)?;
+    let lora = find_len_field(config, CONFIG_LORA_FIELD)?.ok_or(DecodeError::BadWireType)?;
+    lora_patch_from_lora_bytes(lora)
+}
+
+fn lora_patch_from_lora_bytes(bytes: &[u8]) -> Result<LoRaPatch, DecodeError> {
+    let mut patch = LoRaPatch::EMPTY;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let tag = read_varint(bytes, &mut i)?;
+        let field = (tag >> 3) as u32;
+        let wt = (tag & 7) as u32;
+        if wt != 0 {
+            skip_value(bytes, &mut i, wt)?;
+            continue;
+        }
+        let val = read_varint(bytes, &mut i)?;
+        match field {
+            LORA_MODEM_PRESET => {
+                let n = u8::try_from(val).map_err(|_| DecodeError::BadWireType)?;
+                patch.modem_preset = Some(ModemPreset::from_u8(n).ok_or(DecodeError::BadWireType)?);
+            }
+            LORA_REGION => {
+                let n = u8::try_from(val).map_err(|_| DecodeError::BadWireType)?;
+                patch.region = Some(RegionCode::from_u8(n).ok_or(DecodeError::BadWireType)?);
+            }
+            LORA_HOP_LIMIT => {
+                let hop = if val == 0 {
+                    crate::HOP_LIMIT_DEFAULT
+                } else {
+                    u8::try_from(val).map_err(|_| DecodeError::BadWireType)?
+                };
+                if hop == 0 || hop > crate::HOP_LIMIT_MAX {
+                    return Err(DecodeError::BadWireType);
+                }
+                patch.hop_limit = Some(hop);
+            }
+            LORA_TX_ENABLED => patch.tx_enabled = Some(val != 0),
+            _ => {}
+        }
+    }
+    Ok(patch)
+}
+
+fn find_len_field(bytes: &[u8], want: u32) -> Result<Option<&[u8]>, DecodeError> {
+    let mut i = 0usize;
+    let mut found = None;
+    while i < bytes.len() {
+        let tag = read_varint(bytes, &mut i)?;
+        let field = (tag >> 3) as u32;
+        let wt = (tag & 7) as u32;
+        if field == want && wt == 2 {
+            let n = usize::try_from(read_varint(bytes, &mut i)?)
+                .map_err(|_| DecodeError::LengthOverflow)?;
+            let start = i;
+            i = i.checked_add(n).ok_or(DecodeError::Truncated)?;
+            found = Some(bytes.get(start..i).ok_or(DecodeError::Truncated)?);
+        } else {
+            skip_value(bytes, &mut i, wt)?;
+        }
+    }
+    Ok(found)
+}
+
+fn read_varint(bytes: &[u8], i: &mut usize) -> Result<u64, DecodeError> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *bytes.get(*i).ok_or(DecodeError::Truncated)?;
+        *i = i.saturating_add(1);
+        result |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Ok(result);
+        }
+        shift = shift.saturating_add(7);
+        if shift >= 64 {
+            return Err(DecodeError::OverlongVarint);
+        }
+    }
+    Err(DecodeError::OverlongVarint)
+}
+
+fn skip_value(bytes: &[u8], i: &mut usize, wt: u32) -> Result<(), DecodeError> {
+    match wt {
+        0 => {
+            read_varint(bytes, i)?;
+            Ok(())
+        }
+        1 => add_len(bytes, i, 8),
+        2 => {
+            let n =
+                usize::try_from(read_varint(bytes, i)?).map_err(|_| DecodeError::LengthOverflow)?;
+            add_len(bytes, i, n)
+        }
+        5 => add_len(bytes, i, 4),
+        _ => Err(DecodeError::BadWireType),
+    }
+}
+
+fn add_len(bytes: &[u8], i: &mut usize, n: usize) -> Result<(), DecodeError> {
+    *i = i.checked_add(n).ok_or(DecodeError::Truncated)?;
+    if *i > bytes.len() {
+        Err(DecodeError::Truncated)
+    } else {
+        Ok(())
+    }
 }
 
 fn device_config_from_pb(cfg: &pb::Config) -> Result<DeviceConfig, DecodeError> {
@@ -805,14 +980,26 @@ mod tests {
             ToRadio::WantConfig(id) => encode_to_radio_want_config(id, &mut buf).unwrap(),
             ToRadio::Heartbeat { nonce } => encode_to_radio_heartbeat(nonce, &mut buf).unwrap(),
             ToRadio::Packet(pkt) => encode_to_radio_packet(pkt, &mut buf).unwrap(),
-            ToRadio::SetConfig(cfg) => encode_to_radio_set_config(cfg, &mut buf).unwrap(),
+            ToRadio::SetConfig(patch) => encode_to_radio_set_config(
+                DeviceConfig {
+                    lora: patch.merge(DeviceConfig::FACTORY.lora),
+                    ..DeviceConfig::FACTORY
+                },
+                &mut buf,
+            )
+            .unwrap(),
             ToRadio::GetConfig(kind) => encode_to_radio_get_config(kind, &mut buf).unwrap(),
             ToRadio::SetOwner(owner) => encode_to_radio_set_owner(owner, &mut buf).unwrap(),
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
             ToRadio::Disconnect => panic!("disconnect encode not used in tests"),
         };
         let got = decode_to_radio(buf.get(..n).unwrap()).unwrap();
-        assert_eq!(got, msg);
+        match (msg, got) {
+            (ToRadio::SetConfig(sent), ToRadio::SetConfig(decoded)) => {
+                assert_eq!(sent, decoded);
+            }
+            (want, got) => assert_eq!(want, got),
+        }
     }
 
     #[test]
@@ -848,8 +1035,8 @@ mod tests {
             },
             ..DeviceConfig::FACTORY
         };
-        round_trip_to(ToRadio::SetConfig(on));
-        round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY));
+        round_trip_to(ToRadio::SetConfig(on.into()));
+        round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY.into()));
         round_trip_to(ToRadio::GetConfig(ConfigKind::Lora));
         round_trip_to(ToRadio::Reboot { seconds: 1 });
         let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
@@ -1092,5 +1279,52 @@ mod tests {
             decode_user_public_key(user.get(..n).unwrap()).unwrap(),
             [0x22; 32]
         );
+    }
+
+    #[test]
+    fn partial_set_config_is_presence_aware() {
+        let admin = pb::AdminMessage {
+            payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetConfig(pb::Config {
+                payload_variant: Some(pb::Config_::PayloadVariant::Lora(pb::Config_::LoRaConfig {
+                    tx_enabled: true,
+                    ..pb::Config_::LoRaConfig::default()
+                })),
+            })),
+        };
+        let mut payload = [0u8; crate::MAX_PAYLOAD];
+        let n = encode_pb(&admin, &mut payload).unwrap();
+        let admin_bytes = payload.get(..n).unwrap();
+        let patch = lora_patch_from_admin(admin_bytes).unwrap();
+        assert_eq!(
+            patch,
+            LoRaPatch {
+                tx_enabled: Some(true),
+                region: None,
+                modem_preset: None,
+                hop_limit: None,
+            }
+        );
+        let base = LoRaConfig {
+            tx_enabled: false,
+            region: RegionCode::EU_868,
+            modem_preset: ModemPreset::SHORT_FAST,
+            hop_limit: 5,
+        };
+        assert_eq!(
+            patch.merge(base),
+            LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::EU_868,
+                modem_preset: ModemPreset::SHORT_FAST,
+                hop_limit: 5,
+            }
+        );
+
+        let mut to = [0u8; MAX_TO_FROM_RADIO];
+        let tn = encode_to_radio_decoded(PortNum::ADMIN_APP, admin_bytes, &mut to).unwrap();
+        match decode_to_radio(to.get(..tn).unwrap()).unwrap() {
+            ToRadio::SetConfig(got) => assert_eq!(got, patch),
+            other => panic!("{other:?}"),
+        }
     }
 }
