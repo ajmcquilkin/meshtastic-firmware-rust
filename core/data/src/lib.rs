@@ -238,30 +238,11 @@ mod tests {
     fn round_trip(msg: &Data<'_>) {
         let (buf, n) = encode_to_vec(msg);
         let got = Data::decode(buf.get(..n).expect("slice")).expect("decode");
-        assert_eq!(got.portnum, msg.portnum);
-        assert_eq!(got.payload, msg.payload);
-        assert_eq!(got.want_response, msg.want_response);
-        assert_eq!(got.dest, msg.dest);
-        assert_eq!(got.source, msg.source);
-        assert_eq!(got.request_id, msg.request_id);
-        assert_eq!(got.reply_id, msg.reply_id);
-        assert_eq!(got.emoji, msg.emoji);
-        assert_eq!(got.bitfield, msg.bitfield);
+        assert_eq!(got, *msg);
     }
 
     #[test]
     fn golden_text_hello_bitfield_zero() {
-        let msg = Data::decode(GOLDEN_TEXT_HELLO_BITFIELD0).expect("decode");
-        assert_eq!(msg.portnum, PortNum::TEXT_MESSAGE_APP);
-        assert_eq!(msg.payload, b"hello");
-        assert!(!msg.want_response);
-        assert_eq!(msg.dest, 0);
-        assert_eq!(msg.source, 0);
-        assert_eq!(msg.request_id, 0);
-        assert_eq!(msg.reply_id, 0);
-        assert_eq!(msg.emoji, 0);
-        assert_eq!(msg.bitfield, Some(0));
-
         let encoded = Data {
             portnum: PortNum::TEXT_MESSAGE_APP,
             payload: b"hello",
@@ -273,6 +254,10 @@ mod tests {
             emoji: 0,
             bitfield: Some(0),
         };
+        assert_eq!(
+            Data::decode(GOLDEN_TEXT_HELLO_BITFIELD0).expect("decode"),
+            encoded
+        );
         let (buf, n) = encode_to_vec(&encoded);
         assert_eq!(buf.get(..n).expect("slice"), GOLDEN_TEXT_HELLO_BITFIELD0);
     }
@@ -385,13 +370,67 @@ mod tests {
         };
         assert_eq!(msg.portnum, PortNum::Unknown(99));
         round_trip(&msg);
-        assert_eq!(PortNum::from_u32(2), PortNum::Unknown(2));
-        assert_eq!(PortNum::POSITION_APP.as_u32(), 3);
-        assert_eq!(PortNum::NODEINFO_APP.as_u32(), 4);
-        assert_eq!(PortNum::ROUTING_APP.as_u32(), 5);
-        assert_eq!(PortNum::ADMIN_APP.as_u32(), 6);
-        assert_eq!(PortNum::TEXT_MESSAGE_COMPRESSED_APP.as_u32(), 7);
-        assert_eq!(PortNum::TELEMETRY_APP.as_u32(), 67);
+        struct Case {
+            name: &'static str,
+            n: u32,
+            want: PortNum,
+        }
+        let cases = [
+            Case {
+                name: "unknown_app",
+                n: 0,
+                want: PortNum::UnknownApp,
+            },
+            Case {
+                name: "text",
+                n: 1,
+                want: PortNum::TextMessageApp,
+            },
+            Case {
+                name: "reserved_two",
+                n: 2,
+                want: PortNum::Unknown(2),
+            },
+            Case {
+                name: "position",
+                n: 3,
+                want: PortNum::PositionApp,
+            },
+            Case {
+                name: "nodeinfo",
+                n: 4,
+                want: PortNum::NodeInfoApp,
+            },
+            Case {
+                name: "routing",
+                n: 5,
+                want: PortNum::RoutingApp,
+            },
+            Case {
+                name: "admin",
+                n: 6,
+                want: PortNum::AdminApp,
+            },
+            Case {
+                name: "compressed",
+                n: 7,
+                want: PortNum::TextMessageCompressedApp,
+            },
+            Case {
+                name: "telemetry",
+                n: 67,
+                want: PortNum::TelemetryApp,
+            },
+            Case {
+                name: "unknown_99",
+                n: 99,
+                want: PortNum::Unknown(99),
+            },
+        ];
+        for case in cases {
+            assert_eq!(PortNum::from_u32(case.n), case.want, "case: {}", case.name);
+            assert_eq!(case.want.as_u32(), case.n, "case: {}", case.name);
+        }
     }
 
     #[test]
@@ -421,26 +460,77 @@ mod tests {
 
     #[test]
     fn malformed_corpus_is_rejected() {
-        let cases: &[(&[u8], DecodeError)] = &[
-            (&[0x08, 0x80], DecodeError::Truncated),
-            (
-                &[
+        struct Case {
+            name: &'static str,
+            bytes: &'static [u8],
+            err: DecodeError,
+        }
+        let cases = [
+            Case {
+                name: "truncated_varint",
+                bytes: &[0x08, 0x80],
+                err: DecodeError::Truncated,
+            },
+            Case {
+                name: "overlong_varint",
+                bytes: &[
                     0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
                 ],
-                DecodeError::OverlongVarint,
-            ),
-            (&[0x12, 0x05, 0x68, 0x65], DecodeError::Truncated),
-            (&[0x0B], DecodeError::BadWireType),
-            (&[0x0C], DecodeError::BadWireType),
-            (&[0x0E], DecodeError::BadWireType),
-            (&[0x0F], DecodeError::BadWireType),
-            (&[0x25, 0x01, 0x02], DecodeError::Truncated),
-            (&[0x09, 0x01, 0x02, 0x03], DecodeError::BadWireType),
-            (&[0x1A, 0x04, 0x00], DecodeError::BadWireType),
-            (&[0x80], DecodeError::Truncated),
+                err: DecodeError::OverlongVarint,
+            },
+            Case {
+                name: "truncated_payload",
+                bytes: &[0x12, 0x05, 0x68, 0x65],
+                err: DecodeError::Truncated,
+            },
+            Case {
+                name: "wire_type_3",
+                bytes: &[0x0B],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "wire_type_4",
+                bytes: &[0x0C],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "wire_type_6",
+                bytes: &[0x0E],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "wire_type_7",
+                bytes: &[0x0F],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "truncated_fixed32",
+                bytes: &[0x25, 0x01, 0x02],
+                err: DecodeError::Truncated,
+            },
+            Case {
+                name: "portnum_fixed64",
+                bytes: &[0x09, 0x01, 0x02, 0x03],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "want_response_bytes",
+                bytes: &[0x1A, 0x04, 0x00],
+                err: DecodeError::BadWireType,
+            },
+            Case {
+                name: "truncated_tag",
+                bytes: &[0x80],
+                err: DecodeError::Truncated,
+            },
         ];
-        for (bytes, err) in cases {
-            assert_eq!(Data::decode(bytes), Err(*err), "{bytes:?}");
+        for case in cases {
+            assert_eq!(
+                Data::decode(case.bytes),
+                Err(case.err),
+                "case: {}",
+                case.name
+            );
         }
     }
 

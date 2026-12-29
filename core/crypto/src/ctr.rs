@@ -118,7 +118,7 @@ impl InPlaceCrypt for MeshtasticAesCtr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::psk::DEFAULT_PSK;
+    use crate::psk::{DEFAULT_PSK, ExpandedPsk, PskError};
     use mesh_wire::{Destination, Header, Hops, NodeNum, PacketId};
 
     const PACKET_ID: u32 = 0x13B2_D662;
@@ -141,15 +141,38 @@ mod tests {
 
     #[test]
     fn nonce_matches_init_nonce_layout() {
-        let n = init_nonce(PACKET_ID, FROM, 0);
-        assert_eq!(&n[..4], &PACKET_ID.to_le_bytes());
-        assert_eq!(&n[4..8], &[0, 0, 0, 0]);
-        assert_eq!(&n[8..12], &FROM.to_le_bytes());
-        assert_eq!(&n[12..], &[0, 0, 0, 0]);
-
+        struct Case {
+            name: &'static str,
+            extra: u32,
+            want: [u8; 16],
+        }
         let extra = 0x89AB_CDEF;
-        let n = init_nonce(PACKET_ID, FROM, extra);
-        assert_eq!(&n[4..8], &extra.to_le_bytes());
+        let cases = [
+            Case {
+                name: "extra0",
+                extra: 0,
+                want: [
+                    0x62, 0xd6, 0xb2, 0x13, 0x00, 0x00, 0x00, 0x00, 0x29, 0x09, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            },
+            Case {
+                name: "extra",
+                extra,
+                want: [
+                    0x62, 0xd6, 0xb2, 0x13, 0xef, 0xcd, 0xab, 0x89, 0x29, 0x09, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                init_nonce(PACKET_ID, FROM, case.extra),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]
@@ -216,16 +239,55 @@ mod tests {
     #[test]
     fn apply_ctr_rejects_wrong_key_len() {
         let nonce = init_nonce(1, 2, 0);
-        let mut buf = [0u8; 4];
-        assert_eq!(
-            apply_ctr(&[0xAA; 15], &nonce, &mut buf),
-            Err(CryptError::InvalidKey)
-        );
+        struct Case {
+            name: &'static str,
+            key: &'static [u8],
+            want: Result<(), CryptError>,
+        }
+        let cases = [
+            Case {
+                name: "empty_identity",
+                key: &[],
+                want: Ok(()),
+            },
+            Case {
+                name: "len_15",
+                key: &[0xAA; 15],
+                want: Err(CryptError::InvalidKey),
+            },
+            Case {
+                name: "len_7",
+                key: &[0xAA; 7],
+                want: Err(CryptError::InvalidKey),
+            },
+        ];
+        for case in cases {
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                apply_ctr(case.key, &nonce, &mut buf),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]
     fn new_rejects_invalid_psk() {
-        assert!(MeshtasticAesCtr::new(&[0x0B]).is_err());
-        assert!(MeshtasticAesCtr::new(&[0xAA; 3]).is_err());
+        assert_eq!(
+            MeshtasticAesCtr::new(&[0x0B]).map(|_| ()),
+            Err(PskError::InvalidShortIndex(0x0B))
+        );
+        assert_eq!(
+            MeshtasticAesCtr::new(&[0xAA; 3]).map(|_| ()),
+            Err(PskError::InvalidLength(3))
+        );
+        let cipher = MeshtasticAesCtr::from_expanded(ExpandedPsk::None);
+        assert_eq!(cipher.key(), &ExpandedPsk::None);
+        let mut buf = *b"hi";
+        cipher
+            .crypt_in_place(PACKET_ID, FROM, 0, &mut buf)
+            .expect("none");
+        assert_eq!(&buf, b"hi");
     }
 }

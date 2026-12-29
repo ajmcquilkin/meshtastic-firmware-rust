@@ -974,7 +974,7 @@ mod tests {
     use super::{FIRMWARE_VERSION, pb};
     use micropb::MessageDecode;
 
-    fn round_trip_to(msg: ToRadio<'_>) {
+    fn encode_to(msg: ToRadio<'_>) -> ([u8; MAX_TO_FROM_RADIO], usize) {
         let mut buf = [0u8; MAX_TO_FROM_RADIO];
         let n = match msg {
             ToRadio::WantConfig(id) => encode_to_radio_want_config(id, &mut buf).unwrap(),
@@ -991,30 +991,35 @@ mod tests {
             ToRadio::GetConfig(kind) => encode_to_radio_get_config(kind, &mut buf).unwrap(),
             ToRadio::SetOwner(owner) => encode_to_radio_set_owner(owner, &mut buf).unwrap(),
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
-            ToRadio::Disconnect => panic!("disconnect encode not used in tests"),
+            ToRadio::Disconnect => crate::encode_pb(
+                &pb::ToRadio {
+                    payload_variant: Some(pb::ToRadio_::PayloadVariant::Disconnect(true)),
+                },
+                &mut buf,
+            )
+            .unwrap(),
         };
-        let got = decode_to_radio(buf.get(..n).unwrap()).unwrap();
-        match (msg, got) {
-            (ToRadio::SetConfig(sent), ToRadio::SetConfig(decoded)) => {
-                assert_eq!(sent, decoded);
-            }
-            (want, got) => assert_eq!(want, got),
-        }
+        (buf, n)
+    }
+
+    fn round_trip_to(msg: ToRadio<'_>) {
+        let (buf, n) = encode_to(msg);
+        assert_eq!(decode_to_radio(buf.get(..n).unwrap()).unwrap(), msg);
     }
 
     #[test]
-    fn want_config_round_trip() {
-        round_trip_to(ToRadio::WantConfig(7));
-    }
-
-    #[test]
-    fn heartbeat_round_trip() {
-        round_trip_to(ToRadio::Heartbeat { nonce: 9 });
-    }
-
-    #[test]
-    fn text_and_admin_round_trip() {
-        round_trip_to(ToRadio::Packet(ClientPacket {
+    fn to_radio_round_trips() {
+        let on = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: crate::HOP_LIMIT_DEFAULT,
+            },
+            ..DeviceConfig::FACTORY
+        };
+        let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
+        let text = ClientPacket {
             to: 0,
             channel: 0,
             id: 0,
@@ -1025,22 +1030,62 @@ mod tests {
                 payload: b"hi",
                 ..Data::default()
             },
-        }));
-        let on = DeviceConfig {
-            lora: LoRaConfig {
-                tx_enabled: true,
-                region: RegionCode::US,
-                modem_preset: ModemPreset::LONG_FAST,
-                hop_limit: crate::HOP_LIMIT_DEFAULT,
-            },
-            ..DeviceConfig::FACTORY
         };
-        round_trip_to(ToRadio::SetConfig(on.into()));
-        round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY.into()));
-        round_trip_to(ToRadio::GetConfig(ConfigKind::Lora));
-        round_trip_to(ToRadio::Reboot { seconds: 1 });
-        let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
-        round_trip_to(ToRadio::SetOwner(owner));
+        struct Case<'a> {
+            name: &'static str,
+            msg: ToRadio<'a>,
+        }
+        let cases = [
+            Case {
+                name: "want_config",
+                msg: ToRadio::WantConfig(7),
+            },
+            Case {
+                name: "heartbeat",
+                msg: ToRadio::Heartbeat { nonce: 9 },
+            },
+            Case {
+                name: "packet_text",
+                msg: ToRadio::Packet(text),
+            },
+            Case {
+                name: "set_config_on",
+                msg: ToRadio::SetConfig(on.into()),
+            },
+            Case {
+                name: "set_config_factory",
+                msg: ToRadio::SetConfig(DeviceConfig::FACTORY.into()),
+            },
+            Case {
+                name: "get_config",
+                msg: ToRadio::GetConfig(ConfigKind::Lora),
+            },
+            Case {
+                name: "set_owner",
+                msg: ToRadio::SetOwner(owner),
+            },
+            Case {
+                name: "reboot",
+                msg: ToRadio::Reboot { seconds: 1 },
+            },
+            Case {
+                name: "disconnect",
+                msg: ToRadio::Disconnect,
+            },
+        ];
+        for case in cases {
+            let (buf, n) = encode_to(case.msg);
+            assert_eq!(
+                decode_to_radio(buf.get(..n).unwrap()).unwrap(),
+                case.msg,
+                "case: {}",
+                case.name
+            );
+        }
+        assert_eq!(decode_to_radio(&[]), Err(DecodeError::Truncated));
+        assert_eq!(ConfigKind::from_u32(5), Some(ConfigKind::Lora));
+        assert_eq!(ConfigKind::from_u32(0), None);
+        assert_eq!(ConfigKind::Lora.as_u32(), 5);
     }
 
     #[test]
@@ -1127,20 +1172,10 @@ mod tests {
             ..DeviceConfig::FACTORY
         };
         let n = encode_from_radio(FromRadio::Config(cfg), &mut buf).unwrap();
-        let mut msg = pb::FromRadio::default();
-        msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
-        match msg.payload_variant {
-            Some(pb::FromRadio_::PayloadVariant::Config(got)) => match got.payload_variant {
-                Some(pb::Config_::PayloadVariant::Lora(lora)) => {
-                    assert!(lora.tx_enabled);
-                    assert_eq!(lora.region.0, 1);
-                    assert_eq!(lora.modem_preset.0, 0);
-                    assert_eq!(lora.hop_limit, u32::from(crate::HOP_LIMIT_DEFAULT));
-                }
-                other => panic!("{other:?}"),
-            },
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::Config { radio_id: 0, cfg }
+        );
     }
 
     #[test]
@@ -1174,17 +1209,11 @@ mod tests {
         let nonce = 0xA1B2_C3D4;
         let mut buf = [0u8; 32];
         let n = encode_from_radio_id(6, FromRadio::ConfigComplete(nonce), &mut buf).unwrap();
-        match decode_from_radio(buf.get(..n).unwrap()).unwrap() {
-            DecodedFromRadio::ConfigComplete {
-                radio_id,
-                nonce: got,
-            } => {
-                assert_eq!(radio_id, 6);
-                assert_eq!(got, nonce);
-                assert_ne!(got, 1);
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::ConfigComplete { radio_id: 6, nonce }
+        );
+        assert_ne!(nonce, 1);
     }
 
     #[test]
@@ -1241,6 +1270,66 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        let n = encode_from_radio_id(
+            2,
+            FromRadio::NodeInfo {
+                node_num: node,
+                owner: Owner::EMPTY,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        let bytes = buf.get(..n).unwrap();
+        assert!(
+            bytes.windows(2).any(|w| w == [0x12, 0x09] || w[0] == 0x12),
+            "NodeInfo.user (field 2) must be present on the wire"
+        );
+    }
+
+    #[test]
+    fn from_radio_log_reboot_and_missing_config() {
+        let mut buf = [0u8; 64];
+        let n = encode_from_radio(FromRadio::LogRecord(b"hi"), &mut buf).unwrap();
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::Other { radio_id: 0 }
+        );
+        let n = encode_from_radio(FromRadio::Rebooted, &mut buf).unwrap();
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::Other { radio_id: 0 }
+        );
+        let n = crate::encode_pb(
+            &pb::FromRadio {
+                id: 3,
+                payload_variant: Some(pb::FromRadio_::PayloadVariant::Config(pb::Config {
+                    payload_variant: None,
+                })),
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_from_radio(buf.get(..n).unwrap()),
+            Err(DecodeError::BadWireType)
+        );
+    }
+
+    #[test]
+    fn encode_frame_rejects_oversize_and_short_out() {
+        let big = [0u8; MAX_TO_FROM_RADIO + 1];
+        let mut out = [0u8; 8];
+        assert_eq!(encode_frame(&big, &mut out), Err(FrameError::Oversize));
+        assert_eq!(
+            encode_frame(b"hi", &mut out[..3]),
+            Err(FrameError::Truncated)
+        );
+        let mut dec = FrameDecoder::new();
+        assert_eq!(dec.push(START1).unwrap(), None);
+        assert_eq!(dec.push(START1).unwrap(), None);
+        assert_eq!(dec.push(START2).unwrap(), None);
+        assert_eq!(dec.push(0).unwrap(), None);
+        assert_eq!(dec.push(0), Err(FrameError::Oversize));
     }
 
     #[test]

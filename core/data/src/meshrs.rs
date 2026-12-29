@@ -217,39 +217,113 @@ mod tests {
     }
 
     #[test]
-    fn hello_round_trip() {
-        let mut buf = [0u8; 32];
-        let n = encode_meshrs_to_radio(MeshrsToRadio::Hello { version: 1 }, &mut buf).unwrap();
-        assert_eq!(
-            decode_meshrs_to_radio(buf.get(..n).unwrap()).unwrap(),
-            MeshrsToRadio::Hello { version: 1 }
-        );
-        let n = encode_meshrs_from_radio(MeshrsFromRadio::Hello { version: 1 }, &mut buf).unwrap();
-        let mut msg = m::FromRadio::default();
-        msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
-        match msg.payload {
-            Some(m::FromRadio_::Payload::Hello(h)) => assert_eq!(h.version, MESHRS_VERSION),
-            other => panic!("{other:?}"),
+    fn to_radio_round_trips() {
+        struct Case {
+            name: &'static str,
+            msg: MeshrsToRadio,
         }
+        let cases = [
+            Case {
+                name: "hello_v1",
+                msg: MeshrsToRadio::Hello { version: 1 },
+            },
+            Case {
+                name: "hello_v0",
+                msg: MeshrsToRadio::Hello { version: 0 },
+            },
+            Case {
+                name: "get_config",
+                msg: MeshrsToRadio::GetConfig,
+            },
+            Case {
+                name: "set_addressed",
+                msg: MeshrsToRadio::SetConfig(ConfigExt {
+                    firehose_mode: FirehoseMode::ADDRESSED,
+                }),
+            },
+            Case {
+                name: "set_all",
+                msg: MeshrsToRadio::SetConfig(ConfigExt {
+                    firehose_mode: FirehoseMode::ALL,
+                }),
+            },
+        ];
+        let mut buf = [0u8; 32];
+        for case in cases {
+            let n = encode_meshrs_to_radio(case.msg, &mut buf).unwrap();
+            assert_eq!(
+                decode_meshrs_to_radio(buf.get(..n).unwrap()).unwrap(),
+                case.msg,
+                "case: {}",
+                case.name
+            );
+        }
+        assert_eq!(
+            decode_meshrs_to_radio(&[]),
+            Err(DecodeError::Truncated),
+            "case: empty"
+        );
     }
 
     #[test]
-    fn config_ext_round_trip() {
-        let ext = ConfigExt {
-            firehose_mode: FirehoseMode::ALL,
-        };
+    fn from_radio_round_trips() {
+        struct Case {
+            name: &'static str,
+            msg: MeshrsFromRadio,
+        }
+        let cases = [
+            Case {
+                name: "hello",
+                msg: MeshrsFromRadio::Hello {
+                    version: MESHRS_VERSION,
+                },
+            },
+            Case {
+                name: "config_all",
+                msg: MeshrsFromRadio::Config(ConfigExt {
+                    firehose_mode: FirehoseMode::ALL,
+                }),
+            },
+            Case {
+                name: "drop_count",
+                msg: MeshrsFromRadio::DropCount(7),
+            },
+        ];
         let mut buf = [0u8; 32];
-        let n = encode_meshrs_to_radio(MeshrsToRadio::SetConfig(ext), &mut buf).unwrap();
-        assert_eq!(
-            decode_meshrs_to_radio(buf.get(..n).unwrap()).unwrap(),
-            MeshrsToRadio::SetConfig(ext)
-        );
-        let n = encode_meshrs_from_radio(MeshrsFromRadio::Config(ext), &mut buf).unwrap();
-        let mut msg = m::FromRadio::default();
-        msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
-        match msg.payload {
-            Some(m::FromRadio_::Payload::Config(c)) => assert_eq!(c.firehose_mode.0, 1),
-            other => panic!("{other:?}"),
+        for case in cases {
+            let n = encode_meshrs_from_radio(case.msg, &mut buf).unwrap();
+            match case.msg {
+                MeshrsFromRadio::DropCount(want) => {
+                    assert_eq!(
+                        decode_meshrs_from_radio_drop_count(buf.get(..n).unwrap()).unwrap(),
+                        want,
+                        "case: {}",
+                        case.name
+                    );
+                }
+                MeshrsFromRadio::Hello { version } => {
+                    let mut msg = m::FromRadio::default();
+                    msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
+                    assert_eq!(
+                        msg.payload,
+                        Some(m::FromRadio_::Payload::Hello(m::Hello { version })),
+                        "case: {}",
+                        case.name
+                    );
+                }
+                MeshrsFromRadio::Config(ext) => {
+                    let mut msg = m::FromRadio::default();
+                    msg.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
+                    assert_eq!(
+                        msg.payload,
+                        Some(m::FromRadio_::Payload::Config(m::ConfigExt {
+                            firehose_mode: m::FirehoseMode(i32::from(ext.firehose_mode.as_u8())),
+                        })),
+                        "case: {}",
+                        case.name
+                    );
+                }
+            }
         }
     }
 
@@ -260,10 +334,78 @@ mod tests {
         let n = encode_meshrs_heard(&s, &mut buf).unwrap();
         let (addr, meta, pkt) = decode_meshrs_heard(buf.get(..n).unwrap()).unwrap();
         assert_eq!(addr, Addressing::Opaque);
-        assert!(meta.relayed_by_us);
-        assert_eq!(meta.rssi_dbm, -91);
-        assert_eq!(meta.snr_quarter_db, 8);
+        assert_eq!(
+            meta,
+            RxMeta {
+                duplicate: false,
+                relayed_by_us: true,
+                rssi_dbm: -91,
+                snr_quarter_db: 8,
+            }
+        );
         assert!(!pkt.is_empty());
+    }
+
+    #[test]
+    fn heard_round_trips_every_addressing() {
+        struct Case {
+            name: &'static str,
+            addr: Addressing,
+        }
+        let cases = [
+            Case {
+                name: "to_us",
+                addr: Addressing::ToUs,
+            },
+            Case {
+                name: "broadcast",
+                addr: Addressing::Broadcast,
+            },
+            Case {
+                name: "overheard",
+                addr: Addressing::Overheard,
+            },
+            Case {
+                name: "opaque",
+                addr: Addressing::Opaque,
+            },
+        ];
+        let mut buf = [0u8; 256];
+        for case in cases {
+            let s = slot(case.addr, true, false, b"ct");
+            let n = encode_meshrs_heard(&s, &mut buf).unwrap();
+            let (addr, meta, pkt) = decode_meshrs_heard(buf.get(..n).unwrap()).unwrap();
+            assert_eq!(addr, case.addr, "case: {}", case.name);
+            assert_eq!(
+                meta,
+                RxMeta {
+                    duplicate: true,
+                    relayed_by_us: true,
+                    rssi_dbm: -91,
+                    snr_quarter_db: 8,
+                },
+                "case: {}",
+                case.name
+            );
+            assert!(!pkt.is_empty(), "case: {}", case.name);
+        }
+        assert_eq!(
+            decode_meshrs_heard(&[]),
+            Err(DecodeError::BadWireType),
+            "case: empty"
+        );
+        let n = encode_meshrs_from_radio(
+            MeshrsFromRadio::Hello {
+                version: MESHRS_VERSION,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_meshrs_from_radio_drop_count(buf.get(..n).unwrap()),
+            Err(DecodeError::BadWireType),
+            "case: hello_as_drop"
+        );
     }
 
     #[test]

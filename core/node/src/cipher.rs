@@ -335,4 +335,38 @@ mod tests {
         accept(&mut Pki);
         accept(&mut NoopCipher);
     }
+
+    #[test]
+    fn channel_cipher_seal_open_round_trip() {
+        let mut cipher = ChannelCipher::psk("LongFast", &[1]).expect("psk");
+        assert_eq!(cipher.hash(), ChannelHash::new(8));
+        let mut payload = PayloadBuf::new();
+        payload.fill_from_slice(b"hello").expect("fill");
+        let h = header();
+        let hash = cipher
+            .seal(KeySlot::Channel(0), &h, None, 0, &mut payload)
+            .expect("seal");
+        assert_eq!(hash, ChannelHash::new(8));
+        assert_ne!(payload.as_slice(), b"hello");
+        let mut sealed = [0u8; PAYLOAD_CAP];
+        let n = payload.len();
+        sealed
+            .get_mut(..n)
+            .expect("sealed")
+            .copy_from_slice(payload.as_slice());
+        let sealed = sealed.get(..n).expect("ct");
+        let mut plain = PayloadBuf::new();
+        let mut valid = |bytes: &[u8]| bytes == b"hello";
+        assert_eq!(
+            cipher.open(&h, sealed, None, &mut plain, &mut valid),
+            Some(KeySlot::Channel(0))
+        );
+        assert_eq!(plain.as_slice(), b"hello");
+        let mut invalid = |_bytes: &[u8]| false;
+        let mut discarded = PayloadBuf::new();
+        assert_eq!(
+            cipher.open(&h, sealed, None, &mut discarded, &mut invalid),
+            None
+        );
+    }
 }

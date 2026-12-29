@@ -307,25 +307,178 @@ mod tests {
     }
 
     #[test]
-    fn stock_and_firehose_filters() {
-        let mut addressed = sample(1);
-        addressed.addressing = Addressing::ToUs;
-        let mut overheard = sample(2);
+    fn addressing_round_trips_all_variants() {
+        struct Case {
+            name: &'static str,
+            n: u8,
+            want: Option<Addressing>,
+        }
+        let cases = [
+            Case {
+                name: "to_us",
+                n: 0,
+                want: Some(Addressing::ToUs),
+            },
+            Case {
+                name: "broadcast",
+                n: 1,
+                want: Some(Addressing::Broadcast),
+            },
+            Case {
+                name: "overheard",
+                n: 2,
+                want: Some(Addressing::Overheard),
+            },
+            Case {
+                name: "opaque",
+                n: 3,
+                want: Some(Addressing::Opaque),
+            },
+            Case {
+                name: "unknown",
+                n: 4,
+                want: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                Addressing::from_u8(case.n),
+                case.want,
+                "case: {}",
+                case.name
+            );
+            if let Some(addr) = case.want {
+                assert_eq!(addr.as_u8(), case.n, "case: {}", case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn heard_slot_rejects_oversize_payload() {
+        let ids = HeardIds {
+            from: 2,
+            to: 0xffff_ffff,
+            id: 1,
+            channel: 8,
+            hop_limit: 3,
+            hop_start: 3,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let meta = RxMeta {
+            duplicate: false,
+            relayed_by_us: false,
+            rssi_dbm: -80,
+            snr_quarter_db: 12,
+        };
+        let too_big = [0u8; HEARD_PAYLOAD_MAX + 1];
+        assert_eq!(
+            HeardSlot::new(Addressing::Broadcast, meta, true, ids, &too_big),
+            None
+        );
+        let max = [0x5au8; HEARD_PAYLOAD_MAX];
+        let slot = HeardSlot::new(Addressing::ToUs, meta, true, ids, &max).expect("max");
+        assert_eq!(
+            slot,
+            HeardSlot::new(Addressing::ToUs, meta, true, ids, &max).expect("max")
+        );
+        assert_eq!(slot.payload(), max.as_slice());
+        assert_eq!(slot.payload().len(), HEARD_PAYLOAD_MAX);
+    }
+
+    #[test]
+    fn fifo_empty_pop_is_none() {
+        let mut q = OfflineFifo::new();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.drops(), 0);
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.take_next(FirehoseMode::ALL, true), None);
+    }
+
+    #[test]
+    fn take_next_drops_non_firehose_when_meshrs() {
+        let mut q = OfflineFifo::new();
+        let mut overheard = sample(1);
         overheard.addressing = Addressing::Overheard;
-        let mut opaque = sample(3);
-        opaque.addressing = Addressing::Opaque;
-        let mut dupe = sample(4);
-        dupe.meta.duplicate = true;
-        assert!(addressed.stock());
-        assert!(!dupe.stock());
-        assert!(!overheard.stock());
-        assert!(!opaque.stock());
-        assert!(addressed.firehose(FirehoseMode::ADDRESSED));
-        assert!(dupe.firehose(FirehoseMode::ADDRESSED));
-        assert!(!overheard.firehose(FirehoseMode::ADDRESSED));
-        assert!(!opaque.firehose(FirehoseMode::ADDRESSED));
-        assert!(opaque.firehose(FirehoseMode::ALL));
-        assert!(overheard.firehose(FirehoseMode::ALL));
+        q.push(overheard);
+        assert_eq!(q.take_next(FirehoseMode::ADDRESSED, true), None);
+        assert!(q.is_empty());
+        assert_eq!(q.drops(), 0);
+    }
+
+    #[test]
+    fn stock_and_firehose_filters() {
+        struct Case {
+            name: &'static str,
+            addressing: Addressing,
+            duplicate: bool,
+            stock: bool,
+            addressed: bool,
+            all: bool,
+        }
+        let cases = [
+            Case {
+                name: "to_us",
+                addressing: Addressing::ToUs,
+                duplicate: false,
+                stock: true,
+                addressed: true,
+                all: true,
+            },
+            Case {
+                name: "broadcast",
+                addressing: Addressing::Broadcast,
+                duplicate: false,
+                stock: true,
+                addressed: true,
+                all: true,
+            },
+            Case {
+                name: "overheard",
+                addressing: Addressing::Overheard,
+                duplicate: false,
+                stock: false,
+                addressed: false,
+                all: true,
+            },
+            Case {
+                name: "opaque",
+                addressing: Addressing::Opaque,
+                duplicate: false,
+                stock: false,
+                addressed: false,
+                all: true,
+            },
+            Case {
+                name: "dupe_to_us",
+                addressing: Addressing::ToUs,
+                duplicate: true,
+                stock: false,
+                addressed: true,
+                all: true,
+            },
+        ];
+        for case in cases {
+            let mut slot = sample(1);
+            slot.addressing = case.addressing;
+            slot.meta.duplicate = case.duplicate;
+            assert_eq!(slot.stock(), case.stock, "case: {}", case.name);
+            assert_eq!(
+                slot.firehose(FirehoseMode::ADDRESSED),
+                case.addressed,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                slot.firehose(FirehoseMode::ALL),
+                case.all,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]

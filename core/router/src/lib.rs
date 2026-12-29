@@ -809,4 +809,225 @@ mod tests {
         );
         assert_eq!(r.queued(), 0);
     }
+
+    fn frame_to(from: u32, to: Destination, id: u32, hop: u8) -> Frame {
+        let header = Header {
+            to,
+            from: node(from),
+            id: PacketId::new(id),
+            hop_limit: Hops::new(hop).expect("hop"),
+            hop_start: Hops::new(hop).expect("start"),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        };
+        Frame::new(&header, b"x").expect("frame")
+    }
+
+    #[test]
+    fn hear_table_ignores_self_no_lora_and_id_zero() {
+        struct Case {
+            name: &'static str,
+            frame: Frame,
+            want: Receipt,
+            queued: usize,
+        }
+        let cases = [
+            Case {
+                name: "from_self",
+                frame: frame_from(1, 4, 3),
+                want: Receipt::Ignored,
+                queued: 0,
+            },
+            Case {
+                name: "no_lora",
+                frame: frame_to(2, Destination::BROADCAST_NO_LORA, 5, 3),
+                want: Receipt::Ignored,
+                queued: 0,
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            assert_eq!(
+                r.hear(
+                    Instant::ZERO,
+                    &case.frame,
+                    Snr::from_db(0),
+                    TxClass::text(),
+                    &mut rng
+                ),
+                case.want,
+                "case: {}",
+                case.name
+            );
+            assert_eq!(r.queued(), case.queued, "case: {}", case.name);
+        }
+        assert_eq!(Router::<DEFAULT_HISTORY>::default().self_num(), node(1));
+        assert_eq!(router().modem(), Modem::LONG_FAST);
+        assert_eq!(Priority::from_u8(64), Priority::DEFAULT);
+    }
+
+    #[test]
+    fn originator_retry_reenqueues_after_cancel() {
+        let mut r = router();
+        let mut rng = Seq(3);
+        let f = frame_from(2, 9, 3);
+        let now = Instant::ZERO;
+        assert_eq!(
+            r.hear(
+                now,
+                &f,
+                Snr::from_db(-5),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        let mut relay = f;
+        let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
+        assert_eq!(
+            r.hear(
+                now,
+                &relay,
+                Snr::from_db(0),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 0);
+        assert_eq!(
+            r.hear(
+                now,
+                &f,
+                Snr::from_db(-5),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.queued(), 1);
+    }
+
+    #[test]
+    fn opaque_seen_and_wrap() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 4, 3);
+        assert!(!r.opaque_seen(2, 4));
+        r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+        assert!(r.opaque_seen(2, 4));
+        r.hear_opaque(
+            Instant::ZERO,
+            &frame_to(1, Destination::BROADCAST, 8, 3),
+            Snr::from_db(0),
+            &mut rng,
+        );
+        r.hear_opaque(
+            Instant::ZERO,
+            &frame_to(3, Destination::BROADCAST_NO_LORA, 8, 3),
+            Snr::from_db(0),
+            &mut rng,
+        );
+        for i in 0..OPAQUE_SEEN {
+            let id = 100 + u32::try_from(i).expect("id");
+            r.hear_opaque(
+                Instant::ZERO,
+                &frame_from(7, id, 3),
+                Snr::from_db(0),
+                &mut rng,
+            );
+        }
+        assert!(!r.opaque_seen(2, 4));
+    }
+
+    #[test]
+    fn history_evicts_oldest_after_capacity() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let first = frame_from(2, 1, 3);
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &first,
+                Snr::from_db(0),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        for i in 2..=DEFAULT_HISTORY + 1 {
+            let f = frame_from(2, u32::try_from(i).expect("id"), 0);
+            assert_eq!(
+                r.hear(
+                    Instant::ZERO,
+                    &f,
+                    Snr::from_db(0),
+                    TxClass::once(Priority::DEFAULT),
+                    &mut rng
+                ),
+                Receipt::Heard,
+                "id {i}"
+            );
+        }
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &first,
+                Snr::from_db(0),
+                TxClass::once(Priority::DEFAULT),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+    }
+
+    #[test]
+    fn transmit_due_before_wake_is_none_then_channel_busy_drops_on_air() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &f,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        assert_eq!(r.transmit_due(Instant::ZERO), None);
+        let due = r.next_wake().expect("wake");
+        assert!(r.transmit_due(due).is_some());
+        r.channel_busy(due, &mut rng);
+        assert_eq!(r.queued(), 0);
+        assert!(r.next_wake().is_none());
+    }
+
+    #[test]
+    fn modem_airtime_and_map_helpers() {
+        assert_eq!(Modem::LONG_FAST.airtime_ms(0), 88);
+        assert_eq!(Modem::LONG_FAST.airtime_ms(16), 132);
+        assert_eq!(map_i32(50, 0, 100, CW_MIN, CW_MAX), 5);
+        assert_eq!(map_i32(0, 0, 0, 3, 8), 3);
+        assert_eq!(pow2_cw(0), 1);
+        assert_eq!(pow2_cw(3), 8);
+        assert_eq!(pow2_cw(-1), 1);
+        assert_eq!(cw_from_util_percent(0), CW_MIN);
+        assert_eq!(cw_from_util_percent(100), CW_MAX);
+        let mut rng = Seq(0);
+        assert_eq!(crate::modem::random_below(&mut rng, 0), 0);
+        let zero_bw = Modem {
+            spreading_factor: 11,
+            bandwidth_hz: 0,
+            coding_rate: 5,
+            preamble_symbols: 8,
+            cad_symbols: 4,
+        };
+        assert_ne!(zero_bw.slot_time_ms(), 0);
+    }
 }

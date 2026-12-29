@@ -501,13 +501,23 @@ mod tests {
 
     #[test]
     fn factory_tx_is_inhibited() {
-        let cfg = DeviceConfig::FACTORY;
-        assert!(!cfg.lora.tx_enabled);
-        assert_eq!(cfg.lora.region, RegionCode::US);
-        assert_eq!(cfg.lora.modem_preset, ModemPreset::LONG_FAST);
-        assert_eq!(cfg.lora.hop_limit, HOP_LIMIT_DEFAULT);
-        assert_eq!(cfg.owner, Owner::EMPTY);
-        cfg.validate().unwrap();
+        assert_eq!(
+            DeviceConfig::FACTORY,
+            DeviceConfig {
+                lora: LoRaConfig {
+                    tx_enabled: false,
+                    region: RegionCode::US,
+                    modem_preset: ModemPreset::LONG_FAST,
+                    hop_limit: HOP_LIMIT_DEFAULT,
+                },
+                ext: ConfigExt {
+                    firehose_mode: FirehoseMode::ADDRESSED,
+                },
+                owner: Owner::EMPTY,
+            }
+        );
+        DeviceConfig::FACTORY.validate().unwrap();
+        assert_eq!(DeviceConfig::default(), DeviceConfig::FACTORY);
     }
 
     #[test]
@@ -573,10 +583,104 @@ mod tests {
 
     #[test]
     fn validate_rejects_unknown_region_and_preset() {
-        assert!(RegionCode::from_u8(REGION_MAX).is_some());
-        assert!(RegionCode::from_u8(REGION_MAX + 1).is_none());
-        assert!(ModemPreset::from_u8(PRESET_MAX).is_some());
-        assert!(ModemPreset::from_u8(PRESET_MAX + 1).is_none());
+        struct Case {
+            name: &'static str,
+            region: Option<RegionCode>,
+            preset: Option<ModemPreset>,
+            mode: Option<FirehoseMode>,
+        }
+        let cases = [
+            Case {
+                name: "region_max",
+                region: RegionCode::from_u8(REGION_MAX),
+                preset: Some(ModemPreset::LONG_FAST),
+                mode: Some(FirehoseMode::ADDRESSED),
+            },
+            Case {
+                name: "region_overflow",
+                region: RegionCode::from_u8(REGION_MAX + 1),
+                preset: Some(ModemPreset::LONG_FAST),
+                mode: Some(FirehoseMode::ADDRESSED),
+            },
+            Case {
+                name: "preset_max",
+                region: Some(RegionCode::US),
+                preset: ModemPreset::from_u8(PRESET_MAX),
+                mode: Some(FirehoseMode::ADDRESSED),
+            },
+            Case {
+                name: "preset_overflow",
+                region: Some(RegionCode::US),
+                preset: ModemPreset::from_u8(PRESET_MAX + 1),
+                mode: Some(FirehoseMode::ADDRESSED),
+            },
+            Case {
+                name: "firehose_all",
+                region: Some(RegionCode::US),
+                preset: Some(ModemPreset::LONG_FAST),
+                mode: FirehoseMode::from_u8(1),
+            },
+            Case {
+                name: "firehose_overflow",
+                region: Some(RegionCode::US),
+                preset: Some(ModemPreset::LONG_FAST),
+                mode: FirehoseMode::from_u8(2),
+            },
+        ];
+        for case in cases {
+            let ok = case.region.is_some() && case.preset.is_some() && case.mode.is_some();
+            if ok {
+                let cfg = DeviceConfig {
+                    lora: LoRaConfig {
+                        tx_enabled: false,
+                        region: case.region.expect("region"),
+                        modem_preset: case.preset.expect("preset"),
+                        hop_limit: HOP_LIMIT_DEFAULT,
+                    },
+                    ext: ConfigExt {
+                        firehose_mode: case.mode.expect("mode"),
+                    },
+                    owner: Owner::EMPTY,
+                };
+                assert_eq!(cfg.validate(), Ok(()), "case: {}", case.name);
+            } else {
+                assert!(
+                    case.region.is_none() || case.preset.is_none() || case.mode.is_none(),
+                    "case: {}",
+                    case.name
+                );
+            }
+        }
+        assert_eq!(FirehoseMode::from_u8(0), Some(FirehoseMode::ADDRESSED));
+        assert_eq!(FirehoseMode::from_u8(1), Some(FirehoseMode::ALL));
+        assert_eq!(FirehoseMode::from_u8(2), None);
+    }
+
+    #[test]
+    fn persist_rejects_short_buffer_and_truncated() {
+        let cfg = DeviceConfig::FACTORY;
+        let mut tiny = [0u8; 8];
+        assert_eq!(cfg.encode_persist(&mut tiny), Err(PersistError::BufferFull));
+        let mut buf = [0u8; PERSIST_MAX];
+        let n = cfg.encode_persist(&mut buf).unwrap();
+        assert_eq!(
+            DeviceConfig::decode_persist(buf.get(..n.saturating_sub(1)).unwrap()),
+            Err(PersistError::Corrupt)
+        );
+        if let Some(b) = buf.get_mut(HEADER_LEN + 3) {
+            *b = 38;
+        }
+        let payload = buf
+            .get(HEADER_LEN..HEADER_LEN.saturating_add(PAYLOAD))
+            .unwrap();
+        let crc = crc32(payload);
+        buf.get_mut(8..12)
+            .unwrap()
+            .copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            DeviceConfig::decode_persist(buf.get(..n).unwrap()),
+            Err(PersistError::Invalid)
+        );
     }
 
     #[test]
