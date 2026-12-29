@@ -14,6 +14,7 @@ pub struct TxSlot {
     pub heard: u8,
     pub is_relay: bool,
     pub never_cancel: bool,
+    pub echo_retry: bool,
     pub snr: Snr,
     pub seq: u16,
     pub on_air: bool,

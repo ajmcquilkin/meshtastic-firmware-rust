@@ -16,7 +16,8 @@ pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, Payloa
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
-    Priority, QueueFull, Receipt, Rng, Snr, TX_QUEUE, TxClass, TxReport,
+    Priority, QueueFull, RELAY_ECHO_SLOTS, RELAY_RETRY_MAX_SLOTS, RELAY_RETRY_MIN_SLOTS,
+    RELAY_RETRY_UTIL_PERCENT, Receipt, Rng, Snr, TX_QUEUE, TxClass, TxReport,
 };
 pub use mesh_wire::{
     ChannelHash, Destination, Frame, HEADER_LEN, Header, Hops, MAX_FRAME, MAX_PAYLOAD, NodeNum,
@@ -224,6 +225,10 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         self.max_hop_limit = hops;
     }
 
+    pub fn set_relay_retry(&mut self, enabled: bool) {
+        self.router.set_relay_retry(enabled);
+    }
+
     pub fn set_owner(&mut self, owner: Owner) {
         self.owner = owner;
     }
@@ -402,6 +407,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
+        self.router.arm_echo_retries(now, &mut self.rng);
         if self.next_nodeinfo.is_some_and(|at| now >= at) {
             let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
         }
@@ -701,6 +707,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     fn flush_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
+        self.router.arm_echo_retries(now, &mut self.rng);
         self.cad.on_tick(now);
         if let Some(leg) = self.cad.take_done() {
             return self.on_tx_report(now, TxReport::lora_only(leg));

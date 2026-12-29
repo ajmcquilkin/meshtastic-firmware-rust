@@ -31,6 +31,16 @@ pub const MIN_HISTORY: usize = 100;
 pub const DEFAULT_HISTORY: usize = 240;
 pub const TX_QUEUE: usize = 16;
 pub const AIRTIME_LIMIT_PERCENT: u8 = 40;
+/// Stock 2.7.26 `ReliableRouter.cpp:18-27` starts retransmission only on originator
+/// `want_ack`. `ReliableRouter.cpp:43-70` implicit-ACK cancel is `p->from == getNodeNum()`
+/// only. Relays do not retry (`FloodingRouter.cpp:139` `perhapsCancelDupe` drops a queued
+/// relay, it does not retransmit after TX). Opt-in missing-echo retry is a named divergence.
+pub const RELAY_ECHO_SLOTS: u8 = 3;
+pub const RELAY_RETRY_MIN_SLOTS: u8 = 4;
+pub const RELAY_RETRY_MAX_SLOTS: u8 = 8;
+pub const RELAY_RETRY_SLOT_SPAN: u32 = (RELAY_RETRY_MAX_SLOTS - RELAY_RETRY_MIN_SLOTS) as u32 + 1;
+/// Stock 2.7.26 `airtime.h:71` `polite_channel_util_percent = 25`.
+pub const RELAY_RETRY_UTIL_PERCENT: u8 = 25;
 
 pub trait Rng {
     fn next_u32(&mut self) -> u32;
@@ -139,6 +149,16 @@ struct AirSample {
     ms: u32,
 }
 
+#[derive(Clone, Copy)]
+struct EchoWait {
+    from: u32,
+    id: u32,
+    frame: Frame,
+    snr: Snr,
+    priority: Priority,
+    echo_by: Instant,
+}
+
 pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     self_num: NodeNum,
     modem: Modem,
@@ -146,6 +166,8 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     queue: TxQueue,
     air: [AirSample; UTIL_BINS],
     air_head: usize,
+    relay_retry: bool,
+    echo: [Option<EchoWait>; TX_QUEUE],
 }
 
 impl<const HISTORY: usize> Router<HISTORY> {
@@ -160,7 +182,17 @@ impl<const HISTORY: usize> Router<HISTORY> {
             queue: TxQueue::new(),
             air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
             air_head: 0,
+            relay_retry: false,
+            echo: [None; TX_QUEUE],
         }
+    }
+
+    pub fn set_relay_retry(&mut self, enabled: bool) {
+        self.relay_retry = enabled;
+    }
+
+    pub fn relay_retry(&self) -> bool {
+        self.relay_retry
     }
 
     pub fn self_num(&self) -> NodeNum {
@@ -270,6 +302,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
             heard: 0,
             is_relay: false,
             never_cancel: true,
+            echo_retry: false,
             snr: Snr::from_db(0),
             seq: 0,
             on_air: false,
@@ -292,10 +325,58 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn transmit_complete(&mut self, now: Instant, count_air: bool, _rng: &mut impl Rng) {
-        if let Some(done) = self.queue.finish_on_air()
-            && count_air
-        {
-            self.record_air(now, done.frame.len());
+        if let Some(done) = self.queue.finish_on_air() {
+            if count_air {
+                self.record_air(now, done.frame.len());
+            }
+            self.schedule_echo(now, &done);
+        }
+    }
+
+    pub fn arm_echo_retries(&mut self, now: Instant, rng: &mut impl Rng) {
+        for i in 0..TX_QUEUE {
+            let due = self
+                .echo
+                .get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|w| now >= w.echo_by);
+            if !due {
+                continue;
+            }
+            let Some(wait) = self.echo.get_mut(i).and_then(Option::take) else {
+                continue;
+            };
+            if self.util_percent(now) >= RELAY_RETRY_UTIL_PERCENT {
+                continue;
+            }
+            if self.queue.contains(wait.from, wait.id) {
+                continue;
+            }
+            let extra = modem::random_below(rng, RELAY_RETRY_SLOT_SPAN);
+            let slots = u32::from(RELAY_RETRY_MIN_SLOTS).saturating_add(extra);
+            let delay = u64::from(slots) * u64::from(self.modem.slot_time_ms());
+            let hop_limit = wait
+                .frame
+                .header()
+                .map(|h| h.hop_limit.as_u8())
+                .unwrap_or(0);
+            let slot = TxSlot {
+                frame: wait.frame,
+                from: wait.from,
+                id: wait.id,
+                hop_limit,
+                priority: wait.priority,
+                cancel_after: 1,
+                heard: 0,
+                is_relay: true,
+                never_cancel: false,
+                echo_retry: true,
+                snr: wait.snr,
+                seq: 0,
+                on_air: false,
+                tx_after: now.saturating_add_millis(delay),
+            };
+            let _ = self.queue.push(slot);
         }
     }
 
@@ -348,10 +429,16 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
-        if self.queue.on_air() || self.queue.is_empty() {
-            return None;
+        let queue_wake = if self.queue.on_air() || self.queue.is_empty() {
+            None
+        } else {
+            self.queue.best_waiting().map(|s| s.tx_after)
+        };
+        let echo_wake = self.echo.iter().flatten().map(|w| w.echo_by).min();
+        match (queue_wake, echo_wake) {
+            (None, w) | (w, None) => w,
+            (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
         }
-        self.queue.best_waiting().map(|s| s.tx_after)
     }
 
     pub fn queued(&self) -> usize {
@@ -406,6 +493,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
         } else if !originator_retry && !we_were {
             let _ = self.queue.note_dupe(from, pid);
         }
+        self.cancel_echo(from, pid, header.relay_node);
     }
 
     fn we_were_next_hop(&self, stored: u8) -> bool {
@@ -467,12 +555,48 @@ impl<const HISTORY: usize> Router<HISTORY> {
             heard: 0,
             is_relay: true,
             never_cancel: false,
+            echo_retry: false,
             snr,
             seq: 0,
             on_air: false,
             tx_after: now.saturating_add_millis(delay),
         };
         let _ = self.queue.push(slot);
+    }
+
+    fn schedule_echo(&mut self, now: Instant, done: &TxSlot) {
+        if !self.relay_retry || !done.is_relay || done.echo_retry || done.hop_limit == 0 {
+            return;
+        }
+        let Ok(header) = done.frame.header() else {
+            return;
+        };
+        if header.next_hop.is_some() {
+            return;
+        }
+        let Some(slot) = self.echo.iter_mut().find(|s| s.is_none()) else {
+            return;
+        };
+        let slot_ms = u64::from(self.modem.slot_time_ms());
+        *slot = Some(EchoWait {
+            from: done.from,
+            id: done.id,
+            frame: done.frame,
+            snr: done.snr,
+            priority: done.priority,
+            echo_by: now.saturating_add_millis(u64::from(RELAY_ECHO_SLOTS).saturating_mul(slot_ms)),
+        });
+    }
+
+    fn cancel_echo(&mut self, from: u32, id: u32, relay: Option<RelayByte>) {
+        if relay == Some(self.self_num.relay_byte()) {
+            return;
+        }
+        for slot in self.echo.iter_mut() {
+            if slot.as_ref().is_some_and(|w| w.from == from && w.id == id) {
+                *slot = None;
+            }
+        }
     }
 
     fn should_relay(&self, next_hop: Option<RelayByte>) -> bool {
@@ -1535,5 +1659,178 @@ mod tests {
             r.air_used_ms(later),
             u64::from(r.modem.airtime_ms(newer.len()))
         );
+    }
+
+    #[test]
+    fn relay_retry_on_missing_echo_table() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct EchoRetryGot {
+            flag: bool,
+            tx_hop: u8,
+            queued_after_done: usize,
+            echo_wake_ms: Option<u64>,
+            queued_after_window: usize,
+            retry_wake_ms: Option<u64>,
+            queued_after_retry_tx: usize,
+            wake_after_retry_tx_ms: Option<u64>,
+        }
+
+        struct Case {
+            name: &'static str,
+            retry: bool,
+            incoming_hop: u8,
+            hear_echo: bool,
+            air_len: Option<usize>,
+            want: EchoRetryGot,
+        }
+
+        let slot = u64::from(Modem::LONG_FAST.slot_time_ms());
+        let due_ms = 748;
+        let echo_ms = due_ms + u64::from(RELAY_ECHO_SLOTS) * slot;
+        let retry_ms = echo_ms + 6 * slot;
+        let skip = EchoRetryGot {
+            flag: true,
+            tx_hop: 2,
+            queued_after_done: 0,
+            echo_wake_ms: Some(echo_ms),
+            queued_after_window: 0,
+            retry_wake_ms: None,
+            queued_after_retry_tx: 0,
+            wake_after_retry_tx_ms: None,
+        };
+        let cases = [
+            Case {
+                name: "flag_off_stock_unchanged",
+                retry: false,
+                incoming_hop: 3,
+                hear_echo: false,
+                air_len: None,
+                want: EchoRetryGot {
+                    flag: false,
+                    tx_hop: 2,
+                    queued_after_done: 0,
+                    echo_wake_ms: None,
+                    queued_after_window: 0,
+                    retry_wake_ms: None,
+                    queued_after_retry_tx: 0,
+                    wake_after_retry_tx_ms: None,
+                },
+            },
+            Case {
+                name: "echo_heard_cancels_retry",
+                retry: true,
+                incoming_hop: 3,
+                hear_echo: true,
+                air_len: None,
+                want: skip,
+            },
+            Case {
+                name: "no_echo_single_retry_4_to_8_slots",
+                retry: true,
+                incoming_hop: 3,
+                hear_echo: false,
+                air_len: None,
+                want: EchoRetryGot {
+                    flag: true,
+                    tx_hop: 2,
+                    queued_after_done: 0,
+                    echo_wake_ms: Some(echo_ms),
+                    queued_after_window: 1,
+                    retry_wake_ms: Some(retry_ms),
+                    queued_after_retry_tx: 0,
+                    wake_after_retry_tx_ms: None,
+                },
+            },
+            Case {
+                name: "hop_limit_exhausted_skips_retry",
+                retry: true,
+                incoming_hop: 1,
+                hear_echo: false,
+                air_len: None,
+                want: EchoRetryGot {
+                    flag: true,
+                    tx_hop: 0,
+                    queued_after_done: 0,
+                    echo_wake_ms: None,
+                    queued_after_window: 0,
+                    retry_wake_ms: None,
+                    queued_after_retry_tx: 0,
+                    wake_after_retry_tx_ms: None,
+                },
+            },
+            Case {
+                name: "channel_util_at_least_25_skips_retry",
+                retry: true,
+                incoming_hop: 3,
+                hear_echo: false,
+                air_len: Some(10_000),
+                want: skip,
+            },
+        ];
+
+        for case in cases {
+            let mut r = router();
+            r.set_relay_retry(case.retry);
+            let mut rng = Seq(1);
+            let f = frame_from(2, 7, case.incoming_hop);
+            assert_eq!(
+                r.hear(
+                    Instant::ZERO,
+                    &f,
+                    Snr::from_db(-10),
+                    TxClass::text(),
+                    &mut rng
+                ),
+                Receipt::Heard,
+                "{}",
+                case.name
+            );
+            let due = r.next_wake().expect("due");
+            let tx_hop = r
+                .transmit_due(due)
+                .and_then(|tx| tx.header().ok())
+                .map(|h| h.hop_limit.as_u8())
+                .unwrap_or(0);
+            r.transmit_done(due, &mut rng);
+            if let Some(len) = case.air_len {
+                r.channel_was_used(due, len, &mut rng);
+            }
+            let queued_after_done = r.queued();
+            let echo_wake_ms = r.next_wake().map(Instant::as_millis);
+            if case.hear_echo {
+                let neighbor_hop = tx_hop.saturating_sub(1);
+                let neighbor = frame_hops(
+                    2,
+                    7,
+                    neighbor_hop,
+                    case.incoming_hop,
+                    RelayByte::from_wire(0x33),
+                );
+                let _ = r.hear(due, &neighbor, Snr::from_db(0), TxClass::text(), &mut rng);
+            }
+            let window = due.saturating_add_millis(u64::from(RELAY_ECHO_SLOTS) * slot);
+            r.arm_echo_retries(window, &mut rng);
+            let queued_after_window = r.queued();
+            let retry_wake_ms = r.next_wake().map(Instant::as_millis);
+            let (queued_after_retry_tx, wake_after_retry_tx_ms) = if queued_after_window == 0 {
+                (0, None)
+            } else {
+                let retry_at = r.next_wake().expect("retry");
+                assert!(r.transmit_due(retry_at).is_some(), "{}", case.name);
+                r.transmit_done(retry_at, &mut rng);
+                (r.queued(), r.next_wake().map(Instant::as_millis))
+            };
+            let actual = EchoRetryGot {
+                flag: r.relay_retry(),
+                tx_hop,
+                queued_after_done,
+                echo_wake_ms,
+                queued_after_window,
+                retry_wake_ms,
+                queued_after_retry_tx,
+                wake_after_retry_tx_ms,
+            };
+            assert_eq!(actual, case.want, "case: {}", case.name);
+        }
     }
 }
