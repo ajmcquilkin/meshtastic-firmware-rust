@@ -5,6 +5,7 @@
 
 mod cipher;
 mod store;
+mod table;
 
 use mesh_data::{
     Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
@@ -24,6 +25,7 @@ pub use mesh_wire::{
     PacketId, RelayByte, WireError,
 };
 pub use store::{NodeRecord, NodeStore, RamNodeStore};
+pub use table::NodeTable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signal {
