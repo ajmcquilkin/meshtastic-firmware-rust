@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::{Data, PortNum};
 use mesh_node::{Header, Instant, NodeNum};
-use mesh_wire::Frame;
+use mesh_wire::{Frame, PacketId};
+
+use crate::radio::DropReason;
 
 #[derive(Clone, Debug)]
 pub struct LoggedDelivery {
@@ -17,6 +19,14 @@ pub struct LoggedTx {
     pub sender: NodeNum,
     pub header: Header,
     pub airtime_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoggedDrop {
+    pub sender: NodeNum,
+    pub peer: NodeNum,
+    pub packet_id: Option<PacketId>,
+    pub reason: DropReason,
 }
 
 pub fn decode_text(plaintext: &[u8]) -> Option<&[u8]> {

@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use mesh_data::decode_routing;
+use mesh_sim::{
+    ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, Outgoing,
+    PacketId, PortNum, RoutingError, ScaleSpec, geometric_topology, hop_distances,
+    receive_hop_budget,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FloodCheck {
+    dups: u64,
+    tx_max: u64,
+    all_tx_max: u64,
+    truncated: bool,
+    hop_increased: bool,
+    beyond_hop: usize,
+    hop_ball: usize,
+    hop_accounted: usize,
+    lossless_loss_misses: usize,
+    partition: usize,
+    component: usize,
+    drained: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HopSplit {
+    hop_ball: usize,
+    hop_delivered: usize,
+    miss_range: usize,
+    miss_coll: usize,
+    miss_loss: usize,
+    beyond: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckEnd {
+    Ack,
+    MaxRetransmit,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DmCheck {
+    outcome: AckEnd,
+    origin_txs: usize,
+    drained: bool,
+}
+
+const FAST: &[(&str, usize, u32, u8, u64)] = &[
+    ("n8_s1_lossless", 8, 1, 0, 0),
+    ("n8_s1_loss10", 8, 1, 10, 25),
+    ("n8_s7_lossless", 8, 7, 0, 0),
+    ("n8_s7_loss10", 8, 7, 10, 25),
+    ("n8_s99_lossless", 8, 99, 0, 0),
+    ("n8_s99_loss10", 8, 99, 10, 25),
+];
+
+const LARGE: &[usize] = &[25, 50, 100, 200];
+const SEEDS: &[u32] = &[1, 7, 99];
+const IMPAIRMENTS: &[(u8, u64)] = &[(0, 0), (10, 25)];
+
+fn spec_for(n: usize, seed: u32, loss: u8, delay: u64) -> ScaleSpec {
+    ScaleSpec::mesh(n, seed).with_loss_delay(loss, delay)
+}
+
+fn hop_ball_of(spec: ScaleSpec) -> usize {
+    let graph = GeomGraph::generate(spec.geom);
+    let dist = hop_distances(&graph.adjacency(), spec.source);
+    let hops = receive_hop_budget(spec.hop_limit);
+    dist.iter()
+        .enumerate()
+        .filter(|(i, d)| *i != spec.source && matches!(d, Some(x) if *x >= 1 && *x <= hops))
+        .count()
+}
+
+fn first_hop_ball(spec: ScaleSpec) -> Option<usize> {
+    let graph = GeomGraph::generate(spec.geom);
+    let dist = hop_distances(&graph.adjacency(), spec.source);
+    let hops = receive_hop_budget(spec.hop_limit);
+    dist.iter().enumerate().find_map(|(i, d)| {
+        if i == spec.source {
+            return None;
+        }
+        match d {
+            Some(x) if *x >= 1 && *x <= hops => Some(i),
+            _ => None,
+        }
+    })
+}
+
+fn max_tx_per_node_packet(sim: &mesh_sim::Sim) -> u64 {
+    let mut counts: Vec<((u32, u32), u64)> = Vec::new();
+    for t in &sim.txs {
+        let key = (t.sender.get(), PacketId::to_wire(t.header.id));
+        match counts.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n = n.saturating_add(1),
+            None => counts.push((key, 1)),
+        }
+    }
+    counts.iter().map(|(_, n)| *n).max().unwrap_or(0)
+}
+
+fn run_flood(spec: ScaleSpec) -> (mesh_sim::Sim, PacketId, Metrics) {
+    let mut sim = geometric_topology(spec.geom);
+    sim.set_event_cap(spec.event_cap);
+    let flood_id = sim
+        .send_text(
+            spec.source,
+            Instant::ZERO,
+            Destination::BROADCAST,
+            spec.hop_limit,
+            b"flood",
+        )
+        .unwrap_or(PacketId::ONE);
+    sim.run_until(Instant::from_millis(spec.until_ms));
+    let metrics = Metrics::collect(&sim, spec.geom, spec.source, spec.hop_limit, flood_id);
+    (sim, flood_id, metrics)
+}
+
+fn flood_pair(spec: ScaleSpec) -> (FloodCheck, FloodCheck) {
+    let want_ball = hop_ball_of(spec);
+    let until = Instant::from_millis(spec.until_ms);
+    let (sim, _, m) = run_flood(spec);
+    let actual = FloodCheck {
+        dups: m.duplicate_deliveries,
+        tx_max: m.flood_tx_max(),
+        all_tx_max: max_tx_per_node_packet(&sim),
+        truncated: m.truncated,
+        hop_increased: sim.hop_limit_increased(),
+        beyond_hop: m.beyond_hop_delivered,
+        hop_ball: m.hop_ball,
+        hop_accounted: m
+            .hop_ball_delivered
+            .saturating_add(m.miss_collision)
+            .saturating_add(m.miss_loss),
+        lossless_loss_misses: if spec.geom.loss_percent == 0 {
+            m.miss_loss
+        } else {
+            0
+        },
+        partition: m
+            .hop_ball
+            .saturating_add(m.miss_out_of_range)
+            .saturating_add(1),
+        component: m.component,
+        drained: sim.queues_drained(until),
+    };
+    let expected = FloodCheck {
+        dups: 0,
+        tx_max: 1,
+        all_tx_max: 1,
+        truncated: false,
+        hop_increased: false,
+        beyond_hop: 0,
+        hop_ball: want_ball,
+        hop_accounted: want_ball,
+        lossless_loss_misses: 0,
+        partition: m.component,
+        component: m.component,
+        drained: true,
+    };
+    (actual, expected)
+}
+
+fn hop_split(spec: ScaleSpec) -> HopSplit {
+    let (_, _, m) = run_flood(spec);
+    HopSplit {
+        hop_ball: m.hop_ball,
+        hop_delivered: m.hop_ball_delivered,
+        miss_range: m.miss_out_of_range,
+        miss_coll: m.miss_collision,
+        miss_loss: m.miss_loss,
+        beyond: m.beyond_hop_delivered,
+    }
+}
+
+fn dm_fail() -> (DmCheck, DmCheck) {
+    (
+        DmCheck {
+            outcome: AckEnd::Other,
+            origin_txs: 0,
+            drained: false,
+        },
+        DmCheck {
+            outcome: AckEnd::Ack,
+            origin_txs: 1,
+            drained: true,
+        },
+    )
+}
+
+fn dm_pair(spec: ScaleSpec) -> (DmCheck, DmCheck) {
+    let Some(dest) = first_hop_ball(spec) else {
+        return dm_fail();
+    };
+    let mut sim = geometric_topology(spec.geom);
+    sim.set_event_cap(spec.event_cap);
+    let Some(dest_num) = sim.node(dest).map(|n| n.num()) else {
+        return dm_fail();
+    };
+    let msg = Outgoing {
+        dest: Destination::from(dest_num),
+        hop_limit: spec.hop_limit,
+        want_ack: true,
+        channel: 0,
+        id: None,
+        data: Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"dm",
+            bitfield: Some(2),
+            ..Data::default()
+        },
+    };
+    let until = Instant::from_millis(spec.until_ms);
+    let Ok(id) = sim.send(spec.source, Instant::ZERO, &msg) else {
+        return dm_fail();
+    };
+    sim.run_until(until);
+    let Some(origin) = sim.node(spec.source).map(|n| n.num()) else {
+        return dm_fail();
+    };
+    let origin_txs = sim.flood_txs(id).filter(|t| t.sender == origin).count();
+    let routing = sim.deliveries.iter().find_map(|d| {
+        if d.node != origin {
+            return None;
+        }
+        let data = Data::decode(&d.plaintext).ok()?;
+        if data.portnum != PortNum::ROUTING_APP || data.request_id != id.get() {
+            return None;
+        }
+        decode_routing(data.payload).ok()
+    });
+    let actual = DmCheck {
+        outcome: match routing {
+            Some(RoutingError::None) => AckEnd::Ack,
+            Some(RoutingError::MaxRetransmit) => AckEnd::MaxRetransmit,
+            _ => AckEnd::Other,
+        },
+        origin_txs,
+        drained: sim.queues_drained(until),
+    };
+    let expected = DmCheck {
+        outcome: match actual.outcome {
+            AckEnd::Ack | AckEnd::MaxRetransmit => actual.outcome,
+            AckEnd::Other => AckEnd::Ack,
+        },
+        origin_txs: actual
+            .origin_txs
+            .clamp(1, usize::from(ACK_RETRIES).saturating_add(1)),
+        drained: true,
+    };
+    (actual, expected)
+}
+
+#[test]
+fn mesh8_hop_split_table() {
+    let full = HopSplit {
+        hop_ball: 7,
+        hop_delivered: 7,
+        miss_range: 0,
+        miss_coll: 0,
+        miss_loss: 0,
+        beyond: 0,
+    };
+    for &(name, n, seed, loss, delay) in FAST {
+        assert_eq!(hop_split(spec_for(n, seed, loss, delay)), full, "{name}");
+    }
+}
+
+#[test]
+fn always_connected_pair_hop_split() {
+    let spec = ScaleSpec {
+        geom: GeomSpec {
+            n: 2,
+            seed: 1,
+            field: 100,
+            radius: 200,
+            loss_percent: 0,
+            delay_ms: 0,
+        },
+        source: 0,
+        hop_limit: Hops::DEFAULT,
+        until_ms: 5_000,
+        event_cap: 50_000,
+    };
+    assert_eq!(
+        hop_split(spec),
+        HopSplit {
+            hop_ball: 1,
+            hop_delivered: 1,
+            miss_range: 0,
+            miss_coll: 0,
+            miss_loss: 0,
+            beyond: 0,
+        }
+    );
+}
+
+#[test]
+fn flood_invariants_fast_table() {
+    for &(name, n, seed, loss, delay) in FAST {
+        let (actual, expected) = flood_pair(spec_for(n, seed, loss, delay));
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn dm_want_ack_fast_table() {
+    for &(name, n, seed, loss, delay) in FAST {
+        let (actual, expected) = dm_pair(spec_for(n, seed, loss, delay));
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "large-N invariant matrix; run cargo test -p mesh-sim -- --ignored"]
+fn flood_and_dm_invariants_large_table() {
+    for &n in LARGE {
+        for &seed in SEEDS {
+            for &(loss, delay) in IMPAIRMENTS {
+                let spec = spec_for(n, seed, loss, delay);
+                let (flood, flood_want) = flood_pair(spec);
+                assert_eq!(flood, flood_want, "flood n={n} seed={seed} loss={loss}");
+                let (dm, dm_want) = dm_pair(spec);
+                assert_eq!(dm, dm_want, "dm n={n} seed={seed} loss={loss}");
+            }
+        }
+    }
+}
