@@ -27,8 +27,9 @@ use embassy_nrf::spim::{self, Spim};
 use embassy_nrf::wdt::{self, HaltConfig, SleepConfig, Watchdog};
 use embassy_nrf::{bind_interrupts, peripherals};
 use embassy_time::{Duration, Timer};
+use mesh_data::RadioPlan;
 use mesh_node::{ChannelCipher, Node};
-use mesh_router::{Modem, Rng as MeshRng};
+use mesh_router::Rng as MeshRng;
 use mesh_shell_shared::{MuxRadio, run};
 use panic_reset as _;
 use static_cell::StaticCell;
@@ -142,19 +143,22 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    let cipher = match ChannelCipher::psk("LongFast", &[1]) {
+    let plan = RadioPlan::from_config(&cfg);
+    let cipher = match ChannelCipher::psk(plan.channel_name(), plan.channel_psk()) {
         Ok(c) => c,
         Err(_) => loop {
             Timer::after(Duration::from_secs(1)).await;
         },
     };
-    let mut node: Node<ChannelCipher, BoardStore, HwRng> = Node::new(
-        self_num,
-        Modem::LONG_FAST,
-        cipher,
-        BoardStore::new(),
-        hw_rng,
-    );
+    let modem = mesh_router::Modem {
+        spreading_factor: plan.spreading_factor,
+        bandwidth_hz: plan.bandwidth_hz,
+        coding_rate: plan.coding_rate,
+        preamble_symbols: 8,
+        cad_symbols: 4,
+    };
+    let mut node: Node<ChannelCipher, BoardStore, HwRng> =
+        Node::new(self_num, modem, cipher, BoardStore::new(), hw_rng);
     let lora_spi = Spim::new(
         p.TWISPI1,
         Irqs,
@@ -165,7 +169,7 @@ async fn main(spawner: Spawner) {
     );
     let mut lora_radio =
         lora::Sx1262Radio::new(lora_spi, p.P1_10, p.P1_06, p.P1_14, p.P1_15, p.P1_05);
-    if lora_radio.init().await.is_err() {
+    if lora_radio.init(&plan).await.is_err() {
         logbuf::log(b"sx1262 init fail");
     }
     if persist::tx_enabled() {

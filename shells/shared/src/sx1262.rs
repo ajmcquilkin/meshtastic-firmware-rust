@@ -2,6 +2,7 @@
 
 //! SX1262 opcode encoding for Meshtastic LongFast. No I/O.
 
+use mesh_data::RadioPlan;
 use mesh_node::{Signal, Snr};
 
 pub const US_LONGFAST_HZ: u32 = 906_875_000;
@@ -138,6 +139,15 @@ pub const fn modulation_params() -> [u8; 4] {
     [SF, BW_250, CR_4_5, LDRO_OFF]
 }
 
+pub fn modulation_params_for(plan: &RadioPlan) -> [u8; 4] {
+    [
+        plan.spreading_factor,
+        plan.sx1262_bw(),
+        plan.sx1262_cr(),
+        plan.ldro(),
+    ]
+}
+
 pub const fn packet_params(payload_len: u8) -> [u8; 6] {
     let pre = PREAMBLE_SYMBOLS.to_be_bytes();
     match pre {
@@ -242,9 +252,10 @@ pub const fn cmd_set_tx() -> Cmd {
     }
 }
 
-pub fn init_cmds() -> [Cmd; INIT_CMDS] {
-    let freq = rf_freq_bytes(US_LONGFAST_HZ);
+pub fn init_cmds(plan: &RadioPlan) -> [Cmd; INIT_CMDS] {
+    let freq = rf_freq_bytes(plan.freq_hz);
     let sync = sx126x_sync_word(MESH_SYNC);
+    let cal = plan.cal_image();
     [
         Cmd::one(OP_SET_STANDBY, STDBY_RC),
         match TCXO_DELAY {
@@ -259,13 +270,13 @@ pub fn init_cmds() -> [Cmd; INIT_CMDS] {
         Cmd::one(OP_CALIBRATE, 0x7F),
         Cmd::one(OP_SET_PACKET_TYPE, PACKET_TYPE_LORA),
         cmd_bytes4(OP_SET_RF_FREQUENCY, freq),
-        match CAL_IMAGE_900 {
+        match cal {
             [a, b] => Cmd::two(OP_CALIBRATE_IMAGE, a, b),
         },
         cmd_bytes4(OP_SET_PA_CONFIG, PA_SX1262),
         Cmd::two(OP_SET_TX_PARAMS, TX_POWER_DBM, RAMP_200_US),
         Cmd::two(OP_SET_BUFFER_BASE, 0, 0),
-        cmd_bytes4(OP_SET_MODULATION, modulation_params()),
+        cmd_bytes4(OP_SET_MODULATION, modulation_params_for(plan)),
         cmd_bytes6(OP_SET_PACKET, packet_params(0)),
         match sync {
             [hi, lo] => write_reg2(REG_SYNC_WORD, hi, lo),
@@ -436,7 +447,8 @@ mod tests {
         }
 
         fn apply_init(&mut self) {
-            for cmd in init_cmds() {
+            let plan = RadioPlan::from_config(&mesh_data::DeviceConfig::FACTORY);
+            for cmd in init_cmds(&plan) {
                 self.exec(cmd.opcode, cmd.args());
             }
         }
@@ -505,7 +517,8 @@ mod tests {
         assert_eq!(chip.tcxo, TCXO_1V8);
         assert!(chip.dcdc);
         assert_eq!(chip.mode, ChipMode::Standby);
-        let cmds = init_cmds();
+        let plan = RadioPlan::from_config(&mesh_data::DeviceConfig::FACTORY);
+        let cmds = init_cmds(&plan);
         assert_eq!(cmds.len(), INIT_CMDS);
         assert_eq!(cmds.first().map(|c| c.opcode), Some(OP_SET_STANDBY));
     }
@@ -541,5 +554,65 @@ mod tests {
         assert_eq!(chip.tx.get(..4), Some(frame.as_slice()));
         assert_eq!(chip.mode, ChipMode::Tx);
         assert!(tx_ok(chip.irq));
+    }
+
+    #[test]
+    fn set_config_patch_drives_sx1262_setup() {
+        use mesh_data::{DeviceConfig, LoRaConfig, LoRaPatch, ModemPreset, RegionCode};
+
+        let live = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: false,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+                ..LoRaConfig::FACTORY
+            },
+            ..DeviceConfig::FACTORY
+        };
+        let patch = LoRaPatch {
+            tx_enabled: Some(true),
+            region: Some(RegionCode::EU_868),
+            modem_preset: Some(ModemPreset::SHORT_FAST),
+            ..LoRaPatch::EMPTY
+        };
+        let cfg = DeviceConfig {
+            lora: patch.merge(live.lora),
+            ..live
+        };
+        let plan = RadioPlan::from_config(&cfg);
+        assert!(plan.tx_enabled);
+        assert_eq!(plan.freq_hz, 869_525_000);
+        assert_eq!(plan.spreading_factor, 7);
+        assert_eq!(plan.bandwidth_hz, 250_000);
+        assert_eq!(plan.coding_rate, 5);
+        assert_eq!(plan.channel_psk(), &[1]);
+
+        let mut chip = ChipModel::default();
+        for cmd in init_cmds(&plan) {
+            chip.exec(cmd.opcode, cmd.args());
+        }
+        assert_eq!(chip.freq_word, rf_freq_word(869_525_000));
+        assert_eq!(chip.sf, 7);
+        assert_eq!(chip.bw, BW_250);
+        assert_eq!(chip.cr, CR_4_5);
+        assert_eq!(chip.sync, 0x24B4);
+
+        let partial = LoRaPatch {
+            tx_enabled: Some(true),
+            ..LoRaPatch::EMPTY
+        };
+        let kept = DeviceConfig {
+            lora: partial.merge(live.lora),
+            ..live
+        };
+        let us = RadioPlan::from_config(&kept);
+        let mut chip = ChipModel::default();
+        for cmd in init_cmds(&us) {
+            chip.exec(cmd.opcode, cmd.args());
+        }
+        assert_eq!(chip.freq_word, 0x38AE_0000);
+        assert_eq!(chip.sf, 11);
+        assert_eq!(chip.bw, BW_250);
+        assert_eq!(chip.cr, CR_4_5);
     }
 }
