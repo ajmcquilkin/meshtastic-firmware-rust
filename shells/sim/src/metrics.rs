@@ -223,6 +223,13 @@ impl Metrics {
         }
     }
 
+    pub fn hop_permille(&self) -> u32 {
+        ratio_permille(
+            u64::from(self.hop_delivery_numer),
+            u64::from(self.hop_delivery_denom),
+        )
+    }
+
     pub fn flood_tx_min(&self) -> u64 {
         self.flood_tx_per_node.iter().copied().min().unwrap_or(0)
     }
@@ -294,6 +301,13 @@ impl Metrics {
     }
 }
 
+pub fn ratio_permille(numer: u64, denom: u64) -> u32 {
+    if denom == 0 {
+        return 0;
+    }
+    u32::try_from(numer.saturating_mul(1000) / denom).unwrap_or(u32::MAX)
+}
+
 pub fn percentile(sorted: &[u64], p: u8) -> Option<u64> {
     let len = sorted.len();
     if len == 0 {
@@ -347,6 +361,56 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ratio_permille_table() {
+        struct Case {
+            name: &'static str,
+            numer: u64,
+            denom: u64,
+            want: u32,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                numer: 0,
+                denom: 0,
+                want: 0,
+            },
+            Case {
+                name: "full",
+                numer: 21,
+                denom: 21,
+                want: 1000,
+            },
+            Case {
+                name: "ninety",
+                numer: 9,
+                denom: 10,
+                want: 900,
+            },
+            Case {
+                name: "half",
+                numer: 1,
+                denom: 2,
+                want: 500,
+            },
+            Case {
+                name: "zero",
+                numer: 0,
+                denom: 8,
+                want: 0,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                ratio_permille(case.numer, case.denom),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
 
     #[test]
     fn percentile_table() {
