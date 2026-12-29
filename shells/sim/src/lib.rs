@@ -9,7 +9,6 @@ mod node_store;
 mod radio;
 mod rng;
 mod scale;
-mod slotted;
 mod sweep;
 mod topology;
 
@@ -33,10 +32,6 @@ pub use node_store::{STORE, SimStore};
 pub use radio::{DropReason, Link};
 pub use rng::XorShift32;
 pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
-pub use slotted::{
-    GPS_PPS_ERROR_US, NTP_ERROR_US, NodeClock, SlottedTxSpec, mix_permille, next_slot_ms,
-    slot_time_ms,
-};
 pub use sweep::{
     AggMetrics, BREAK_SEEDS_CI, BREAK_SEEDS_FULL, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS,
     COMPARE_SIZES, CompareFp, CurvePoint, DeltaStats, GuardFail, HOP_UPGRADE_SLACK, Invariant,
@@ -59,12 +54,9 @@ const EVENT_CAP: u64 = 50_000;
 type SimNode = Node<ChannelCipher, SimStore, XorShift32, battery::SimBattery>;
 
 pub struct Sim {
-    seed: u32,
     nodes: Vec<SimNode>,
     radio: Medium,
     clock: EventClock,
-    clocks: Vec<NodeClock>,
-    slotted: SlottedTxSpec,
     pub deliveries: Vec<LoggedDelivery>,
     pub heard: Vec<HeardSlot>,
     pub txs: Vec<LoggedTx>,
@@ -77,12 +69,9 @@ pub struct Sim {
 impl Sim {
     pub fn new(seed: u32) -> Self {
         Self {
-            seed,
             nodes: Vec::new(),
             radio: Medium::new(seed),
             clock: EventClock::new(),
-            clocks: Vec::new(),
-            slotted: SlottedTxSpec::OFF,
             deliveries: Vec::new(),
             heard: Vec::new(),
             txs: Vec::new(),
@@ -143,30 +132,7 @@ impl Sim {
         let idx = self.nodes.len();
         self.nodes.push(node);
         self.radio.add_node();
-        self.clocks.push(self.slotted.clock_for(idx, self.seed));
         Ok(idx)
-    }
-
-    pub fn set_slotted(&mut self, spec: SlottedTxSpec) {
-        self.slotted = spec;
-        self.clocks.clear();
-        for i in 0..self.nodes.len() {
-            self.clocks.push(spec.clock_for(i, self.seed));
-        }
-    }
-
-    pub fn set_node_clock(&mut self, i: usize, clock: NodeClock) {
-        if let Some(slot) = self.clocks.get_mut(i) {
-            *slot = clock;
-        }
-    }
-
-    pub fn node_clock(&self, i: usize) -> NodeClock {
-        self.clocks.get(i).copied().unwrap_or(NodeClock::Unslotted)
-    }
-
-    pub fn slotted(&self) -> SlottedTxSpec {
-        self.slotted
     }
 
     pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
@@ -276,9 +242,8 @@ impl Sim {
                     match wake {
                         None => {}
                         Some(w) => {
-                            let at = self.slot_gate(i, w);
-                            if at > ev.at {
-                                self.clock.push(at, Kind::Wake(i));
+                            if w > ev.at {
+                                self.clock.push(w, Kind::Wake(i));
                             } else {
                                 self.apply(i, ev.at, Event::Tick);
                             }
@@ -293,16 +258,6 @@ impl Sim {
                     );
                     self.spread(sender, ev.at, &bytes);
                     self.radio.prune(ev.at);
-                }
-                Kind::HeldTx {
-                    sender,
-                    bytes,
-                    air,
-                    header,
-                    sender_num,
-                } => {
-                    self.begin_held_tx(sender, ev.at, bytes, air, header, sender_num);
-                    self.schedule_wake(sender, ev.at);
                 }
                 Kind::Rx { node, bytes, snr } => self.apply(
                     node,
@@ -459,21 +414,17 @@ impl Sim {
                 header,
                 sender,
             } => {
-                let start = self.slot_gate(i, now);
-                if start > now {
-                    self.clock.push(
-                        start,
-                        Kind::HeldTx {
-                            sender: i,
-                            bytes,
-                            air,
-                            header,
-                            sender_num: sender,
-                        },
-                    );
-                } else {
-                    self.begin_held_tx(i, now, bytes, air, header, sender);
+                if let Some(header) = header {
+                    self.txs.push(LoggedTx {
+                        at: now,
+                        sender,
+                        header,
+                        airtime_ms: air,
+                    });
                 }
+                let done_at = now.saturating_add_millis(u64::from(air));
+                self.radio.begin_tx(i, now, done_at);
+                self.clock.push(done_at, Kind::TxDone { sender: i, bytes });
             }
             Pending::Deliver {
                 header,
@@ -498,46 +449,8 @@ impl Sim {
         };
         if let Some(w) = node.next_wake() {
             let at = if w < now { now } else { w };
-            self.clock.push(self.slot_gate(i, at), Kind::Wake(i));
+            self.clock.push(at, Kind::Wake(i));
         }
-    }
-
-    fn slot_gate(&self, i: usize, at: Instant) -> Instant {
-        match self.clocks.get(i) {
-            Some(NodeClock::Slotted { error_us }) => {
-                Instant::from_millis(next_slot_ms(at.as_millis(), *error_us, self.slot_ms()))
-            }
-            Some(NodeClock::Unslotted) | None => at,
-        }
-    }
-
-    fn slot_ms(&self) -> u32 {
-        self.nodes
-            .first()
-            .map(|n| n.modem().slot_time_ms())
-            .unwrap_or_else(slot_time_ms)
-    }
-
-    fn begin_held_tx(
-        &mut self,
-        i: usize,
-        now: Instant,
-        bytes: Vec<u8>,
-        air: u32,
-        header: Option<Header>,
-        sender: NodeNum,
-    ) {
-        if let Some(header) = header {
-            self.txs.push(LoggedTx {
-                at: now,
-                sender,
-                header,
-                airtime_ms: air,
-            });
-        }
-        let done_at = now.saturating_add_millis(u64::from(air));
-        self.radio.begin_tx(i, now, done_at);
-        self.clock.push(done_at, Kind::TxDone { sender: i, bytes });
     }
 }
 

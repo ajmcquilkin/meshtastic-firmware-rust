@@ -4,7 +4,6 @@ use mesh_wire::{Destination, PacketId};
 
 use crate::metrics::{Metrics, percentile, ratio_permille};
 use crate::scale::{ScaleOutcome, ScaleSpec, run_scale};
-use crate::slotted::SlottedTxSpec;
 use crate::topology::GeomSpec;
 use crate::{Instant, Sim, geometric_topology};
 
@@ -20,43 +19,21 @@ pub const BREAK_SEEDS_FULL: [u32; 7] = [1, 7, 99, 13, 42, 123, 256];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepConfig {
     Baseline,
-    Opt3Gps,
-    Opt3Ntp,
-    Opt3Unslotted,
-    Opt3GpsMix50,
 }
 
 impl SweepConfig {
-    pub const ALL: [Self; 5] = [
-        Self::Baseline,
-        Self::Opt3Gps,
-        Self::Opt3Ntp,
-        Self::Opt3Unslotted,
-        Self::Opt3GpsMix50,
-    ];
+    pub const ALL: [Self; 1] = [Self::Baseline];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Baseline => "baseline",
-            Self::Opt3Gps => "opt3-gps",
-            Self::Opt3Ntp => "opt3-ntp",
-            Self::Opt3Unslotted => "opt3-unslotted",
-            Self::Opt3GpsMix50 => "opt3-gps-mix50",
-        }
-    }
-
-    pub const fn slotted(self) -> SlottedTxSpec {
-        match self {
-            Self::Baseline => SlottedTxSpec::OFF,
-            Self::Opt3Gps => SlottedTxSpec::ALL_GPS,
-            Self::Opt3Ntp => SlottedTxSpec::ALL_NTP,
-            Self::Opt3Unslotted => SlottedTxSpec::ALL_UNSLOTTED,
-            Self::Opt3GpsMix50 => SlottedTxSpec::MIX_50,
         }
     }
 
     pub fn apply(self, spec: ScaleSpec) -> ScaleSpec {
-        spec.with_slotted(self.slotted())
+        match self {
+            Self::Baseline => spec,
+        }
     }
 
     pub fn scale(self, n: usize, seed: u32) -> ScaleSpec {
@@ -65,16 +42,14 @@ impl SweepConfig {
 
     pub const fn tx_bound(self) -> u64 {
         match self {
-            Self::Baseline
-            | Self::Opt3Gps
-            | Self::Opt3Ntp
-            | Self::Opt3Unslotted
-            | Self::Opt3GpsMix50 => 1,
+            Self::Baseline => 1,
         }
     }
 
     pub const fn expected_identical(self) -> bool {
-        matches!(self, Self::Opt3Unslotted)
+        match self {
+            Self::Baseline => false,
+        }
     }
 }
 
@@ -447,7 +422,6 @@ pub fn run_compare(config: SweepConfig, spec: ScaleSpec) -> Result<AggMetrics, S
 
 pub fn run_loaded(spec: ScaleSpec, load: LoadSpec) -> Result<AggMetrics, SendError> {
     let mut sim = geometric_topology(spec.geom);
-    sim.set_slotted(spec.slotted);
     sim.set_event_cap(spec.event_cap);
     let n = sim.node_count();
     let total = floods_in_window(n, load.floods_per_node_per_hour, load.window_ms);
@@ -1293,7 +1267,6 @@ mod tests {
         #[derive(Debug, PartialEq, Eq)]
         struct Got {
             name: &'static str,
-            slotted: SlottedTxSpec,
             tx_bound: u64,
             expected_identical: bool,
         }
@@ -1303,63 +1276,19 @@ mod tests {
             config: SweepConfig,
             want: Got,
         }
-        let cases = [
-            Case {
+        let cases = [Case {
+            name: "baseline",
+            config: SweepConfig::Baseline,
+            want: Got {
                 name: "baseline",
-                config: SweepConfig::Baseline,
-                want: Got {
-                    name: "baseline",
-                    slotted: SlottedTxSpec::OFF,
-                    tx_bound: 1,
-                    expected_identical: false,
-                },
+                tx_bound: 1,
+                expected_identical: false,
             },
-            Case {
-                name: "opt3_gps",
-                config: SweepConfig::Opt3Gps,
-                want: Got {
-                    name: "opt3-gps",
-                    slotted: SlottedTxSpec::ALL_GPS,
-                    tx_bound: 1,
-                    expected_identical: false,
-                },
-            },
-            Case {
-                name: "opt3_ntp",
-                config: SweepConfig::Opt3Ntp,
-                want: Got {
-                    name: "opt3-ntp",
-                    slotted: SlottedTxSpec::ALL_NTP,
-                    tx_bound: 1,
-                    expected_identical: false,
-                },
-            },
-            Case {
-                name: "opt3_unslotted",
-                config: SweepConfig::Opt3Unslotted,
-                want: Got {
-                    name: "opt3-unslotted",
-                    slotted: SlottedTxSpec::ALL_UNSLOTTED,
-                    tx_bound: 1,
-                    expected_identical: true,
-                },
-            },
-            Case {
-                name: "opt3_mix50",
-                config: SweepConfig::Opt3GpsMix50,
-                want: Got {
-                    name: "opt3-gps-mix50",
-                    slotted: SlottedTxSpec::MIX_50,
-                    tx_bound: 1,
-                    expected_identical: false,
-                },
-            },
-        ];
+        }];
         for case in cases {
             assert_eq!(
                 Got {
                     name: case.config.name(),
-                    slotted: case.config.slotted(),
                     tx_bound: case.config.tx_bound(),
                     expected_identical: case.config.expected_identical(),
                 },
@@ -1373,19 +1302,6 @@ mod tests {
     #[test]
     fn baseline_scale_matches_mesh_default() {
         assert_eq!(SweepConfig::Baseline.scale(25, 1), ScaleSpec::mesh(25, 1));
-        assert_eq!(ScaleSpec::mesh(25, 1).slotted, SlottedTxSpec::OFF);
-    }
-
-    #[test]
-    fn mix50_splits_near_half() {
-        let seed = 7u32;
-        let mut slotted = 0u32;
-        for i in 0..100 {
-            if SlottedTxSpec::MIX_50.clock_for(i, seed).is_slotted() {
-                slotted += 1;
-            }
-        }
-        assert!((40..=60).contains(&slotted), "slotted={slotted}");
     }
 
     #[test]
@@ -1872,63 +1788,22 @@ mod tests {
         }
         let cases = [
             Case {
-                name: "clean_distinct",
-                compare: &[
-                    (SweepConfig::Baseline, 10),
-                    (SweepConfig::Opt3Gps, 11),
-                    (SweepConfig::Opt3Unslotted, 10),
-                ],
-                curves: &[
-                    (SweepConfig::Baseline, 900),
-                    (SweepConfig::Opt3Gps, 800),
-                    (SweepConfig::Opt3Unslotted, 900),
-                ],
+                name: "clean_baseline",
+                compare: &[(SweepConfig::Baseline, 10)],
+                curves: &[(SweepConfig::Baseline, 900)],
                 want: &[],
             },
             Case {
-                name: "unmarked_identical",
-                compare: &[
-                    (SweepConfig::Baseline, 10),
-                    (SweepConfig::Opt3Gps, 10),
-                    (SweepConfig::Opt3Unslotted, 10),
-                ],
-                curves: &[
-                    (SweepConfig::Baseline, 900),
-                    (SweepConfig::Opt3Gps, 900),
-                    (SweepConfig::Opt3Unslotted, 900),
-                ],
-                want: &[GuardFail::Sensitivity {
-                    config: "opt3-gps",
-                    got: Sensitivity::Identical,
-                }],
-            },
-            Case {
-                name: "marked_but_distinct",
-                compare: &[
-                    (SweepConfig::Baseline, 10),
-                    (SweepConfig::Opt3Unslotted, 11),
-                ],
-                curves: &[
-                    (SweepConfig::Baseline, 900),
-                    (SweepConfig::Opt3Unslotted, 900),
-                ],
-                want: &[GuardFail::Sensitivity {
-                    config: "opt3-unslotted",
-                    got: Sensitivity::Distinct,
-                }],
-            },
-            Case {
-                name: "compare_only_unmarked",
-                compare: &[
-                    (SweepConfig::Baseline, 10),
-                    (SweepConfig::Opt3Gps, 10),
-                    (SweepConfig::Opt3Unslotted, 10),
-                ],
+                name: "compare_only_baseline",
+                compare: &[(SweepConfig::Baseline, 10)],
                 curves: &[],
-                want: &[GuardFail::Sensitivity {
-                    config: "opt3-gps",
-                    got: Sensitivity::Identical,
-                }],
+                want: &[],
+            },
+            Case {
+                name: "curves_only_baseline",
+                compare: &[],
+                curves: &[(SweepConfig::Baseline, 900)],
+                want: &[],
             },
         ];
         for case in cases {
@@ -1952,15 +1827,11 @@ mod tests {
     fn collect_guard_fails_invariant_beyond() {
         let mut bad = fp(10);
         bad.beyond = 1;
-        let compare = [
-            (SweepConfig::Baseline, fp(10)),
-            (SweepConfig::Opt3Unslotted, fp(10)),
-            (SweepConfig::Opt3Gps, bad),
-        ];
+        let compare = [(SweepConfig::Baseline, bad)];
         assert_eq!(
             collect_guard_fails(&compare, &[]),
             [GuardFail::Invariant {
-                config: "opt3-gps",
+                config: "baseline",
                 kind: Invariant::Beyond,
             }]
         );

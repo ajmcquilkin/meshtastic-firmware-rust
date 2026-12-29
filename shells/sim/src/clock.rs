@@ -10,13 +10,6 @@ pub enum Kind {
         sender: usize,
         bytes: Vec<u8>,
     },
-    HeldTx {
-        sender: usize,
-        bytes: Vec<u8>,
-        air: u32,
-        header: Option<mesh_node::Header>,
-        sender_num: mesh_node::NodeNum,
-    },
     Rx {
         node: usize,
         bytes: Vec<u8>,

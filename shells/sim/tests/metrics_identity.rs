@@ -133,9 +133,9 @@ fn colliding_id_from_foreign_origin_is_not_beyond() {
 }
 
 #[test]
-fn loaded_n200_seed7_opt3_gps_has_no_beyond() {
+fn loaded_n200_seed7_has_no_beyond() {
     use mesh_sim::{LoadSpec, SweepConfig, run_loaded};
-    let spec = SweepConfig::Opt3Gps.scale(200, 7);
+    let spec = SweepConfig::Baseline.scale(200, 7);
     let agg = run_loaded(spec, LoadSpec::rate(60)).expect("loaded");
     assert_eq!((agg.beyond, agg.dups, agg.truncated), (0, 0, false));
 }

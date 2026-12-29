@@ -49,14 +49,6 @@ fn baseline_compare_matches_run_scale_mesh8() {
 }
 
 #[test]
-fn opt3_unslotted_matches_baseline_mesh8() {
-    let spec = ScaleSpec::mesh(8, 1);
-    let base = run_compare(SweepConfig::Baseline, spec).expect("base");
-    let unslotted = run_compare(SweepConfig::Opt3Unslotted, spec).expect("unslotted");
-    assert_eq!(mini(&unslotted), mini(&base));
-}
-
-#[test]
 fn loaded_single_flood_matches_compare() {
     let spec = SweepConfig::Baseline.scale(8, 1);
     let load = LoadSpec {
@@ -85,28 +77,11 @@ fn configs_preserve_invariants_on_pair() {
         dups: 0,
         storms: false,
     };
-    let cases = [
-        Case {
-            name: "baseline",
-            config: SweepConfig::Baseline,
-            want,
-        },
-        Case {
-            name: "opt3_gps",
-            config: SweepConfig::Opt3Gps,
-            want,
-        },
-        Case {
-            name: "opt3_ntp",
-            config: SweepConfig::Opt3Ntp,
-            want,
-        },
-        Case {
-            name: "opt3_unslotted",
-            config: SweepConfig::Opt3Unslotted,
-            want,
-        },
-    ];
+    let cases = [Case {
+        name: "baseline",
+        config: SweepConfig::Baseline,
+        want,
+    }];
     let geom = ScaleSpec {
         geom: mesh_sim::GeomSpec {
             n: 2,
@@ -120,7 +95,6 @@ fn configs_preserve_invariants_on_pair() {
         hop_limit: mesh_sim::Hops::DEFAULT,
         until_ms: 5_000,
         event_cap: 50_000,
-        slotted: mesh_sim::SlottedTxSpec::OFF,
     };
     for case in cases {
         let got = run_compare(case.config, geom).expect(case.name);
@@ -131,7 +105,7 @@ fn configs_preserve_invariants_on_pair() {
 
 #[test]
 fn loaded_pair_is_deterministic() {
-    let spec = SweepConfig::Opt3Gps.scale(8, 7);
+    let spec = SweepConfig::Baseline.scale(8, 7);
     let load = LoadSpec::rate(12);
     let a = run_loaded(spec, load).expect("a");
     let b = run_loaded(spec, load).expect("b");
