@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Managed-flood router: history, TX queue, opaque seen, SNR backoff.
+//! Managed-flood router: history, TX queue, SNR backoff.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -12,9 +12,9 @@ mod tx;
 
 use core::num::NonZeroU8;
 
-use mesh_wire::{Frame, NodeNum};
+use mesh_wire::{Frame, NodeNum, RelayByte};
 
-use history::{History, OpaqueSeen};
+use history::History;
 use queue::{TxQueue, TxSlot};
 
 pub use cad::{CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, CadAction, CadTx};
@@ -30,7 +30,6 @@ pub const MIN_HISTORY: usize = 100;
 /// nRF52840 packet-history size.
 pub const DEFAULT_HISTORY: usize = 240;
 pub const TX_QUEUE: usize = 16;
-pub const OPAQUE_SEEN: usize = 32;
 pub const AIRTIME_LIMIT_PERCENT: u8 = 40;
 
 pub trait Rng {
@@ -144,7 +143,6 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     self_num: NodeNum,
     modem: Modem,
     history: History<HISTORY>,
-    opaque: OpaqueSeen,
     queue: TxQueue,
     air: [AirSample; UTIL_BINS],
     air_head: usize,
@@ -159,7 +157,6 @@ impl<const HISTORY: usize> Router<HISTORY> {
             self_num,
             modem,
             history: History::new(),
-            opaque: OpaqueSeen::new(),
             queue: TxQueue::new(),
             air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
             air_head: 0,
@@ -197,39 +194,24 @@ impl<const HISTORY: usize> Router<HISTORY> {
         }
         let from = header.from.get();
         let pid = id.get();
-        let hop = header.hop_limit.as_u8();
-        let originator_retry =
-            header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
 
-        if let Some(prev) = self.history.find(from, pid) {
-            if hop > prev.hop {
-                self.history.record(from, pid, hop);
-                let mut relayed = *frame;
-                let replaced = match relayed.relay_mutate(self.self_num.relay_byte(), None) {
-                    Some(hops) => {
-                        self.queue
-                            .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
-                    }
-                    None => false,
-                };
-                if !replaced {
-                    self.enqueue_relay(now, frame, snr, class, false, rng);
-                }
-            } else if originator_retry && !self.queue.contains(from, pid) {
-                self.enqueue_relay(now, frame, snr, class, false, rng);
-            } else if !originator_retry {
-                let _ = self.queue.note_dupe(from, pid);
-            }
+        if self.history.find(from, pid).is_some() {
+            self.on_duplicate(now, frame, snr, class, rng);
             return Receipt::Duplicate;
         }
 
-        self.history.record(from, pid, hop);
-        self.enqueue_relay(now, frame, snr, class, false, rng);
+        self.history.record(
+            from,
+            pid,
+            header.hop_limit.as_u8(),
+            RelayByte::to_wire(header.next_hop),
+        );
+        self.enqueue_relay(now, frame, snr, class, rng);
         Receipt::Heard
     }
 
     pub fn opaque_seen(&self, from: u32, id: u32) -> bool {
-        self.opaque.contains(from, id)
+        self.history.find(from, id).is_some()
     }
 
     pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
@@ -245,15 +227,18 @@ impl<const HISTORY: usize> Router<HISTORY> {
         }
         let from = header.from.get();
         let pid = id.get();
-        let originator_retry =
-            header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
-        if self.opaque.contains(from, pid) && !originator_retry {
+        let class = TxClass::once(Priority::DEFAULT);
+        if self.history.find(from, pid).is_some() {
+            self.on_duplicate(now, frame, snr, class, rng);
             return;
         }
-        if !self.opaque.contains(from, pid) {
-            self.opaque.record(from, pid);
-        }
-        self.enqueue_relay(now, frame, snr, TxClass::once(Priority::DEFAULT), true, rng);
+        self.history.record(
+            from,
+            pid,
+            header.hop_limit.as_u8(),
+            RelayByte::to_wire(header.next_hop),
+        );
+        self.enqueue_relay(now, frame, snr, class, rng);
     }
 
     pub fn originate(
@@ -267,8 +252,12 @@ impl<const HISTORY: usize> Router<HISTORY> {
             return Err(QueueFull);
         };
         if let Some(id) = header.id {
-            self.history
-                .record(header.from.get(), id.get(), header.hop_limit.as_u8());
+            self.history.record(
+                header.from.get(),
+                id.get(),
+                header.hop_limit.as_u8(),
+                RelayByte::to_wire(header.next_hop),
+            );
         }
         let delay = self.local_delay(now, rng);
         let slot = TxSlot {
@@ -369,13 +358,70 @@ impl<const HISTORY: usize> Router<HISTORY> {
         self.queue.len()
     }
 
+    fn on_duplicate(
+        &mut self,
+        now: Instant,
+        frame: &Frame,
+        snr: Snr,
+        class: TxClass,
+        rng: &mut impl Rng,
+    ) {
+        let Ok(header) = frame.header() else {
+            return;
+        };
+        let Some(id) = header.id else {
+            return;
+        };
+        let from = header.from.get();
+        let pid = id.get();
+        let hop = header.hop_limit.as_u8();
+        let originator_retry =
+            header.hop_start.as_u8() > 0 && header.hop_start.as_u8() == header.hop_limit.as_u8();
+        let Some(prev) = self.history.find(from, pid) else {
+            return;
+        };
+        let we_were = self.we_were_next_hop(prev.next_hop);
+        let fallback = self.is_flood_fallback(prev.next_hop, header.next_hop);
+        if hop > prev.hop {
+            self.history
+                .record(from, pid, hop, RelayByte::to_wire(header.next_hop));
+            if self.should_relay(header.next_hop) {
+                let mut relayed = *frame;
+                let replaced = match relayed.relay_mutate(
+                    self.self_num.relay_byte(),
+                    self.outgoing_next_hop(header.next_hop),
+                ) {
+                    Some(hops) => {
+                        self.queue
+                            .replace_if_higher_hops(from, pid, relayed, hops.as_u8())
+                    }
+                    None => false,
+                };
+                if !replaced {
+                    self.enqueue_relay(now, frame, snr, class, rng);
+                }
+            }
+        } else if (originator_retry || fallback) && !self.queue.contains(from, pid) {
+            self.enqueue_relay(now, frame, snr, class, rng);
+        } else if !originator_retry && !we_were {
+            let _ = self.queue.note_dupe(from, pid);
+        }
+    }
+
+    fn we_were_next_hop(&self, stored: u8) -> bool {
+        stored != 0 && stored == self.self_num.relay_byte().get()
+    }
+
+    fn is_flood_fallback(&self, stored: u8, incoming: Option<RelayByte>) -> bool {
+        stored != 0 && !self.we_were_next_hop(stored) && incoming.is_none()
+    }
+
     fn enqueue_relay(
         &mut self,
         now: Instant,
         frame: &Frame,
         snr: Snr,
         class: TxClass,
-        never_cancel: bool,
         rng: &mut impl Rng,
     ) {
         let Ok(header) = frame.header() else {
@@ -396,9 +442,15 @@ impl<const HISTORY: usize> Router<HISTORY> {
         if self.queue.contains(header.from.get(), id.get()) {
             return;
         }
+        if !self.should_relay(header.next_hop) {
+            return;
+        }
         let mut relayed = *frame;
         if relayed
-            .relay_mutate(self.self_num.relay_byte(), None)
+            .relay_mutate(
+                self.self_num.relay_byte(),
+                self.outgoing_next_hop(header.next_hop),
+            )
             .is_none()
         {
             return;
@@ -414,13 +466,28 @@ impl<const HISTORY: usize> Router<HISTORY> {
             cancel_after: class.cancel_after.get(),
             heard: 0,
             is_relay: true,
-            never_cancel,
+            never_cancel: false,
             snr,
             seq: 0,
             on_air: false,
             tx_after: now.saturating_add_millis(delay),
         };
         let _ = self.queue.push(slot);
+    }
+
+    fn should_relay(&self, next_hop: Option<RelayByte>) -> bool {
+        match next_hop {
+            None => true,
+            Some(nh) => nh == self.self_num.relay_byte(),
+        }
+    }
+
+    fn outgoing_next_hop(&self, incoming: Option<RelayByte>) -> Option<RelayByte> {
+        match incoming {
+            None => None,
+            Some(nh) if nh == self.self_num.relay_byte() => None,
+            Some(_) => incoming,
+        }
     }
 
     fn local_delay(&self, now: Instant, rng: &mut impl Rng) -> u64 {
@@ -588,6 +655,7 @@ mod tests {
         assert_eq!(h.hop_limit.as_u8(), 2);
         assert_eq!(h.hop_start.as_u8(), 3);
         assert_eq!(h.from, node(2));
+        assert_eq!(h.next_hop, None);
         assert_eq!(h.relay_node, Some(node(1).relay_byte()));
         assert_eq!(tx.payload(), b"x");
     }
@@ -715,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_does_not_cancel() {
+    fn opaque_cancels_on_first_dupe() {
         let mut r = router();
         let mut rng = Seq(1);
         let f = frame_from(2, 4, 3);
@@ -724,7 +792,127 @@ mod tests {
         let mut relay = f;
         let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
         r.hear_opaque(Instant::ZERO, &relay, Snr::from_db(0), &mut rng);
-        assert_eq!(r.queued(), 1);
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn relay_cancel_rules() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Want {
+            after_first: usize,
+            after_dupe: usize,
+        }
+        struct Case {
+            name: &'static str,
+            first: Frame,
+            dupe: Frame,
+            opaque: bool,
+            class: TxClass,
+            want: Want,
+        }
+        let us = node(1).relay_byte();
+        let other = RelayByte::from_wire(0xAA).expect("other");
+        let flood = frame_hops(2, 20, 2, 3, None);
+        let mut flood_dupe = flood;
+        let _ = flood_dupe.relay_mutate(other, None);
+        let named_us = frame_to_next(2, Destination::BROADCAST, 21, 3, Some(us));
+        let mut named_us_dupe = named_us;
+        let _ = named_us_dupe.relay_mutate(other, None);
+        let named_other = frame_to_next(2, Destination::BROADCAST, 22, 3, Some(other));
+        let fallback_flood = frame_hops(2, 22, 2, 3, None);
+        let cases = [
+            Case {
+                name: "text_survives_one",
+                first: flood,
+                dupe: flood_dupe,
+                opaque: false,
+                class: TxClass::text(),
+                want: Want {
+                    after_first: 1,
+                    after_dupe: 1,
+                },
+            },
+            Case {
+                name: "once_cancels",
+                first: flood,
+                dupe: flood_dupe,
+                opaque: false,
+                class: TxClass::once(Priority::DEFAULT),
+                want: Want {
+                    after_first: 1,
+                    after_dupe: 0,
+                },
+            },
+            Case {
+                name: "opaque_cancels",
+                first: flood,
+                dupe: flood_dupe,
+                opaque: true,
+                class: TxClass::once(Priority::DEFAULT),
+                want: Want {
+                    after_first: 1,
+                    after_dupe: 0,
+                },
+            },
+            Case {
+                name: "named_us_does_not_cancel",
+                first: named_us,
+                dupe: named_us_dupe,
+                opaque: false,
+                class: TxClass::once(Priority::DEFAULT),
+                want: Want {
+                    after_first: 1,
+                    after_dupe: 1,
+                },
+            },
+            Case {
+                name: "fallback_to_flood_reenqueues",
+                first: named_other,
+                dupe: fallback_flood,
+                opaque: false,
+                class: TxClass::once(Priority::DEFAULT),
+                want: Want {
+                    after_first: 0,
+                    after_dupe: 1,
+                },
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            if case.opaque {
+                r.hear_opaque(Instant::ZERO, &case.first, Snr::from_db(-8), &mut rng);
+            } else {
+                let _ = r.hear(
+                    Instant::ZERO,
+                    &case.first,
+                    Snr::from_db(-8),
+                    case.class,
+                    &mut rng,
+                );
+            }
+            let after_first = r.queued();
+            if case.opaque {
+                r.hear_opaque(Instant::ZERO, &case.dupe, Snr::from_db(0), &mut rng);
+            } else {
+                let _ = r.hear(
+                    Instant::ZERO,
+                    &case.dupe,
+                    Snr::from_db(0),
+                    case.class,
+                    &mut rng,
+                );
+            }
+            assert_eq!(
+                Want {
+                    after_first,
+                    after_dupe: r.queued(),
+                },
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]
@@ -807,6 +995,16 @@ mod tests {
     }
 
     fn frame_to(from: u32, to: Destination, id: u32, hop: u8) -> Frame {
+        frame_to_next(from, to, id, hop, None)
+    }
+
+    fn frame_to_next(
+        from: u32,
+        to: Destination,
+        id: u32,
+        hop: u8,
+        next_hop: Option<RelayByte>,
+    ) -> Frame {
         let header = Header {
             to,
             from: node(from),
@@ -816,10 +1014,118 @@ mod tests {
             want_ack: false,
             via_mqtt: false,
             channel: ChannelHash::new(8),
-            next_hop: None,
+            next_hop,
             relay_node: None,
         };
         Frame::new(&header, b"x").expect("frame")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NextHopWant {
+        receipt: Receipt,
+        queued: usize,
+        tx_next_hop: Option<Option<RelayByte>>,
+    }
+
+    #[test]
+    fn next_hop_honor_and_preserve() {
+        let us = node(1).relay_byte();
+        let other = RelayByte::from_wire(0xAA).expect("other");
+        let dest = Destination::from(node(9));
+        struct Case {
+            name: &'static str,
+            frame: Frame,
+            want: NextHopWant,
+        }
+        let cases = [
+            Case {
+                name: "flood_broadcast",
+                frame: frame_from(2, 10, 3),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_us_broadcast",
+                frame: frame_to_next(2, Destination::BROADCAST, 11, 3, Some(us)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_other_broadcast",
+                frame: frame_to_next(2, Destination::BROADCAST, 12, 3, Some(other)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 0,
+                    tx_next_hop: None,
+                },
+            },
+            Case {
+                name: "named_us_unicast",
+                frame: frame_to_next(2, dest, 13, 3, Some(us)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+            Case {
+                name: "named_other_unicast",
+                frame: frame_to_next(2, dest, 14, 3, Some(other)),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 0,
+                    tx_next_hop: None,
+                },
+            },
+            Case {
+                name: "flood_unicast",
+                frame: frame_to_next(2, dest, 15, 3, None),
+                want: NextHopWant {
+                    receipt: Receipt::Heard,
+                    queued: 1,
+                    tx_next_hop: Some(None),
+                },
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            let receipt = r.hear(
+                Instant::ZERO,
+                &case.frame,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng,
+            );
+            let tx_next_hop = if r.queued() == 0 {
+                None
+            } else {
+                let due = r.next_wake().expect("wake");
+                Some(
+                    r.transmit_due(due)
+                        .expect("due")
+                        .header()
+                        .expect("header")
+                        .next_hop,
+                )
+            };
+            assert_eq!(
+                NextHopWant {
+                    receipt,
+                    queued: r.queued(),
+                    tx_next_hop,
+                },
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]
@@ -909,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_seen_and_wrap() {
+    fn opaque_seen_uses_main_history() {
         let mut r = router();
         let mut rng = Seq(1);
         let f = frame_from(2, 4, 3);
@@ -928,16 +1234,102 @@ mod tests {
             Snr::from_db(0),
             &mut rng,
         );
-        for i in 0..OPAQUE_SEEN {
+        for i in 0..32 {
             let id = 100 + u32::try_from(i).expect("id");
             r.hear_opaque(
                 Instant::ZERO,
-                &frame_from(7, id, 3),
+                &frame_from(7, id, 0),
+                Snr::from_db(0),
+                &mut rng,
+            );
+        }
+        assert!(
+            r.opaque_seen(2, 4),
+            "32 extra records must not evict; table is HISTORY not 32"
+        );
+        for i in 0..DEFAULT_HISTORY {
+            let id = 200 + u32::try_from(i).expect("id");
+            r.hear_opaque(
+                Instant::ZERO,
+                &frame_from(8, id, 0),
                 Snr::from_db(0),
                 &mut rng,
             );
         }
         assert!(!r.opaque_seen(2, 4));
+    }
+
+    #[test]
+    fn decoded_and_opaque_share_one_history() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Want {
+            second: Option<Receipt>,
+            queued: usize,
+            seen: bool,
+        }
+        struct Case {
+            name: &'static str,
+            opaque_first: bool,
+            want: Want,
+        }
+        let f = frame_hops(2, 11, 2, 3, None);
+        let cases = [
+            Case {
+                name: "opaque_then_decoded",
+                opaque_first: true,
+                want: Want {
+                    second: Some(Receipt::Duplicate),
+                    queued: 0,
+                    seen: true,
+                },
+            },
+            Case {
+                name: "decoded_then_opaque",
+                opaque_first: false,
+                want: Want {
+                    second: None,
+                    queued: 1,
+                    seen: true,
+                },
+            },
+        ];
+        for case in cases {
+            let mut r = router();
+            let mut rng = Seq(1);
+            let second = if case.opaque_first {
+                r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+                Some(r.hear(
+                    Instant::ZERO,
+                    &f,
+                    Snr::from_db(-4),
+                    TxClass::text(),
+                    &mut rng,
+                ))
+            } else {
+                assert_eq!(
+                    r.hear(
+                        Instant::ZERO,
+                        &f,
+                        Snr::from_db(-4),
+                        TxClass::text(),
+                        &mut rng
+                    ),
+                    Receipt::Heard
+                );
+                r.hear_opaque(Instant::ZERO, &f, Snr::from_db(-8), &mut rng);
+                None
+            };
+            assert_eq!(
+                Want {
+                    second,
+                    queued: r.queued(),
+                    seen: r.opaque_seen(2, 11),
+                },
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
     }
 
     #[test]

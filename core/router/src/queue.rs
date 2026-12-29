@@ -113,9 +113,6 @@ impl TxQueue {
             if s.on_air || s.never_cancel {
                 continue;
             }
-            if s.frame.header().ok().and_then(|h| h.next_hop).is_some() {
-                continue;
-            }
             s.heard = s.heard.saturating_add(1);
             if s.heard >= s.cancel_after {
                 remove = Some(i);

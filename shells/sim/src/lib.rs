@@ -15,12 +15,12 @@ use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxRep
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
-pub use mesh_data::{Data, Owner, PortNum, RoutingError};
+pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
     Outgoing, SendError, Snr, TX_QUEUE,
 };
-pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
+pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{Metrics, classify_hop_miss, duplicate_extras, percentile, receive_hop_budget};
 pub use node_store::{STORE, SimStore};
 pub use radio::{DropReason, Link};
