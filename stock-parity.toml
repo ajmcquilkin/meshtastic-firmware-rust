@@ -78,6 +78,13 @@ stock_file = "src/mesh/NextHopRouter.cpp"
 stock_line = 26
 kind = "relay-rules"
 
+[[scenarios]]
+name = "one_packet_history_for_decoded_and_opaque"
+stock_version = "2.7.26"
+stock_file = "src/mesh/PacketHistory.cpp"
+stock_line = 41
+kind = "relay-rules"
+
 [[divergences]]
 name = "tx_after_deadline_not_extended_on_rx"
 baseline = "2.7.26"
