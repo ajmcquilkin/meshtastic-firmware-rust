@@ -3,12 +3,14 @@ use mesh_node::SendError;
 use mesh_wire::{Destination, Hops, PacketId};
 
 use crate::metrics::Metrics;
-use crate::topology::GeomSpec;
-use crate::{Instant, geometric_topology};
+use crate::scenario::Scenario;
+use crate::topology::{GeomGraph, GeomSpec};
+use crate::{Instant, Sim};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScaleSpec {
     pub geom: GeomSpec,
+    pub runtime_seed: u32,
     pub source: usize,
     pub hop_limit: Hops,
     pub until_ms: u64,
@@ -23,10 +25,18 @@ impl ScaleSpec {
     pub fn mesh(n: usize, seed: u32) -> Self {
         Self {
             geom: GeomSpec::mesh(n, seed, Self::DEFAULT_MEAN_DEGREE),
+            runtime_seed: seed,
             source: 0,
             hop_limit: Hops::DEFAULT,
             until_ms: Self::DEFAULT_UNTIL_MS,
             event_cap: Self::DEFAULT_EVENT_CAP,
+        }
+    }
+
+    pub const fn with_runtime_seed(self, runtime_seed: u32) -> Self {
+        Self {
+            runtime_seed,
+            ..self
         }
     }
 
@@ -53,7 +63,8 @@ pub struct ScaleOutcome {
 }
 
 pub fn run_scale(spec: ScaleSpec) -> Result<ScaleOutcome, SendError> {
-    let mut sim = geometric_topology(spec.geom);
+    let graph = GeomGraph::generate(spec.geom);
+    let mut sim = Sim::from_scenario(&Scenario::from_graph(&graph), spec.runtime_seed);
     sim.set_event_cap(spec.event_cap);
     let flood_id = sim.send_text(
         spec.source,
@@ -93,6 +104,7 @@ mod tests {
                     loss_percent: 0,
                     delay_ms: 0,
                 },
+                runtime_seed: 1,
                 source: 0,
                 hop_limit: Hops::DEFAULT,
                 until_ms: 60_000,
@@ -118,6 +130,7 @@ mod tests {
                 loss_percent: 0,
                 delay_ms: 0,
             },
+            runtime_seed: 1,
             source: 0,
             hop_limit: Hops::DEFAULT,
             until_ms: 5_000,

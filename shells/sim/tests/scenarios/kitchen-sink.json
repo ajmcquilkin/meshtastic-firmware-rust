@@ -1,0 +1,52 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "position": { "x": 0, "y": 0 },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    { "id": 2 }
+  ],
+  "links": [
+    {
+      "src": 0,
+      "dst": 1,
+      "snr_db": 8,
+      "rssi": -80,
+      "loss_percent": 10,
+      "delay_ms": 25
+    }
+  ],
+  "churn": [
+    { "at_ms": 1000, "op": { "kind": "offline", "node": 1 } },
+    { "at_ms": 2000, "op": { "kind": "online", "node": 1 } },
+    { "at_ms": 3000, "op": { "kind": "link_down", "src": 0, "dst": 1 } },
+    { "at_ms": 4000, "op": { "kind": "link_up", "src": 1, "dst": 0, "snr_db": 4, "rssi": -90 } },
+    {
+      "at_ms": 5000,
+      "op": {
+        "kind": "link_update",
+        "src": 1,
+        "dst": 0,
+        "snr_db": 6,
+        "rssi": -70,
+        "loss_percent": 5,
+        "delay_ms": 10
+      }
+    }
+  ],
+  "load": {
+    "duration_ms": 20000,
+    "events": [
+      { "at_ms": 0, "from": 0, "payload": "flood" },
+      { "at_ms": 1500, "from": 0, "dest": 1, "hop_limit": 0, "payload": "dm" }
+    ]
+  }
+}

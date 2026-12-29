@@ -10,6 +10,7 @@ mod node_store;
 mod radio;
 mod rng;
 mod scale;
+mod scenario;
 mod sweep;
 mod time;
 mod topology;
@@ -35,6 +36,10 @@ pub use node_store::{STORE, SimStore};
 pub use radio::{DropReason, Link};
 pub use rng::XorShift32;
 pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
+pub use scenario::{
+    ChurnEvent, ChurnOp, LoadSchedule, NodeModules, Scenario, ScenarioLink, ScenarioNode,
+    TrafficEvent, Xy, run_scenario,
+};
 pub use sweep::{
     AggMetrics, BREAK_SEEDS_CI, BREAK_SEEDS_FULL, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS,
     COMPARE_SIZES, CompareFp, CurvePoint, DeltaStats, GuardFail, HOP_UPGRADE_SLACK, Invariant,
@@ -100,16 +105,7 @@ impl Sim {
     }
 
     pub fn from_geom(graph: &GeomGraph) -> Self {
-        let mut sim = Self::new(graph.spec.seed);
-        for i in 0..graph.spec.n {
-            let num = NodeNum::new((i as u32).saturating_add(1)).unwrap_or(NodeNum::ONE);
-            let node_seed = graph.spec.seed ^ (i as u32).wrapping_mul(0x9E37_79B9);
-            let _ = sim.add_node(num, node_seed, &[1]);
-        }
-        for edge in &graph.edges {
-            sim.link(edge.a, edge.b, edge.snr, edge.loss_percent, edge.delay_ms);
-        }
-        sim
+        Self::from_scenario(&Scenario::from_graph(graph), graph.spec.seed)
     }
 
     pub fn node_count(&self) -> usize {

@@ -91,6 +91,7 @@ fn configs_preserve_invariants_on_pair() {
             loss_percent: 0,
             delay_ms: 0,
         },
+        runtime_seed: 1,
         source: 0,
         hop_limit: mesh_sim::Hops::DEFAULT,
         until_ms: 5_000,
