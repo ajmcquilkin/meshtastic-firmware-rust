@@ -282,21 +282,6 @@ allowShorten=false on enqueue-behind is the same idea.
 """
 
 [[divergences]]
-name = "relay_retry_on_missing_echo"
-baseline = "2.7.26"
-baseline_file = "src/mesh/ReliableRouter.cpp"
-baseline_line = 43
-develop_file = "src/mesh/FloodingRouter.cpp"
-develop_line = 139
-rationale = """
-2.7.26 implicit-ACK retry is originator-only: ReliableRouter.cpp:18-27
-startRetransmission on want_ack, and :43-70 cancel when p->from == getNodeNum().
-FloodingRouter.cpp:139 perhapsCancelDupe only drops a queued relay; it does not
-retransmit after TX. Opt-in relay retry on missing neighbor echo (3 slot listen,
-4-8 slot single retry, hop_limit>0, polite 25% util) is off by default.
-"""
-
-[[divergences]]
 name = "neighbor_evict_oldest_heard_not_fifo"
 baseline = "2.7.26"
 baseline_file = "src/modules/NeighborInfoModule.cpp"

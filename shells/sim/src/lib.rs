@@ -22,7 +22,7 @@ pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame}
 pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
-    Outgoing, RELAY_RETRY_UTIL_PERCENT, SendError, Snr, TX_QUEUE,
+    Outgoing, SendError, Snr, TX_QUEUE,
 };
 pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{
@@ -32,7 +32,7 @@ pub use metrics::{
 pub use node_store::{STORE, SimStore};
 pub use radio::{DropReason, Link};
 pub use rng::XorShift32;
-pub use scale::{RetrySpec, ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
+pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
 pub use slotted::{
     GPS_PPS_ERROR_US, NTP_ERROR_US, NodeClock, SlottedTxSpec, mix_permille, next_slot_ms,
     slot_time_ms,
@@ -152,13 +152,6 @@ impl Sim {
         self.clocks.clear();
         for i in 0..self.nodes.len() {
             self.clocks.push(spec.clock_for(i, self.seed));
-        }
-    }
-
-    pub fn set_retry(&mut self, spec: crate::RetrySpec) {
-        let seed = self.seed;
-        for (i, node) in self.nodes.iter_mut().enumerate() {
-            node.set_relay_retry(spec.enabled_for(i, seed));
         }
     }
 

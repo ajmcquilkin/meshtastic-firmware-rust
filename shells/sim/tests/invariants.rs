@@ -286,7 +286,6 @@ fn always_connected_pair_hop_split() {
         until_ms: 5_000,
         event_cap: 50_000,
         slotted: SlottedTxSpec::OFF,
-        retry: mesh_sim::RetrySpec::OFF,
     };
     assert_eq!(
         hop_split(spec),

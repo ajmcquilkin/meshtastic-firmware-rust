@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use mesh_node::{AIRTIME_LIMIT_PERCENT, RELAY_RETRY_UTIL_PERCENT, SendError};
+use mesh_node::{AIRTIME_LIMIT_PERCENT, SendError};
 use mesh_wire::{Destination, PacketId};
 
 use crate::metrics::{Metrics, percentile, ratio_permille};
-use crate::scale::{RetrySpec, ScaleOutcome, ScaleSpec, run_scale};
+use crate::scale::{ScaleOutcome, ScaleSpec, run_scale};
 use crate::slotted::SlottedTxSpec;
 use crate::topology::GeomSpec;
 use crate::{Instant, Sim, geometric_topology};
@@ -20,67 +20,43 @@ pub const BREAK_SEEDS_FULL: [u32; 7] = [1, 7, 99, 13, 42, 123, 256];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepConfig {
     Baseline,
-    Opt1,
     Opt3Gps,
     Opt3Ntp,
     Opt3Unslotted,
-    Opt1Opt3Gps,
-    Opt1Mix50,
     Opt3GpsMix50,
-    Opt1Opt3GpsMix50,
 }
 
 impl SweepConfig {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 5] = [
         Self::Baseline,
-        Self::Opt1,
         Self::Opt3Gps,
         Self::Opt3Ntp,
         Self::Opt3Unslotted,
-        Self::Opt1Opt3Gps,
-        Self::Opt1Mix50,
         Self::Opt3GpsMix50,
-        Self::Opt1Opt3GpsMix50,
     ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Baseline => "baseline",
-            Self::Opt1 => "opt1",
             Self::Opt3Gps => "opt3-gps",
             Self::Opt3Ntp => "opt3-ntp",
             Self::Opt3Unslotted => "opt3-unslotted",
-            Self::Opt1Opt3Gps => "opt1+opt3-gps",
-            Self::Opt1Mix50 => "opt1-mix50",
             Self::Opt3GpsMix50 => "opt3-gps-mix50",
-            Self::Opt1Opt3GpsMix50 => "opt1+opt3-gps-mix50",
-        }
-    }
-
-    pub const fn retry(self) -> RetrySpec {
-        match self {
-            Self::Baseline
-            | Self::Opt3Gps
-            | Self::Opt3Ntp
-            | Self::Opt3Unslotted
-            | Self::Opt3GpsMix50 => RetrySpec::OFF,
-            Self::Opt1 | Self::Opt1Opt3Gps => RetrySpec::ALL,
-            Self::Opt1Mix50 | Self::Opt1Opt3GpsMix50 => RetrySpec::MIX_50,
         }
     }
 
     pub const fn slotted(self) -> SlottedTxSpec {
         match self {
-            Self::Baseline | Self::Opt1 | Self::Opt1Mix50 => SlottedTxSpec::OFF,
-            Self::Opt3Gps | Self::Opt1Opt3Gps => SlottedTxSpec::ALL_GPS,
+            Self::Baseline => SlottedTxSpec::OFF,
+            Self::Opt3Gps => SlottedTxSpec::ALL_GPS,
             Self::Opt3Ntp => SlottedTxSpec::ALL_NTP,
             Self::Opt3Unslotted => SlottedTxSpec::ALL_UNSLOTTED,
-            Self::Opt3GpsMix50 | Self::Opt1Opt3GpsMix50 => SlottedTxSpec::MIX_50,
+            Self::Opt3GpsMix50 => SlottedTxSpec::MIX_50,
         }
     }
 
     pub fn apply(self, spec: ScaleSpec) -> ScaleSpec {
-        spec.with_retry(self.retry()).with_slotted(self.slotted())
+        spec.with_slotted(self.slotted())
     }
 
     pub fn scale(self, n: usize, seed: u32) -> ScaleSpec {
@@ -88,7 +64,13 @@ impl SweepConfig {
     }
 
     pub const fn tx_bound(self) -> u64 {
-        self.retry().tx_bound()
+        match self {
+            Self::Baseline
+            | Self::Opt3Gps
+            | Self::Opt3Ntp
+            | Self::Opt3Unslotted
+            | Self::Opt3GpsMix50 => 1,
+        }
     }
 
     pub const fn expected_identical(self) -> bool {
@@ -466,7 +448,6 @@ pub fn run_compare(config: SweepConfig, spec: ScaleSpec) -> Result<AggMetrics, S
 pub fn run_loaded(spec: ScaleSpec, load: LoadSpec) -> Result<AggMetrics, SendError> {
     let mut sim = geometric_topology(spec.geom);
     sim.set_slotted(spec.slotted);
-    sim.set_retry(spec.retry);
     sim.set_event_cap(spec.event_cap);
     let n = sim.node_count();
     let total = floods_in_window(n, load.floods_per_node_per_hour, load.window_ms);
@@ -890,7 +871,7 @@ fn axis_match<T: PartialEq>(present: bool, baseline: &[T], other: &[T]) -> Sensi
 }
 
 fn util_gates(util_permille: u32) -> (bool, bool) {
-    let polite = u32::from(RELAY_RETRY_UTIL_PERCENT).saturating_mul(10);
+    let polite = 25u32.saturating_mul(10);
     let duty = u32::from(AIRTIME_LIMIT_PERCENT).saturating_mul(10);
     (util_permille >= polite, util_permille >= duty)
 }
@@ -1312,7 +1293,6 @@ mod tests {
         #[derive(Debug, PartialEq, Eq)]
         struct Got {
             name: &'static str,
-            retry: RetrySpec,
             slotted: SlottedTxSpec,
             tx_bound: u64,
             expected_identical: bool,
@@ -1329,20 +1309,8 @@ mod tests {
                 config: SweepConfig::Baseline,
                 want: Got {
                     name: "baseline",
-                    retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::OFF,
                     tx_bound: 1,
-                    expected_identical: false,
-                },
-            },
-            Case {
-                name: "opt1",
-                config: SweepConfig::Opt1,
-                want: Got {
-                    name: "opt1",
-                    retry: RetrySpec::ALL,
-                    slotted: SlottedTxSpec::OFF,
-                    tx_bound: 2,
                     expected_identical: false,
                 },
             },
@@ -1351,7 +1319,6 @@ mod tests {
                 config: SweepConfig::Opt3Gps,
                 want: Got {
                     name: "opt3-gps",
-                    retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_GPS,
                     tx_bound: 1,
                     expected_identical: false,
@@ -1362,7 +1329,6 @@ mod tests {
                 config: SweepConfig::Opt3Ntp,
                 want: Got {
                     name: "opt3-ntp",
-                    retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_NTP,
                     tx_bound: 1,
                     expected_identical: false,
@@ -1373,32 +1339,9 @@ mod tests {
                 config: SweepConfig::Opt3Unslotted,
                 want: Got {
                     name: "opt3-unslotted",
-                    retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_UNSLOTTED,
                     tx_bound: 1,
                     expected_identical: true,
-                },
-            },
-            Case {
-                name: "opt1_opt3",
-                config: SweepConfig::Opt1Opt3Gps,
-                want: Got {
-                    name: "opt1+opt3-gps",
-                    retry: RetrySpec::ALL,
-                    slotted: SlottedTxSpec::ALL_GPS,
-                    tx_bound: 2,
-                    expected_identical: false,
-                },
-            },
-            Case {
-                name: "opt1_mix50",
-                config: SweepConfig::Opt1Mix50,
-                want: Got {
-                    name: "opt1-mix50",
-                    retry: RetrySpec::MIX_50,
-                    slotted: SlottedTxSpec::OFF,
-                    tx_bound: 2,
-                    expected_identical: false,
                 },
             },
             Case {
@@ -1406,20 +1349,8 @@ mod tests {
                 config: SweepConfig::Opt3GpsMix50,
                 want: Got {
                     name: "opt3-gps-mix50",
-                    retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::MIX_50,
                     tx_bound: 1,
-                    expected_identical: false,
-                },
-            },
-            Case {
-                name: "both_mix50",
-                config: SweepConfig::Opt1Opt3GpsMix50,
-                want: Got {
-                    name: "opt1+opt3-gps-mix50",
-                    retry: RetrySpec::MIX_50,
-                    slotted: SlottedTxSpec::MIX_50,
-                    tx_bound: 2,
                     expected_identical: false,
                 },
             },
@@ -1428,7 +1359,6 @@ mod tests {
             assert_eq!(
                 Got {
                     name: case.config.name(),
-                    retry: case.config.retry(),
                     slotted: case.config.slotted(),
                     tx_bound: case.config.tx_bound(),
                     expected_identical: case.config.expected_identical(),
@@ -1443,28 +1373,19 @@ mod tests {
     #[test]
     fn baseline_scale_matches_mesh_default() {
         assert_eq!(SweepConfig::Baseline.scale(25, 1), ScaleSpec::mesh(25, 1));
-        assert_eq!(ScaleSpec::mesh(25, 1).retry, RetrySpec::OFF);
         assert_eq!(ScaleSpec::mesh(25, 1).slotted, SlottedTxSpec::OFF);
     }
 
     #[test]
-    fn mix50_splits_with_same_hash() {
+    fn mix50_splits_near_half() {
         let seed = 7u32;
-        let mut retry_on = 0u32;
         let mut slotted = 0u32;
         for i in 0..100 {
-            if RetrySpec::MIX_50.enabled_for(i, seed) {
-                retry_on += 1;
-            }
             if SlottedTxSpec::MIX_50.clock_for(i, seed).is_slotted() {
                 slotted += 1;
             }
         }
-        assert_eq!(
-            (slotted, (40..=60).contains(&retry_on)),
-            (retry_on, true),
-            "retry_on={retry_on} slotted={slotted}"
-        );
+        assert!((40..=60).contains(&slotted), "slotted={slotted}");
     }
 
     #[test]
@@ -1614,7 +1535,7 @@ mod tests {
                 }),
             },
             Case {
-                name: "opt1_style_loss",
+                name: "asymmetric_loss",
                 cfg: &[476, 739, 1000],
                 baseline: &[1000, 739, 1000],
                 want: Some(DeltaStats {
@@ -1954,12 +1875,12 @@ mod tests {
                 name: "clean_distinct",
                 compare: &[
                     (SweepConfig::Baseline, 10),
-                    (SweepConfig::Opt1, 11),
+                    (SweepConfig::Opt3Gps, 11),
                     (SweepConfig::Opt3Unslotted, 10),
                 ],
                 curves: &[
                     (SweepConfig::Baseline, 900),
-                    (SweepConfig::Opt1, 800),
+                    (SweepConfig::Opt3Gps, 800),
                     (SweepConfig::Opt3Unslotted, 900),
                 ],
                 want: &[],
@@ -2034,12 +1955,12 @@ mod tests {
         let compare = [
             (SweepConfig::Baseline, fp(10)),
             (SweepConfig::Opt3Unslotted, fp(10)),
-            (SweepConfig::Opt1, bad),
+            (SweepConfig::Opt3Gps, bad),
         ];
         assert_eq!(
             collect_guard_fails(&compare, &[]),
             [GuardFail::Invariant {
-                config: "opt1",
+                config: "opt3-gps",
                 kind: Invariant::Beyond,
             }]
         );

@@ -16,7 +16,6 @@ fn pair_spec() -> ScaleSpec {
         until_ms: 5_000,
         event_cap: 50_000,
         slotted: mesh_sim::SlottedTxSpec::OFF,
-        retry: mesh_sim::RetrySpec::OFF,
     }
 }
 
