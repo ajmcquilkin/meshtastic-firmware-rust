@@ -257,6 +257,10 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         self.max_hop_limit = hops;
     }
 
+    pub fn max_hop_limit(&self) -> Hops {
+        self.max_hop_limit
+    }
+
     pub fn set_owner(&mut self, owner: Owner) {
         self.nodeinfo.set_owner(owner);
     }
@@ -287,6 +291,30 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
 
     pub fn position(&self) -> Option<SavedPosition> {
         self.position.saved()
+    }
+
+    pub fn set_nodeinfo_interval_ms(&mut self, interval_ms: u64) {
+        self.nodeinfo.set_interval_ms(interval_ms);
+    }
+
+    pub fn set_position_interval_ms(&mut self, interval_ms: u64) {
+        self.position.set_interval_ms(interval_ms);
+    }
+
+    pub fn nodeinfo_next_wake(&self) -> Option<Instant> {
+        self.nodeinfo.next_wake()
+    }
+
+    pub fn neighborinfo_next_wake(&self) -> Option<Instant> {
+        self.neighborinfo.next_wake()
+    }
+
+    pub fn telemetry_next_wake(&self) -> Option<Instant> {
+        self.telemetry.next_wake()
+    }
+
+    pub fn position_next_wake(&self) -> Option<Instant> {
+        self.position.next_wake()
     }
 
     pub fn note_airtime(&mut self, now: Instant, len: usize) {

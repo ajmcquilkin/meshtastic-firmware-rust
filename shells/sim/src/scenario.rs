@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Churn;
 use crate::topology::{GeomGraph, GeomSpec};
-use crate::{Destination, Hops, Instant, NodeNum, SendError, Sim, Snr};
+use crate::{
+    Destination, Hops, Instant, LocSource, NeighborInfoConfig, NodeNum, SavedPosition, SendError,
+    Sim, Snr, TelemetryConfig,
+};
 
 const DEFAULT_PSK: &[u8] = &[1];
 const NODE_SEED_MIX: u32 = 0x9E37_79B9;
@@ -53,6 +56,16 @@ pub struct NodeModules {
     pub telemetry_interval_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nodeinfo_interval_secs: Option<u32>,
+}
+
+impl NodeModules {
+    pub fn needs_boot(self) -> bool {
+        self.tx_enabled
+            || self.neighbor_info_interval_secs.is_some()
+            || self.position_interval_secs.is_some()
+            || self.telemetry_interval_secs.is_some()
+            || self.nodeinfo_interval_secs.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +182,20 @@ fn snr_db(snr: Snr) -> i8 {
     snr.quarter_db() / 4
 }
 
+fn interval_secs_to_ms(secs: u32) -> u64 {
+    u64::from(secs).saturating_mul(1_000)
+}
+
+fn xy_to_position(xy: Xy) -> SavedPosition {
+    SavedPosition {
+        latitude_i: i32::try_from(xy.x).unwrap_or(i32::MAX).saturating_add(1),
+        longitude_i: i32::try_from(xy.y).unwrap_or(i32::MAX).saturating_add(1),
+        altitude: None,
+        precision_bits: 13,
+        location_source: LocSource::MANUAL,
+    }
+}
+
 impl Scenario {
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
@@ -278,7 +305,52 @@ impl Sim {
         for event in &scenario.churn {
             sim.schedule(Instant::from_millis(event.at_ms), event.op.to_churn());
         }
+        for (i, node) in scenario.nodes.iter().enumerate() {
+            sim.apply_scenario_node(i, node);
+        }
         sim
+    }
+
+    fn apply_scenario_node(&mut self, i: usize, node: &ScenarioNode) {
+        let modules = node.modules;
+        if let Some(hops) = modules.hop_limit {
+            self.set_max_hop_limit(i, Hops::new(hops).unwrap_or(Hops::DEFAULT));
+        }
+        if !modules.needs_boot() {
+            return;
+        }
+        self.set_tx_enabled(i, modules.tx_enabled);
+        if modules.neighbor_info_interval_secs.is_some() || modules.tx_enabled {
+            self.set_neighbor_info(
+                i,
+                Instant::ZERO,
+                NeighborInfoConfig {
+                    enabled: true,
+                    update_interval_secs: modules.neighbor_info_interval_secs.unwrap_or(0),
+                    transmit_over_lora: true,
+                },
+            );
+        }
+        if let Some(secs) = modules.telemetry_interval_secs {
+            self.set_telemetry_config(
+                i,
+                Instant::ZERO,
+                TelemetryConfig {
+                    enabled: true,
+                    device_update_interval_secs: secs,
+                },
+            );
+        }
+        if let Some(secs) = modules.position_interval_secs {
+            self.set_position_interval_ms(i, interval_secs_to_ms(secs));
+            if let Some(xy) = node.position {
+                self.set_position(i, Some(xy_to_position(xy)));
+            }
+        }
+        if let Some(secs) = modules.nodeinfo_interval_secs {
+            self.set_nodeinfo_interval_ms(i, interval_secs_to_ms(secs));
+        }
+        self.boot(i, Instant::ZERO);
     }
 
     pub fn apply_load(&mut self, load: &LoadSchedule) -> Result<(), SendError> {

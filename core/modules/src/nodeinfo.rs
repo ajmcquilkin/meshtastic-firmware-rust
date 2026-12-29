@@ -29,6 +29,14 @@ impl NodeInfo {
     pub const fn owner(&self) -> Owner {
         self.owner
     }
+
+    pub fn set_interval_ms(&mut self, interval_ms: u64) {
+        self.broadcast.set_interval_ms(if interval_ms == 0 {
+            BroadcastPolicy::NODEINFO.interval_ms
+        } else {
+            interval_ms
+        });
+    }
 }
 
 impl PortModule for NodeInfo {
@@ -244,6 +252,15 @@ mod tests {
         assert_eq!(info.next_wake(), None);
         info.mark(Instant::ZERO, false);
         assert_eq!(info.next_wake(), None);
+        info.mark(Instant::ZERO, true);
+        assert_eq!(
+            info.next_wake(),
+            Some(Instant::from_millis(NODEINFO_INTERVAL_MS))
+        );
+        info.set_interval_ms(15_000);
+        info.mark(Instant::ZERO, true);
+        assert_eq!(info.next_wake(), Some(Instant::from_millis(15_000)));
+        info.set_interval_ms(0);
         info.mark(Instant::ZERO, true);
         assert_eq!(
             info.next_wake(),

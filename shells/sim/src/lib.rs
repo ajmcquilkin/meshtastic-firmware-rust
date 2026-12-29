@@ -16,16 +16,21 @@ mod time;
 mod topology;
 
 use mesh_data::HeardSlot;
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxReport};
+use mesh_node::{
+    ChannelCipher, Cipher, Delivery, Effect, Event, Leg, Node, PayloadBuf, Signal, TxReport,
+};
 use mesh_router::Modem;
 
 pub use battery::SimBattery;
 pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
 pub use digest::EventLogHash;
-pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
+pub use mesh_data::{
+    Data, LocSource, NeighborInfoConfig, Owner, PortNum, RouteDiscovery, RoutingError,
+    SavedPosition, TelemetryConfig,
+};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
-    Outgoing, SendError, Snr, TX_QUEUE,
+    Neighbors, Outgoing, SendError, Snr, TX_QUEUE,
 };
 pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{
@@ -70,6 +75,27 @@ pub use clock::Churn;
 const EVENT_CAP: u64 = 50_000;
 
 type SimNode = Node<ChannelCipher, SimStore, XorShift32, battery::SimBattery>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeighborSnap {
+    pub num: u32,
+    pub last_heard_ms: u64,
+    pub snr_quarter_db: i8,
+    pub interval_secs: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleState {
+    pub hop_limit: u8,
+    pub owner: Owner,
+    pub position: Option<SavedPosition>,
+    pub neighbors: Vec<NeighborSnap>,
+    pub next_wake_ms: Option<u64>,
+    pub nodeinfo_wake_ms: Option<u64>,
+    pub neighborinfo_wake_ms: Option<u64>,
+    pub telemetry_wake_ms: Option<u64>,
+    pub position_wake_ms: Option<u64>,
+}
 
 pub struct Sim {
     nodes: Vec<SimNode>,
@@ -250,6 +276,12 @@ impl Sim {
         }
     }
 
+    pub fn boot_all(&mut self, now: Instant) {
+        for i in 0..self.nodes.len() {
+            self.boot(i, now);
+        }
+    }
+
     pub fn set_owner(&mut self, i: usize, owner: Owner) {
         if let Some(node) = self.nodes.get_mut(i) {
             node.set_owner(owner);
@@ -260,6 +292,72 @@ impl Sim {
         if let Some(node) = self.nodes.get_mut(i) {
             node.set_max_hop_limit(hops);
         }
+    }
+
+    pub fn set_tx_enabled(&mut self, i: usize, enabled: bool) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_tx_enabled(enabled);
+        }
+    }
+
+    pub fn set_neighbor_info(&mut self, i: usize, now: Instant, cfg: NeighborInfoConfig) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_neighbor_info(now, cfg);
+            self.schedule_wake(i, now);
+        }
+    }
+
+    pub fn set_telemetry_config(&mut self, i: usize, now: Instant, cfg: TelemetryConfig) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_telemetry_config(now, cfg);
+            self.schedule_wake(i, now);
+        }
+    }
+
+    pub fn set_position(&mut self, i: usize, pos: Option<SavedPosition>) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_position(pos);
+            self.schedule_wake(i, Instant::ZERO);
+        }
+    }
+
+    pub fn set_nodeinfo_interval_ms(&mut self, i: usize, interval_ms: u64) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_nodeinfo_interval_ms(interval_ms);
+        }
+    }
+
+    pub fn set_position_interval_ms(&mut self, i: usize, interval_ms: u64) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_position_interval_ms(interval_ms);
+        }
+    }
+
+    pub fn neighbor_table(&self, i: usize) -> Option<&Neighbors> {
+        self.nodes.get(i).map(|node| node.neighbors())
+    }
+
+    pub fn module_state(&self, i: usize) -> Option<ModuleState> {
+        let node = self.nodes.get(i)?;
+        Some(ModuleState {
+            hop_limit: node.max_hop_limit().as_u8(),
+            owner: node.owner(),
+            position: node.position(),
+            neighbors: neighbor_snaps(node.neighbors()),
+            next_wake_ms: wake_ms(node.next_wake()),
+            nodeinfo_wake_ms: wake_ms(node.nodeinfo_next_wake()),
+            neighborinfo_wake_ms: wake_ms(node.neighborinfo_next_wake()),
+            telemetry_wake_ms: wake_ms(node.telemetry_next_wake()),
+            position_wake_ms: wake_ms(node.position_next_wake()),
+        })
+    }
+
+    pub fn tx_portnums(&self) -> Vec<PortNum> {
+        self.txs.iter().filter_map(|tx| tx.portnum).collect()
+    }
+
+    pub fn rx_portnums(&self) -> Vec<PortNum> {
+        self.deliveries.iter().filter_map(|d| d.portnum).collect()
     }
 
     pub fn note_airtime(&mut self, i: usize, now: Instant, len: usize) {
@@ -609,11 +707,16 @@ impl Sim {
                 });
                 self.log.payload(&bytes);
                 if let Some(header) = header {
+                    let portnum = self
+                        .nodes
+                        .get_mut(i)
+                        .and_then(|node| decode_portnum(node, &bytes));
                     self.txs.push(LoggedTx {
                         at: now,
                         sender,
                         header,
                         airtime_ms: air,
+                        portnum,
                     });
                 }
                 let done_at = now.saturating_add_millis(u64::from(air));
@@ -632,11 +735,13 @@ impl Sim {
                     ..LogEvent::new(now, seq, i, KIND_DELIVER)
                 });
                 self.log.payload(&plaintext);
+                let portnum = Data::decode(&plaintext).ok().map(|data| data.portnum);
                 self.deliveries.push(LoggedDelivery {
                     at: now,
                     node,
                     header,
                     plaintext,
+                    portnum,
                 });
             }
             Pending::None => {}
@@ -695,6 +800,32 @@ fn frame_id_hop(bytes: &[u8]) -> (u32, u8) {
         Some(header) => (PacketId::to_wire(header.id), header.hop_limit.as_u8()),
         None => (0, 0xFF),
     }
+}
+
+fn wake_ms(at: Option<Instant>) -> Option<u64> {
+    at.map(|t| t.as_millis())
+}
+
+fn neighbor_snaps(table: &Neighbors) -> Vec<NeighborSnap> {
+    table
+        .entries()
+        .map(|e| NeighborSnap {
+            num: e.num.get(),
+            last_heard_ms: e.last_heard.as_millis(),
+            snr_quarter_db: e.snr.quarter_db(),
+            interval_secs: e.interval_secs,
+        })
+        .collect()
+}
+
+fn decode_portnum(node: &mut SimNode, bytes: &[u8]) -> Option<PortNum> {
+    let frame = Frame::parse(bytes).ok()?;
+    let header = frame.header().ok()?;
+    let mut plain = PayloadBuf::new();
+    let mut valid = |payload: &[u8]| Data::decode(payload).is_ok();
+    node.cipher_mut()
+        .open(&header, frame.payload(), None, &mut plain, &mut valid)?;
+    Data::decode(plain.as_slice()).ok().map(|data| data.portnum)
 }
 
 pub fn relay_byte(num: NodeNum) -> RelayByte {

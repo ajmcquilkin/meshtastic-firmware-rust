@@ -67,6 +67,14 @@ impl Position {
         self.source.get()
     }
 
+    pub fn set_interval_ms(&mut self, interval_ms: u64) {
+        self.broadcast.set_interval_ms(if interval_ms == 0 {
+            BroadcastPolicy::POSITION.interval_ms
+        } else {
+            interval_ms
+        });
+    }
+
     fn can_send(&self) -> bool {
         self.source.snapshot().is_some_and(SavedPosition::can_send)
     }
@@ -339,6 +347,15 @@ mod tests {
         pos.set_saved(Some(sf()));
         pos.handle(Instant::ZERO, PortEvent::Boot, quiet());
         assert_eq!(pos.next_wake(), Some(Instant::ZERO));
+        pos.mark(Instant::ZERO, true);
+        assert_eq!(
+            pos.next_wake(),
+            Some(Instant::from_millis(POSITION_INTERVAL_MS))
+        );
+        pos.set_interval_ms(10_000);
+        pos.mark(Instant::ZERO, true);
+        assert_eq!(pos.next_wake(), Some(Instant::from_millis(10_000)));
+        pos.set_interval_ms(0);
         pos.mark(Instant::ZERO, true);
         assert_eq!(
             pos.next_wake(),
