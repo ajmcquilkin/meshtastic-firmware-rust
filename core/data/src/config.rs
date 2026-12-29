@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 const HEADER_LEN: usize = 12;
-const PAYLOAD: usize = 94;
+const PAYLOAD: usize = 127;
 const TELEMETRY_OFF: usize = 69;
 const NEIGHBOR_OFF: usize = 74;
 const POS_FLAGS: usize = 80;
@@ -11,6 +11,8 @@ const POS_LAT: usize = 81;
 const POS_LON: usize = 85;
 const POS_ALT: usize = 89;
 const POS_PREC: usize = 93;
+const NTP_LEN: usize = 94;
+const NTP_HOST: usize = 95;
 const POS_HAS: u8 = 1;
 const POS_HAS_ALT: u8 = 2;
 const POS_SRC_SHIFT: u8 = 2;
@@ -20,7 +22,8 @@ const SHORT_MAX: usize = 5;
 const LONG_MAX: usize = 24;
 const PUBKEY_MAX: usize = 32;
 
-pub const PERSIST_MAX: usize = 112;
+pub const PERSIST_MAX: usize = 144;
+pub const NTP_SERVER_MAX: usize = 32;
 pub const HOP_LIMIT_DEFAULT: u8 = 3;
 pub const HOP_LIMIT_MAX: u8 = 7;
 pub const REGION_MAX: u8 = 37;
@@ -290,6 +293,53 @@ impl SavedPosition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NtpServer {
+    host: [u8; NTP_SERVER_MAX],
+    len: u8,
+}
+
+impl NtpServer {
+    pub const FACTORY: Self = Self {
+        host: [
+            b'm', b'e', b's', b'h', b't', b'a', b's', b't', b'i', b'c', b'.', b'p', b'o', b'o',
+            b'l', b'.', b'n', b't', b'p', b'.', b'o', b'r', b'g', 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        len: 23,
+    };
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > NTP_SERVER_MAX {
+            return None;
+        }
+        let first = *bytes.first()?;
+        let last = *bytes.last()?;
+        if first == b'.' || last == b'.' {
+            return None;
+        }
+        if !bytes.iter().copied().all(host_byte_ok) {
+            return None;
+        }
+        let mut host = [0u8; NTP_SERVER_MAX];
+        let dst = host.get_mut(..bytes.len())?;
+        dst.copy_from_slice(bytes);
+        let len = u8::try_from(bytes.len()).ok()?;
+        Some(Self { host, len })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.host.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.as_bytes()).ok()
+    }
+}
+
+const fn host_byte_ok(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'.' | b'-')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
@@ -297,6 +347,7 @@ pub struct DeviceConfig {
     pub telemetry: TelemetryConfig,
     pub neighbor_info: NeighborInfoConfig,
     pub position: Option<SavedPosition>,
+    pub ntp_server: NtpServer,
 }
 
 impl DeviceConfig {
@@ -307,6 +358,7 @@ impl DeviceConfig {
         telemetry: TelemetryConfig::FACTORY,
         neighbor_info: NeighborInfoConfig::FACTORY,
         position: None,
+        ntp_server: NtpServer::FACTORY,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
@@ -325,6 +377,9 @@ impl DeviceConfig {
         if let Some(pos) = self.position
             && pos.precision_bits > 32
         {
+            return Err(PersistError::Invalid);
+        }
+        if NtpServer::from_bytes(self.ntp_server.as_bytes()) != Some(self.ntp_server) {
             return Err(PersistError::Invalid);
         }
         Ok(())
@@ -401,6 +456,10 @@ impl DeviceConfig {
                 *b = pos.precision_bits;
             }
         }
+        if let Some(b) = payload.get_mut(NTP_LEN) {
+            *b = self.ntp_server.len;
+        }
+        copy_at(&mut payload, NTP_HOST, &self.ntp_server.host)?;
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
         copy_at(dst, 4, &VERSION.to_le_bytes())?;
@@ -512,6 +571,14 @@ impl DeviceConfig {
                 )),
             })
         };
+        let ntp_len = *payload.get(NTP_LEN).ok_or(PersistError::Corrupt)?;
+        let ntp_host = payload
+            .get(NTP_HOST..NTP_HOST.saturating_add(NTP_SERVER_MAX))
+            .ok_or(PersistError::Corrupt)?;
+        let ntp_bytes = ntp_host
+            .get(..usize::from(ntp_len))
+            .ok_or(PersistError::Corrupt)?;
+        let ntp_server = NtpServer::from_bytes(ntp_bytes).ok_or(PersistError::Invalid)?;
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
@@ -526,6 +593,7 @@ impl DeviceConfig {
             telemetry,
             neighbor_info,
             position,
+            ntp_server,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -703,6 +771,7 @@ mod tests {
                 telemetry: TelemetryConfig::FACTORY,
                 neighbor_info: NeighborInfoConfig::FACTORY,
                 position: None,
+                ntp_server: NtpServer::FACTORY,
             }
         );
         DeviceConfig::FACTORY.validate().unwrap();
@@ -833,6 +902,7 @@ mod tests {
                     telemetry: TelemetryConfig::FACTORY,
                     neighbor_info: NeighborInfoConfig::FACTORY,
                     position: None,
+                    ntp_server: NtpServer::FACTORY,
                 };
                 assert_eq!(cfg.validate(), Ok(()), "case: {}", case.name);
             } else {
@@ -978,6 +1048,53 @@ mod tests {
             DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
             cfg
         );
+    }
+
+    #[test]
+    fn persist_ntp_server_round_trip() {
+        struct Case {
+            name: &'static str,
+            host: &'static [u8],
+        }
+        let cases = [
+            Case {
+                name: "factory",
+                host: b"meshtastic.pool.ntp.org",
+            },
+            Case {
+                name: "cloudflare",
+                host: b"time.cloudflare.com",
+            },
+            Case {
+                name: "ipv4",
+                host: b"1.2.3.4",
+            },
+        ];
+        for case in cases {
+            let ntp_server = NtpServer::from_bytes(case.host).unwrap();
+            let cfg = DeviceConfig {
+                ntp_server,
+                ..DeviceConfig::FACTORY
+            };
+            let mut buf = [0u8; PERSIST_MAX];
+            let n = cfg.encode_persist(&mut buf).unwrap();
+            assert_eq!(
+                DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
+                cfg,
+                "{}",
+                case.name
+            );
+            assert_eq!(cfg.ntp_server.as_bytes(), case.host, "{}", case.name);
+        }
+        assert_eq!(NtpServer::FACTORY.as_bytes(), b"meshtastic.pool.ntp.org");
+        assert_eq!(NtpServer::from_bytes(b""), None);
+        assert_eq!(NtpServer::from_bytes(b".bad"), None);
+        assert_eq!(NtpServer::from_bytes(b"bad."), None);
+        assert_eq!(NtpServer::from_bytes(b"has space.com"), None);
+        assert_eq!(NtpServer::from_bytes(&[b'a'; NTP_SERVER_MAX + 1]), None);
+        let mut dirty = DeviceConfig::FACTORY;
+        dirty.ntp_server.len = 0;
+        assert_eq!(dirty.validate(), Err(PersistError::Invalid));
     }
 
     #[test]

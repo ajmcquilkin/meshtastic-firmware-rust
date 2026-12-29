@@ -7,6 +7,7 @@ pub mod contract;
 pub mod control;
 pub mod mux;
 mod run;
+pub mod sntp;
 pub mod sx1262;
 pub mod udp_mesh;
 

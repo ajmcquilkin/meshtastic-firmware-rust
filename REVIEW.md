@@ -36,7 +36,7 @@ Invariants relied on by `core/node` or `shells/shared` go in `shells/shared/src/
 
 Thin-adapter rule and current surfaces: `AGENTS.md`. Do not invent per-transport command endpoints.
 
-RAK4631 DeviceConfig persist is one 4 KiB NVMC page at `0xF2000..0xF3000` (`MCFG` + version + length + CRC-32 + packed `LoRaConfig` including `hop_limit`, `ConfigExt`, `Owner`, `TelemetryConfig`, `NeighborInfoConfig`, and optional `SavedPosition`). It sits after DFU (`0x8F000..0xF2000`) and before Adafruit settings (`0xF4000..0x100000`) with a 4 KiB unused gap at `0xF3000..0xF4000`, so it does not overlap SoftDevice, embassy-boot, `BOOTLOADER_STATE`, ACTIVE, or DFU. Blank, corrupt, or version-mismatched flash loads factory default (`tx_enabled = false`).
+RAK4631 DeviceConfig persist is one 4 KiB NVMC page at `0xF2000..0xF3000` (`MCFG` + version + length + CRC-32 + packed `LoRaConfig` including `hop_limit`, `ConfigExt`, `Owner`, `TelemetryConfig`, `NeighborInfoConfig`, optional `SavedPosition`, and `NtpServer`). It sits after DFU (`0x8F000..0xF2000`) and before Adafruit settings (`0xF4000..0x100000`) with a 4 KiB unused gap at `0xF3000..0xF4000`, so it does not overlap SoftDevice, embassy-boot, `BOOTLOADER_STATE`, ACTIVE, or DFU. Blank, corrupt, or version-mismatched flash loads factory default (`tx_enabled = false`).
 
 ## `main` is completely working
 
