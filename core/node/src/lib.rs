@@ -230,7 +230,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             Event::Tick => self.pump_tx(now),
             Event::TransmitDone => {
                 self.router.transmit_done(now, &mut self.rng);
-                self.pump_tx(now)
+                None
             }
             Event::ChannelBusy => {
                 self.router.channel_busy(now, &mut self.rng);

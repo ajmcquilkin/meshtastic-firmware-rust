@@ -17,6 +17,7 @@ pub struct TxSlot {
     pub snr: Snr,
     pub seq: u16,
     pub on_air: bool,
+    pub tx_after: Instant,
 }
 
 pub struct TxQueue {
@@ -64,15 +65,15 @@ impl TxQueue {
             .and_then(|i| self.slots.get(i).and_then(|s| s.as_ref()))
     }
 
-    pub fn take_due(&mut self, now: Instant, transmit_at: Instant) -> Option<&Frame> {
-        if now < transmit_at {
-            return None;
-        }
+    pub fn take_due(&mut self, now: Instant) -> Option<&Frame> {
         if self.on_air() {
             return None;
         }
         let idx = self.best_waiting_index()?;
         let slot = self.slots.get_mut(idx).and_then(|s| s.as_mut())?;
+        if now < slot.tx_after {
+            return None;
+        }
         slot.on_air = true;
         Some(&slot.frame)
     }
@@ -85,8 +86,19 @@ impl TxQueue {
         self.slots.get_mut(idx).and_then(Option::take)
     }
 
-    pub fn cancel_on_air(&mut self) -> Option<TxSlot> {
-        self.finish_on_air()
+    pub fn release_on_air(&mut self) -> Option<&mut TxSlot> {
+        let idx = self
+            .slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|slot| slot.on_air))?;
+        let slot = self.slots.get_mut(idx).and_then(|s| s.as_mut())?;
+        slot.on_air = false;
+        Some(slot)
+    }
+
+    pub fn best_waiting_mut(&mut self) -> Option<&mut TxSlot> {
+        let idx = self.best_waiting_index()?;
+        self.slots.get_mut(idx).and_then(|s| s.as_mut())
     }
 
     pub fn note_dupe(&mut self, from: u32, id: u32) -> bool {

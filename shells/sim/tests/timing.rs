@@ -6,6 +6,43 @@ fn n(v: u32) -> NodeNum {
 }
 
 #[test]
+fn busy_channel_requeues_then_sends() {
+    let mut sim = Sim::new(0xCAD0_0001);
+    let a = n(0x0A);
+    let b = n(0x0B);
+    let ia = sim.add_node(a, 1, &[1]).expect("a");
+    let ib = sim.add_node(b, 2, &[1]).expect("b");
+    sim.link(ia, ib, Snr::from_db(6), 0, 0);
+    sim.send_text(
+        ia,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::ZERO,
+        b"hold",
+    )
+    .expect("a");
+    sim.send_text(
+        ib,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::ZERO,
+        b"wait",
+    )
+    .expect("b");
+    sim.run_until(Instant::from_millis(20_000));
+    assert!(
+        sim.txs.iter().any(|t| t.sender == b),
+        "busy CAD must requeue, not drop"
+    );
+    assert_eq!(
+        sim.deliveries_for(a)
+            .filter(|d| decode_text(&d.plaintext).is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn lost_packet_is_not_delivered() {
     let mut sim = Sim::new(0x1055_0001);
     let a = n(0x0A);
