@@ -1,0 +1,144 @@
+#![no_std]
+#![no_main]
+
+mod board;
+mod client;
+mod clock;
+mod logbuf;
+mod net;
+mod node_store;
+mod radio;
+mod rng;
+
+use embassy_executor::Spawner;
+use embassy_net::{Config, StackResources};
+use embassy_nrf::gpio::{Level, Output, OutputDrive};
+use embassy_nrf::rng::Rng;
+use embassy_nrf::spim::{self, Spim};
+use embassy_nrf::wdt::{self, HaltConfig, SleepConfig, Watchdog};
+use embassy_nrf::{bind_interrupts, peripherals};
+use embassy_time::{Duration, Timer};
+use mesh_node::{ChannelCipher, Node};
+use mesh_router::{Modem, Rng as MeshRng};
+use mesh_shell_shared::run;
+use panic_reset as _;
+use static_cell::StaticCell;
+
+use crate::client::{ChannelClient, TextOut};
+use crate::clock::EmbassyClock;
+use crate::node_store::BoardStore;
+use crate::radio::UdpMeshRadio;
+use crate::rng::HwRng;
+
+bind_interrupts!(struct Irqs {
+    SPIM3 => spim::InterruptHandler<peripherals::SPI3>;
+    RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
+});
+
+static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+static RX_META: StaticCell<[embassy_net::udp::PacketMetadata; 4]> = StaticCell::new();
+static TX_META: StaticCell<[embassy_net::udp::PacketMetadata; 4]> = StaticCell::new();
+static RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
+static TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
+
+#[embassy_executor::main]
+async fn main(spawner: Spawner) {
+    let p = embassy_nrf::init(Default::default());
+
+    // WisBlock 3V3_S is gated by P1.02 (WB_IO2). RAK13800 needs it high before SPI.
+    let _io_power = net::enable_io_power(p.P1_02);
+    Timer::after(Duration::from_millis(20)).await;
+
+    let led = Output::new(p.P1_03, Level::Low, OutputDrive::Standard);
+    // Must match bootloader WatchdogFlash: 30 s, Sleep=RUN, Halt=PAUSE, one RR handle.
+    let wdt_cfg = wdt::Config::try_new(&p.WDT).unwrap_or_else(|| {
+        let mut cfg = wdt::Config::default();
+        cfg.timeout_ticks = 32768 * 30;
+        cfg.action_during_sleep = SleepConfig::RUN;
+        cfg.action_during_debug_halt = HaltConfig::PAUSE;
+        cfg
+    });
+    let wdt_handle = match Watchdog::try_new(p.WDT, wdt_cfg) {
+        Ok((_wdt, [handle])) => handle,
+        Err(_) => loop {
+            Timer::after(Duration::from_secs(1)).await;
+        },
+    };
+
+    let mut spim_cfg = spim::Config::default();
+    spim_cfg.frequency = spim::Frequency::M8;
+    // RAK13800 W5100S on WisBlock IO SPI: SCK P0.03, MISO P0.29, MOSI P0.30, CS P0.26.
+    let spim = Spim::new(p.SPI3, Irqs, p.P0_03, p.P0_29, p.P0_30, spim_cfg);
+    let mac = board::mac_addr();
+    // RST P0.21 (WB_IO3), INT P0.10 (WB_IO6, NFC pin; crate enables nfc-pins-as-gpio).
+    let (device, eth_runner) = net::bring_up_wiznet(spim, p.P0_26, p.P0_21, p.P0_10, mac).await;
+    net::spawn_or_reset(&spawner, spawner.spawn(net::ethernet_task(eth_runner)));
+
+    let mut hw_rng = HwRng::new(Rng::new(p.RNG, Irqs));
+    let seed = u64::from(MeshRng::next_u32(&mut hw_rng))
+        | (u64::from(MeshRng::next_u32(&mut hw_rng)) << 32);
+    let (stack, net_runner) = embassy_net::new(
+        device,
+        Config::dhcpv4(Default::default()),
+        RESOURCES.init(StackResources::new()),
+        seed,
+    );
+    net::spawn_or_reset(&spawner, spawner.spawn(net::net_task(net_runner)));
+
+    logbuf::log(b"dhcp wait");
+    let ip = net::wait_ipv4(stack).await;
+    logbuf::log_ip(b"ipv4 ", ip);
+
+    let flash = net::init_flash(p.NVMC);
+    if net::confirm_boot(flash).await {
+        net::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(wdt_handle, led)));
+    }
+    net::join_mesh(stack).await;
+
+    net::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));
+    net::spawn_or_reset(&spawner, spawner.spawn(net::http_task(stack, flash)));
+
+    let self_num = board::node_num();
+    logbuf::log_u32(b"node ", self_num.get());
+
+    let sock = {
+        let rx_meta = RX_META.init(radio::empty_meta());
+        let tx_meta = TX_META.init(radio::empty_meta());
+        let rx_buf = RX_BUF.init([0; 1024]);
+        let tx_buf = TX_BUF.init([0; 1024]);
+        match net::mesh_socket(stack, rx_meta, rx_buf, tx_meta, tx_buf) {
+            Some(s) => s,
+            None => {
+                logbuf::log(b"udp bind fail");
+                loop {
+                    Timer::after(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    };
+
+    let cipher = match ChannelCipher::psk("LongFast", &[1]) {
+        Ok(c) => c,
+        Err(_) => loop {
+            Timer::after(Duration::from_secs(1)).await;
+        },
+    };
+    let mut node: Node<ChannelCipher, BoardStore, HwRng> = Node::new(
+        self_num,
+        Modem::LONG_FAST,
+        cipher,
+        BoardStore::new(),
+        hw_rng,
+    );
+    let mut radio = UdpMeshRadio::new(sock, self_num);
+    let clock = EmbassyClock;
+    let mut client = ChannelClient::new(mesh_wire::Hops::DEFAULT);
+    if let Some(msg) = TextOut::from_bytes(b"rak4631-up") {
+        let _ = client::SEND.try_send(msg);
+    }
+    logbuf::log(b"run");
+    let _ = run(&mut node, &mut radio, &clock, &mut client).await;
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}

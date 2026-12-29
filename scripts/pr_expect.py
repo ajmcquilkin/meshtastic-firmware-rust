@@ -33,7 +33,8 @@ def is_prod_src(path: str) -> bool:
 
 def lint_names(inner: str) -> list[str]:
     names: list[str] = []
-    for match in LINT_RE.finditer(inner):
+    lint_list = re.split(r"\breason\s*=", inner, maxsplit=1)[0]
+    for match in LINT_RE.finditer(lint_list):
         token = match.group(0)
         if token == "reason":
             continue

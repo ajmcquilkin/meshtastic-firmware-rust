@@ -19,7 +19,10 @@ PROD_CLIPPY=(
   -D warnings
 )
 
-mapfile -t THUMB_PKGS < <(python3 scripts/source_gates.py --list-thumb-packages)
+THUMB_PKGS=()
+while IFS= read -r line; do
+  THUMB_PKGS+=("$line")
+done < <(python3 scripts/source_gates.py --list-thumb-packages)
 if ((${#THUMB_PKGS[@]} == 0)); then
   echo "verify.sh: no thumb packages discovered" >&2
   exit 1
@@ -34,3 +37,24 @@ for crate in "${THUMB_PKGS[@]}"; do
   cargo check --locked -p "$crate" --no-default-features --target thumbv7em-none-eabihf
 done
 cargo test --locked --workspace
+
+# shells/rak4631 is excluded from the host workspace. It is thumb-only.
+# -F unsafe_code is omitted: embassy-boot BootLoader::load remaps VTOR (item-scoped #[expect]).
+RAK_CLIPPY=(
+  -F clippy::allow_attributes
+  -F clippy::unwrap_used
+  -F clippy::expect_used
+  -F clippy::panic
+  -F clippy::indexing_slicing
+  -F clippy::todo
+  -F clippy::unimplemented
+  -D clippy::allow_attributes_without_reason
+  -D warnings
+)
+(
+  cd shells/rak4631
+  cargo fmt --all --check
+  cargo clippy --locked --workspace --bins --target thumbv7em-none-eabihf -- "${RAK_CLIPPY[@]}"
+  cargo build --locked --workspace --bins --target thumbv7em-none-eabihf
+  python3 ../../scripts/rak4631_link_check.py
+)
