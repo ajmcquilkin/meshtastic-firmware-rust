@@ -12,8 +12,9 @@ use mesh_shell_shared::Radio;
 use mesh_shell_shared::sx1262::{
     self, IRQ_ALL, IRQ_CAD_MASK, IRQ_RX_MASK, IRQ_TX_MASK, OP_CLR_IRQ, OP_GET_IRQ,
     OP_GET_PACKET_STATUS, OP_GET_RX_BUFFER, OP_READ_BUFFER, OP_SET_CAD, OP_SET_CAD_PARAMS,
-    OP_SET_DIO_IRQ, OP_SET_PACKET, OP_WRITE_BUFFER, cad_busy, cad_params, cmd_bytes6, cmd_bytes7,
-    cmd_set_rx, cmd_set_tx, dio_irq, packet_params, packet_status_to_signal, rx_ok, tx_ok,
+    OP_SET_DIO_IRQ, OP_SET_PACKET, OP_SET_STANDBY, OP_WRITE_BUFFER, STDBY_RC, cad_busy, cad_params,
+    cmd_bytes6, cmd_bytes7, cmd_set_rx, cmd_set_tx, dio_irq, packet_params,
+    packet_status_to_signal, rx_ok, tx_ok,
 };
 use mesh_wire::Frame;
 
@@ -199,7 +200,21 @@ impl Sx1262Radio {
         }
     }
 
-    async fn cad_then_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
+    /// Drop a stale DIO1 IRQ so `wait_for_high` cannot complete before CAD/TX starts.
+    async fn idle_for_tx(&mut self) -> Result<(), RadioError> {
+        self.write_cmd(OP_SET_STANDBY, &[STDBY_RC]).await?;
+        self.clear_irq().await?;
+        if self.dio1.is_high() {
+            let _ = with_timeout(Duration::from_millis(50), self.dio1.wait_for_low()).await;
+        }
+        if self.dio1.is_high() {
+            Err(RadioError)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn run_cad(&mut self) -> Result<bool, RadioError> {
         self.write_cmd(OP_SET_DIO_IRQ, &dio_irq(IRQ_CAD_MASK))
             .await?;
         let params = cmd_bytes7(OP_SET_CAD_PARAMS, cad_params());
@@ -207,15 +222,17 @@ impl Sx1262Radio {
         self.write_cmd(OP_SET_CAD, &[]).await?;
         if self.wait_dio1(200).await.is_err() {
             let _ = self.clear_irq().await;
-            let _ = self.enter_rx().await;
             return Err(RadioError);
         }
         let irq = self.irq_status().await.unwrap_or(0);
         let _ = self.clear_irq().await;
-        if cad_busy(irq) {
-            let _ = self.enter_rx().await;
-            return Err(RadioError);
+        if self.dio1.is_high() {
+            let _ = with_timeout(Duration::from_millis(50), self.dio1.wait_for_low()).await;
         }
+        Ok(cad_busy(irq))
+    }
+
+    async fn emit_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
         let bytes = frame.as_bytes();
         let len = u8::try_from(bytes.len()).map_err(|_| RadioError)?;
         self.write_buffer(bytes).await?;
@@ -223,16 +240,59 @@ impl Sx1262Radio {
         self.write_cmd(pkt.opcode, pkt.args()).await?;
         self.write_cmd(OP_SET_DIO_IRQ, &dio_irq(IRQ_TX_MASK))
             .await?;
+        if self.dio1.is_high() {
+            let _ = with_timeout(Duration::from_millis(50), self.dio1.wait_for_low()).await;
+        }
         let tx = cmd_set_tx();
         self.write_cmd(tx.opcode, tx.args()).await?;
         let dio = self.wait_dio1(3_000).await;
         let irq = self.irq_status().await.unwrap_or(0);
         let _ = self.clear_irq().await;
-        let _ = self.enter_rx().await;
         if dio.is_err() || !tx_ok(irq) {
-            return Err(RadioError);
+            logbuf::log_u32(b"lora tx fail irq=", u32::from(irq));
+            Err(RadioError)
+        } else {
+            Ok(())
         }
-        Ok(())
+    }
+
+    async fn cad_then_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
+        logbuf::log(b"lora tx");
+        if let Ok(header) = frame.header()
+            && let Some(id) = header.id
+        {
+            logbuf::log_u32(b"lora tx id=", id.get());
+        }
+        // Last two rounds skip CAD: MuxRadio treats LoRa Err + UDP Ok as success,
+        // so a single CAD miss would never retry at the router.
+        for round in 0..6u8 {
+            if self.idle_for_tx().await.is_err() {
+                logbuf::log(b"lora tx dio stuck");
+                Timer::after(Duration::from_millis(20)).await;
+                continue;
+            }
+            if round < 4 {
+                match self.run_cad().await {
+                    Ok(true) => {
+                        logbuf::log(b"lora cad busy");
+                        Timer::after(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        logbuf::log(b"lora cad timeout");
+                        continue;
+                    }
+                }
+            }
+            if self.emit_tx(frame).await.is_ok() {
+                logbuf::log(b"lora tx ok");
+                let _ = self.enter_rx().await;
+                return Ok(());
+            }
+        }
+        let _ = self.enter_rx().await;
+        Err(RadioError)
     }
 
     async fn take_rx(&mut self) -> Result<bool, RadioError> {
