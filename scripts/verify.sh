@@ -62,11 +62,14 @@ RAK_CLIPPY=(
 (
   cd shells/rak4631
   cargo fmt --all --check
-  cargo clippy --locked --workspace --bins --target thumbv7em-none-eabihf -- "${RAK_CLIPPY[@]}"
+  cargo clippy --locked --workspace --lib --bins --target thumbv7em-none-eabihf -- "${RAK_CLIPPY[@]}"
   cargo build --locked --workspace --bins --target thumbv7em-none-eabihf
   python3 ../../scripts/rak4631_link_check.py
   python3 ../../scripts/rak4631_uf2.py \
     target/thumbv7em-none-eabihf/debug/mesh-rak4631-boot \
     target/thumbv7em-none-eabihf/debug/mesh-rak4631 \
     -o /tmp/mesh-rak4631-verify.uf2
+  HOST="$(rustc -vV | sed -n 's/^host: //p')"
+  cargo clippy --locked -p mesh-rak4631-ota --tests --target "$HOST" -- -D warnings
+  cargo test --locked -p mesh-rak4631-ota --target "$HOST"
 )

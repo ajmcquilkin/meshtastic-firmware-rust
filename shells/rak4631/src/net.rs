@@ -19,14 +19,13 @@ use embassy_sync::mutex::Mutex;
 use embassy_time::{Delay, Duration, Timer};
 use embedded_hal_bus::spi::ExclusiveDevice;
 use embedded_io_async::Write;
+use mesh_rak4631_ota::{ACTIVE_BYTES, HEADER_LEN, Header, ImageSource, OtaError, read_exact};
 use static_cell::StaticCell;
 
 use crate::client::{self, TextOut};
 use crate::logbuf;
+use crate::ota_apply::apply_ota;
 use crate::radio::{MESH_GROUP, MESH_GROUP_SCOPED, MESH_PORT};
-
-// ld/app.x FLASH LENGTH. DFU is 396K; embassy-boot copies DFU into this slot.
-const ACTIVE_BYTES: usize = 392 * 1024;
 
 type EthSpi = ExclusiveDevice<Spim<'static>, Output<'static>, Delay>;
 pub type WiznetRunner = Runner<'static, W5100S, EthSpi, Input<'static>, Output<'static>>;
@@ -249,15 +248,54 @@ async fn write_status(sock: &mut TcpSocket<'_>, stack: Stack<'static>) -> Result
     pos = copy(
         &mut body,
         pos,
-        b"mesh=224.0.0.69:4403\nlogs=tcp/4404\nota=POST /ota\nsend=POST /send\n",
+        b"mesh=224.0.0.69:4403\nlogs=tcp/4404\nota=POST /ota MOTA\nsend=POST /send\nusb=cdc MOTA\n",
     );
     let slice = body.get(..pos).unwrap_or(&[]);
     write_http(sock, b"200 OK", b"text/plain", slice).await
 }
 
+struct HttpSrc<'a, 's> {
+    sock: &'a mut TcpSocket<'s>,
+    prefix: &'a [u8],
+    off: usize,
+}
+
+impl ImageSource for HttpSrc<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, OtaError> {
+        if self.off < self.prefix.len() {
+            let src = self.prefix.get(self.off..).unwrap_or(&[]);
+            let n = core::cmp::min(buf.len(), src.len());
+            let dst = buf.get_mut(..n).ok_or(OtaError::Align)?;
+            let src = src.get(..n).ok_or(OtaError::Align)?;
+            dst.copy_from_slice(src);
+            self.off = self.off.saturating_add(n);
+            return Ok(n);
+        }
+        match self.sock.read(buf).await {
+            Ok(n) => Ok(n),
+            Err(_) => Err(OtaError::Source),
+        }
+    }
+}
+
+fn ota_http_status(err: OtaError) -> (&'static [u8], &'static [u8]) {
+    match err {
+        OtaError::Empty | OtaError::Magic | OtaError::Version => {
+            (b"400 Bad Request", b"need MOTA signed image\n")
+        }
+        OtaError::Oversize => (b"413 Payload Too Large", b"size\n"),
+        OtaError::Truncated => (b"400 Bad Request", b"trunc\n"),
+        OtaError::Crc | OtaError::Signature => (b"422 Unprocessable Entity", b"sig\n"),
+        OtaError::Busy => (b"503 Service Unavailable", b"busy\n"),
+        OtaError::Align | OtaError::Write | OtaError::Source => {
+            (b"500 Internal Server Error", b"ota write fail\n")
+        }
+    }
+}
+
 async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static FlashMutex) {
     sock.set_timeout(None);
-    let Some(len) = content_length(first) else {
+    let Some(total) = content_length(first) else {
         let _ = write_http(
             sock,
             b"411 Length Required",
@@ -267,107 +305,46 @@ async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static Flas
         .await;
         return;
     };
-    if len == 0 || len > ACTIVE_BYTES {
+    if total < HEADER_LEN || total > HEADER_LEN.saturating_add(ACTIVE_BYTES) {
         let _ = write_http(sock, b"413 Payload Too Large", b"text/plain", b"size\n").await;
         return;
     }
-    let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
-    let mut magic = [0u8; 4];
-    let mut updater = FirmwareUpdater::new(config, &mut magic);
-    let mut page = [0xFFu8; 256];
-    let mut fill = 0usize;
-    let mut offset = 0usize;
-    let mut remaining = len;
-    let mut incoming = [0u8; 512];
-    let mut in_len = 0usize;
-    let mut in_off = 0usize;
-    if let Some(b) = body_after(first) {
-        let n = core::cmp::min(b.len(), incoming.len());
-        if let (Some(d), Some(s)) = (incoming.get_mut(..n), b.get(..n)) {
-            d.copy_from_slice(s);
-            in_len = n;
-        }
-    }
-
-    let mut fail = false;
-    while remaining > 0 && !fail {
-        if in_off >= in_len {
-            match sock.read(&mut incoming).await {
-                Ok(0) | Err(_) => {
-                    fail = true;
-                    break;
-                }
-                Ok(n) => {
-                    in_len = n;
-                    in_off = 0;
-                }
-            }
-        }
-        let avail = in_len.saturating_sub(in_off);
-        let take = core::cmp::min(
-            remaining,
-            core::cmp::min(avail, page.len().saturating_sub(fill)),
-        );
-        if let (Some(dst), Some(src)) = (
-            page.get_mut(fill..fill.saturating_add(take)),
-            incoming.get(in_off..in_off.saturating_add(take)),
-        ) {
-            dst.copy_from_slice(src);
-            fill = fill.saturating_add(take);
-            remaining = remaining.saturating_sub(take);
-            in_off = in_off.saturating_add(take);
-        } else {
-            fail = true;
-            break;
-        }
-        if fill == page.len() || remaining == 0 {
-            let write_len = if remaining == 0 {
-                core::cmp::max(fill.saturating_add(3) & !3, 4)
-            } else {
-                fill
-            };
-            if write_len % 4 != 0 {
-                fail = true;
-                break;
-            }
-            let Some(chunk) = page.get(..write_len) else {
-                fail = true;
-                break;
-            };
-            if updater.write_firmware(offset, chunk).await.is_err() {
-                fail = true;
-                break;
-            }
-            offset = offset.saturating_add(write_len);
-            page = [0xFF; 256];
-            fill = 0;
-        }
-    }
-
-    if fail {
-        let _ = write_http(
-            sock,
-            b"500 Internal Server Error",
-            b"text/plain",
-            b"ota write fail\n",
-        )
-        .await;
+    let leftover = body_after(first).unwrap_or(&[]);
+    let mut src = HttpSrc {
+        sock,
+        prefix: leftover,
+        off: 0,
+    };
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    if read_exact(&mut src, &mut hdr_buf).await.is_err() {
+        let _ = write_http(src.sock, b"400 Bad Request", b"text/plain", b"trunc\n").await;
         return;
     }
-    if updater.mark_updated().await.is_err() {
-        let _ = write_http(
-            sock,
-            b"500 Internal Server Error",
-            b"text/plain",
-            b"mark_updated fail\n",
-        )
-        .await;
+    let header = match Header::decode(&hdr_buf) {
+        Ok(h) => h,
+        Err(e) => {
+            let (st, body) = ota_http_status(e);
+            let _ = write_http(src.sock, st, b"text/plain", body).await;
+            return;
+        }
+    };
+    let want = HEADER_LEN.saturating_add(header.image_len as usize);
+    if total < want {
+        let _ = write_http(src.sock, b"400 Bad Request", b"text/plain", b"trunc\n").await;
         return;
     }
-    logbuf::log(b"ota marked");
-    let _ = write_http(sock, b"200 OK", b"text/plain", b"updated; rebooting\n").await;
-    finish_http(sock).await;
-    cortex_m::peripheral::SCB::sys_reset();
+    match apply_ota(&mut src, flash, &header).await {
+        Ok(()) => {
+            logbuf::log(b"ota marked");
+            let _ = write_http(src.sock, b"200 OK", b"text/plain", b"updated; rebooting\n").await;
+            finish_http(src.sock).await;
+            cortex_m::peripheral::SCB::sys_reset();
+        }
+        Err(e) => {
+            let (st, body) = ota_http_status(e);
+            let _ = write_http(src.sock, st, b"text/plain", body).await;
+        }
+    }
 }
 
 async fn finish_http(sock: &mut TcpSocket<'_>) {

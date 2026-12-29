@@ -21,4 +21,28 @@ fn main() {
     println!("cargo:rerun-if-changed=ld/app.x");
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
+
+    println!("cargo:rerun-if-env-changed=OTA_VERIFY_PUBKEY");
+    let pubkey_path = env::var_os("OTA_VERIFY_PUBKEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("keys/dev.pub"));
+    println!("cargo:rerun-if-changed={}", pubkey_path.display());
+    let Ok(bytes) = std::fs::read(&pubkey_path) else {
+        eprintln!("OTA verify pubkey missing: {}", pubkey_path.display());
+        exit(1);
+    };
+    if bytes.len() != 32 {
+        eprintln!(
+            "OTA verify pubkey must be 32 bytes, got {} from {}",
+            bytes.len(),
+            pubkey_path.display()
+        );
+        exit(1);
+    }
+    let Ok(mut pubfile) = File::create(out.join("ota.pub")) else {
+        exit(1);
+    };
+    if pubfile.write_all(&bytes).is_err() {
+        exit(1);
+    }
 }
