@@ -193,6 +193,39 @@ pub fn radius_for_mean_degree(n: usize, field: u32, mean_degree: u32) -> u32 {
     u32::try_from(integer_sqrt(num / den)).unwrap_or(u32::MAX)
 }
 
+pub fn hop_distances(adj: &[Vec<usize>], source: usize) -> Vec<Option<u32>> {
+    let mut dist = vec![None; adj.len()];
+    if adj.get(source).is_none() {
+        return dist;
+    }
+    if let Some(slot) = dist.get_mut(source) {
+        *slot = Some(0);
+    }
+    let mut q = vec![source];
+    let mut head = 0usize;
+    while let Some(&i) = q.get(head) {
+        head = head.saturating_add(1);
+        let Some(d) = dist.get(i).copied().flatten() else {
+            continue;
+        };
+        let next = d.saturating_add(1);
+        let Some(nbrs) = adj.get(i) else {
+            continue;
+        };
+        for &j in nbrs {
+            let Some(slot) = dist.get_mut(j) else {
+                continue;
+            };
+            if slot.is_some() {
+                continue;
+            }
+            *slot = Some(next);
+            q.push(j);
+        }
+    }
+    dist
+}
+
 pub fn connected_component(adj: &[Vec<usize>], source: usize) -> Vec<usize> {
     if adj.get(source).is_none() {
         return Vec::new();
@@ -332,6 +365,52 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn hop_distances_table() {
+        struct Case {
+            name: &'static str,
+            adj: &'static [&'static [usize]],
+            source: usize,
+            want: &'static [Option<u32>],
+        }
+        let cases = [
+            Case {
+                name: "line",
+                adj: &[&[1], &[0, 2], &[1, 3], &[2]],
+                source: 0,
+                want: &[Some(0), Some(1), Some(2), Some(3)],
+            },
+            Case {
+                name: "line_from_end",
+                adj: &[&[1], &[0, 2], &[1, 3], &[2]],
+                source: 3,
+                want: &[Some(3), Some(2), Some(1), Some(0)],
+            },
+            Case {
+                name: "split",
+                adj: &[&[1], &[0], &[3], &[2]],
+                source: 0,
+                want: &[Some(0), Some(1), None, None],
+            },
+            Case {
+                name: "star",
+                adj: &[&[1, 2, 3], &[0], &[0], &[0]],
+                source: 0,
+                want: &[Some(0), Some(1), Some(1), Some(1)],
+            },
+            Case {
+                name: "missing_source",
+                adj: &[&[1], &[0]],
+                source: 9,
+                want: &[None, None],
+            },
+        ];
+        for case in cases {
+            let adj: Vec<Vec<usize>> = case.adj.iter().map(|r| r.to_vec()).collect();
+            assert_eq!(hop_distances(&adj, case.source), case.want, "{}", case.name);
         }
     }
 

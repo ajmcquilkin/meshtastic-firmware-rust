@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_wire::{Hops, PacketId};
 
-use crate::topology::{GeomSpec, connected_component, mean_degree_milli};
+use crate::radio::DropReason;
+use crate::topology::{GeomSpec, connected_component, hop_distances, mean_degree_milli};
 use crate::{LoggedTx, NodeNum, Sim};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +19,14 @@ pub struct Metrics {
     pub delivered: usize,
     pub delivery_numer: u32,
     pub delivery_denom: u32,
+    pub hop_ball: usize,
+    pub hop_ball_delivered: usize,
+    pub hop_delivery_numer: u32,
+    pub hop_delivery_denom: u32,
+    pub miss_out_of_range: usize,
+    pub miss_collision: usize,
+    pub miss_loss: usize,
+    pub beyond_hop_delivered: usize,
     pub flood_tx_total: u64,
     pub flood_tx_per_node: Vec<u64>,
     pub duplicate_deliveries: u64,
@@ -105,6 +114,74 @@ impl Metrics {
         let delivery_denom = u32::try_from(component.saturating_sub(1)).unwrap_or(u32::MAX);
         let delivery_numer = u32::try_from(delivered).unwrap_or(u32::MAX);
 
+        let dist = hop_distances(&adj, source);
+        let hop_lim = receive_hop_budget(hop_limit);
+        let mut saw_collision = vec![false; n];
+        let mut saw_loss = vec![false; n];
+        for drop in &sim.drops {
+            if drop.packet_id != Some(flood_id) {
+                continue;
+            }
+            let Some(i) = sim.index_of(drop.peer) else {
+                continue;
+            };
+            match drop.reason {
+                DropReason::Collision => {
+                    if let Some(flag) = saw_collision.get_mut(i) {
+                        *flag = true;
+                    }
+                }
+                DropReason::Loss => {
+                    if let Some(flag) = saw_loss.get_mut(i) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+
+        let mut hop_ball = 0usize;
+        let mut hop_ball_delivered = 0usize;
+        let mut miss_out_of_range = 0usize;
+        let mut miss_collision = 0usize;
+        let mut miss_loss = 0usize;
+        let mut beyond_hop_delivered = 0usize;
+        for i in 0..n {
+            if i == source {
+                continue;
+            }
+            let Some(true) = in_component.get(i).copied() else {
+                continue;
+            };
+            let d = dist.get(i).copied().flatten();
+            let Some(d) = d else {
+                miss_out_of_range = miss_out_of_range.saturating_add(1);
+                continue;
+            };
+            let received = recv_count.get(i).copied().unwrap_or(0) > 0;
+            if d > hop_lim {
+                miss_out_of_range = miss_out_of_range.saturating_add(1);
+                if received {
+                    beyond_hop_delivered = beyond_hop_delivered.saturating_add(1);
+                }
+                continue;
+            }
+            hop_ball = hop_ball.saturating_add(1);
+            if received {
+                hop_ball_delivered = hop_ball_delivered.saturating_add(1);
+                continue;
+            }
+            match classify_hop_miss(
+                saw_collision.get(i).copied().unwrap_or(false),
+                saw_loss.get(i).copied().unwrap_or(false),
+                geom.loss_percent,
+            ) {
+                DropReason::Collision => miss_collision = miss_collision.saturating_add(1),
+                DropReason::Loss => miss_loss = miss_loss.saturating_add(1),
+            }
+        }
+        let hop_delivery_denom = u32::try_from(hop_ball).unwrap_or(u32::MAX);
+        let hop_delivery_numer = u32::try_from(hop_ball_delivered).unwrap_or(u32::MAX);
+
         let horizon_ms = last_ms.max(1);
         let denom = (n as u64).saturating_mul(horizon_ms).max(1);
         let channel_util_permille =
@@ -123,6 +200,14 @@ impl Metrics {
             delivered,
             delivery_numer,
             delivery_denom,
+            hop_ball,
+            hop_ball_delivered,
+            hop_delivery_numer,
+            hop_delivery_denom,
+            miss_out_of_range,
+            miss_collision,
+            miss_loss,
+            beyond_hop_delivered,
             flood_tx_total: flood_tx_per_node.iter().copied().sum(),
             flood_tx_per_node,
             duplicate_deliveries: duplicate_extras(&recv_count),
@@ -147,7 +232,7 @@ impl Metrics {
     }
 
     pub fn markdown_header() -> &'static str {
-        "| n | seed | loss% | delay_ms | radius | degree | hops | links | comp | delivered | ratio | flood_tx | tx_min | tx_max | dups | coll | p50_ms | p95_ms | max_ms | air_ms | horizon_ms | util‰ | events | trunc |"
+        "| n | seed | loss% | delay_ms | radius | degree | hops | links | comp | delivered | ratio | hop_ball | hop_deliv | hop_ratio | beyond | miss_range | miss_coll | miss_loss | flood_tx | tx_min | tx_max | dups | coll | p50_ms | p95_ms | max_ms | air_ms | horizon_ms | util‰ | events | trunc |"
     }
 
     pub fn markdown_row(&self) -> String {
@@ -162,13 +247,18 @@ impl Metrics {
         } else {
             format!("{}/{}", self.delivery_numer, self.delivery_denom)
         };
+        let hop_ratio = if self.hop_delivery_denom == 0 {
+            "n/a".to_string()
+        } else {
+            format!("{}/{}", self.hop_delivery_numer, self.hop_delivery_denom)
+        };
         let degree = format!(
             "{}.{:03}",
             self.mean_degree_milli / 1000,
             self.mean_degree_milli % 1000
         );
         format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             self.n,
             self.seed,
             self.loss_percent,
@@ -180,6 +270,13 @@ impl Metrics {
             self.component,
             self.delivered,
             ratio,
+            self.hop_ball,
+            self.hop_ball_delivered,
+            hop_ratio,
+            self.beyond_hop_delivered,
+            self.miss_out_of_range,
+            self.miss_collision,
+            self.miss_loss,
             self.flood_tx_total,
             self.flood_tx_min(),
             self.flood_tx_max(),
@@ -209,6 +306,20 @@ pub fn percentile(sorted: &[u64], p: u8) -> Option<u64> {
 
 pub fn duplicate_extras(recv_count: &[u64]) -> u64 {
     recv_count.iter().map(|c| c.saturating_sub(1)).sum()
+}
+
+pub fn receive_hop_budget(hop_limit: Hops) -> u32 {
+    u32::from(hop_limit.as_u8()).saturating_add(1)
+}
+
+pub fn classify_hop_miss(saw_collision: bool, saw_loss: bool, loss_percent: u8) -> DropReason {
+    if saw_collision {
+        DropReason::Collision
+    } else if saw_loss || loss_percent > 0 {
+        DropReason::Loss
+    } else {
+        DropReason::Collision
+    }
 }
 
 impl Sim {
@@ -285,6 +396,96 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(percentile(case.sorted, case.p), case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn receive_hop_budget_table() {
+        struct Case {
+            name: &'static str,
+            hops: u8,
+            want: u32,
+        }
+        let cases = [
+            Case {
+                name: "local",
+                hops: 0,
+                want: 1,
+            },
+            Case {
+                name: "default",
+                hops: 3,
+                want: 4,
+            },
+            Case {
+                name: "max",
+                hops: 7,
+                want: 8,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                receive_hop_budget(Hops::new(case.hops).expect("hops")),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn classify_hop_miss_table() {
+        struct Case {
+            name: &'static str,
+            coll: bool,
+            loss: bool,
+            loss_percent: u8,
+            want: DropReason,
+        }
+        let cases = [
+            Case {
+                name: "local_collision",
+                coll: true,
+                loss: false,
+                loss_percent: 0,
+                want: DropReason::Collision,
+            },
+            Case {
+                name: "collision_wins_over_loss",
+                coll: true,
+                loss: true,
+                loss_percent: 10,
+                want: DropReason::Collision,
+            },
+            Case {
+                name: "local_loss",
+                coll: false,
+                loss: true,
+                loss_percent: 0,
+                want: DropReason::Loss,
+            },
+            Case {
+                name: "lossy_no_offer",
+                coll: false,
+                loss: false,
+                loss_percent: 10,
+                want: DropReason::Loss,
+            },
+            Case {
+                name: "lossless_no_offer",
+                coll: false,
+                loss: false,
+                loss_percent: 0,
+                want: DropReason::Collision,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                classify_hop_miss(case.coll, case.loss, case.loss_percent),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 

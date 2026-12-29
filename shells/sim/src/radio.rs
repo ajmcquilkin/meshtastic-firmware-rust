@@ -18,11 +18,17 @@ struct Air {
     end: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    Collision,
+    Loss,
+}
+
 pub struct RxOffer {
     pub peer: usize,
     pub snr: Snr,
     pub delay_ms: u64,
-    pub collided: bool,
+    pub drop: Option<DropReason>,
 }
 
 pub struct Medium {
@@ -107,23 +113,29 @@ impl Medium {
             if link.loss_percent > 0
                 && self.loss_rng.next_u32() % 100 < u32::from(link.loss_percent)
             {
+                out.push(RxOffer {
+                    peer: link.peer,
+                    snr: link.snr,
+                    delay_ms: link.delay_ms,
+                    drop: Some(DropReason::Loss),
+                });
                 continue;
             }
             let other = self.capture_snr(link.peer, start, end, sender);
-            let collided = match other {
-                Some(snr) if snr > link.snr => true,
+            let drop = match other {
+                Some(snr) if snr > link.snr => Some(DropReason::Collision),
                 Some(snr) if snr == link.snr => {
                     self.collisions = self.collisions.saturating_add(1);
-                    true
+                    Some(DropReason::Collision)
                 }
-                Some(_) => false,
-                None => false,
+                Some(_) => None,
+                None => None,
             };
             out.push(RxOffer {
                 peer: link.peer,
                 snr: link.snr,
                 delay_ms: link.delay_ms,
-                collided,
+                drop,
             });
         }
         out
@@ -178,7 +190,7 @@ mod tests {
         m.begin_tx(2, start, end);
         let offers = m.spread(0, start, end);
         let to_hub = offers.iter().find(|o| o.peer == 1).expect("hub");
-        assert!(to_hub.collided);
+        assert_eq!(to_hub.drop, Some(DropReason::Collision));
         assert!(m.collisions >= 1);
     }
 
@@ -196,8 +208,11 @@ mod tests {
         m.begin_tx(2, start, end);
         let weak = m.spread(0, start, end);
         let strong = m.spread(2, start, end);
-        assert!(weak.iter().find(|o| o.peer == 1).expect("w").collided);
-        assert!(!strong.iter().find(|o| o.peer == 1).expect("s").collided);
+        assert_eq!(
+            weak.iter().find(|o| o.peer == 1).expect("w").drop,
+            Some(DropReason::Collision)
+        );
+        assert_eq!(strong.iter().find(|o| o.peer == 1).expect("s").drop, None);
     }
 
     #[test]
@@ -213,5 +228,21 @@ mod tests {
         assert!(m.cad_busy(1, Instant::from_millis(10)));
         assert!(!m.cad_busy(2, Instant::from_millis(10)));
         assert!(!m.cad_busy(1, Instant::from_millis(50)));
+    }
+
+    #[test]
+    fn full_loss_is_drop_not_deliver() {
+        let mut m = Medium::new(1);
+        m.add_node();
+        m.add_node();
+        m.link(0, 1, Snr::from_db(8), 100, 0);
+        let start = Instant::ZERO;
+        let end = Instant::from_millis(100);
+        m.begin_tx(0, start, end);
+        let offers = m.spread(0, start, end);
+        assert_eq!(
+            offers.iter().map(|o| (o.peer, o.drop)).collect::<Vec<_>>(),
+            vec![(1, Some(DropReason::Loss))]
+        );
     }
 }

@@ -14,21 +14,21 @@ use mesh_data::HeardSlot;
 use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxReport};
 use mesh_router::Modem;
 
-pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
+pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
 pub use mesh_data::{Data, Owner, PortNum, RoutingError};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
     Outgoing, SendError, Snr, TX_QUEUE,
 };
 pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
-pub use metrics::{Metrics, duplicate_extras, percentile};
+pub use metrics::{Metrics, classify_hop_miss, duplicate_extras, percentile, receive_hop_budget};
 pub use node_store::{STORE, SimStore};
-pub use radio::Link;
+pub use radio::{DropReason, Link};
 pub use rng::XorShift32;
 pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
 pub use topology::{
-    GeomEdge, GeomGraph, GeomSpec, connected_component, edge_count_at_radius, integer_sqrt,
-    mean_degree_milli, radius_for_mean_degree, radius_matching_degree,
+    GeomEdge, GeomGraph, GeomSpec, connected_component, edge_count_at_radius, hop_distances,
+    integer_sqrt, mean_degree_milli, radius_for_mean_degree, radius_matching_degree,
 };
 
 use clock::{EventClock, Kind};
@@ -45,6 +45,7 @@ pub struct Sim {
     pub deliveries: Vec<LoggedDelivery>,
     pub heard: Vec<HeardSlot>,
     pub txs: Vec<LoggedTx>,
+    pub drops: Vec<LoggedDrop>,
     events: u64,
     event_cap: u64,
     truncated: bool,
@@ -59,6 +60,7 @@ impl Sim {
             deliveries: Vec::new(),
             heard: Vec::new(),
             txs: Vec::new(),
+            drops: Vec::new(),
             events: 0,
             event_cap: EVENT_CAP,
             truncated: false,
@@ -128,6 +130,25 @@ impl Sim {
 
     pub fn collisions(&self) -> u64 {
         self.radio.collisions
+    }
+
+    pub fn queues_drained(&self, until: Instant) -> bool {
+        (0..self.node_count()).all(|i| {
+            self.node(i).is_some_and(|n| match n.next_wake() {
+                None => true,
+                Some(w) => w > until,
+            })
+        })
+    }
+
+    pub fn hop_limit_increased(&self) -> bool {
+        self.txs
+            .iter()
+            .any(|t| t.header.hop_limit.as_u8() > t.header.hop_start.as_u8())
+            || self
+                .deliveries
+                .iter()
+                .any(|d| d.header.hop_limit.as_u8() > d.header.hop_start.as_u8())
     }
 
     pub fn send_text(
@@ -264,8 +285,23 @@ impl Sim {
             .map(|n| n.modem().airtime_ms(bytes.len()))
             .unwrap_or(0);
         let start = Instant::from_millis(now.as_millis().saturating_sub(u64::from(air)));
+        let packet_id = Frame::parse(bytes)
+            .ok()
+            .and_then(|frame| frame.header().ok())
+            .and_then(|header| header.id);
+        let sender_num = self.nodes.get(sender).map(|n| n.num());
         for offer in self.radio.spread(sender, start, now) {
-            if offer.collided {
+            if let Some(reason) = offer.drop {
+                if let (Some(from), Some(peer)) =
+                    (sender_num, self.nodes.get(offer.peer).map(|n| n.num()))
+                {
+                    self.drops.push(LoggedDrop {
+                        sender: from,
+                        peer,
+                        packet_id,
+                        reason,
+                    });
+                }
                 continue;
             }
             let at = now.saturating_add_millis(offer.delay_ms);
