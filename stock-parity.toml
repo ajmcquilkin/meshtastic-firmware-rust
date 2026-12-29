@@ -85,6 +85,47 @@ stock_file = "src/mesh/PacketHistory.cpp"
 stock_line = 41
 kind = "relay-rules"
 
+[[scenarios]]
+name = "client_cancels_queued_relay_on_lora_dupe"
+stock_version = "2.7.26"
+stock_file = "src/mesh/FloodingRouter.cpp"
+stock_line = 139
+kind = "relay-rules"
+
+[[scenarios]]
+name = "named_next_hop_skips_dupe_cancel"
+stock_version = "2.7.26"
+stock_file = "src/mesh/NextHopRouter.cpp"
+stock_line = 77
+kind = "relay-rules"
+
+[[scenarios]]
+name = "history_keeps_original_next_hop"
+stock_version = "2.7.26"
+stock_file = "src/mesh/PacketHistory.cpp"
+stock_line = 171
+kind = "relay-rules"
+
+[[scenarios]]
+name = "fallback_to_flood_rerelays"
+stock_version = "2.7.26"
+stock_file = "src/mesh/NextHopRouter.cpp"
+stock_line = 59
+kind = "relay-rules"
+
+[[divergences]]
+name = "text_cancel_threshold_two"
+baseline = "2.7.26"
+baseline_file = "src/mesh/FloodingRouter.cpp"
+baseline_line = 143
+develop_file = "src/modules/RepeatScalingModule.cpp"
+develop_line = 1
+rationale = """
+2.7.26 CLIENT perhapsCancelDupe removes a queued relay on the first LoRa
+duplicate. develop RepeatScaling raises TEXT/TEXT_COMPRESSED to 2. We keep
+threshold 2 for chat (TxClass::text).
+"""
+
 [[divergences]]
 name = "tx_after_deadline_not_extended_on_rx"
 baseline = "2.7.26"

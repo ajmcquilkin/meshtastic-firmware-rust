@@ -326,6 +326,14 @@ fn opaque_history_is_not_a_32_entry_table() {
     )
     .expect("first");
     sim.inject_rx(ib, Instant::ZERO, first.as_bytes(), Snr::from_db(-8));
+    sim.run_until(Instant::from_millis(5_000));
+    let tx_after_first = sim
+        .txs
+        .iter()
+        .filter(|t| t.sender == b && t.header.id == PacketId::new(1))
+        .count();
+    assert_eq!(tx_after_first, 1);
+    let later = Instant::from_millis(5_000);
     for i in 2..=40 {
         let id = u32::try_from(i).expect("id");
         let f = Frame::new(
@@ -344,14 +352,77 @@ fn opaque_history_is_not_a_32_entry_table() {
             b"\xffopaque",
         )
         .expect("later");
-        sim.inject_rx(ib, Instant::ZERO, f.as_bytes(), Snr::from_db(-8));
+        sim.inject_rx(ib, later, f.as_bytes(), Snr::from_db(-8));
     }
-    sim.inject_rx(ib, Instant::ZERO, first.as_bytes(), Snr::from_db(-8));
-    sim.run_until(Instant::from_millis(10_000));
+    sim.inject_rx(ib, later, first.as_bytes(), Snr::from_db(-8));
+    sim.run_until(Instant::from_millis(15_000));
     let first_tx = sim
         .txs
         .iter()
         .filter(|t| t.sender == b && t.header.id == PacketId::new(1))
         .count();
     assert_eq!(first_tx, 1);
+}
+
+#[test]
+fn relay_cancel_and_named_next_hop() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Want {
+        b_tx: usize,
+    }
+    struct Case {
+        name: &'static str,
+        next_hop: Option<RelayByte>,
+        inject_dupe: bool,
+        want: Want,
+    }
+    let b = n(0xB2);
+    let other = RelayByte::from_wire(0xAA).expect("other");
+    let cases = [
+        Case {
+            name: "flood_dupe_cancels_opaque",
+            next_hop: None,
+            inject_dupe: true,
+            want: Want { b_tx: 0 },
+        },
+        Case {
+            name: "named_b_survives_dupe",
+            next_hop: Some(b.relay_byte()),
+            inject_dupe: true,
+            want: Want { b_tx: 1 },
+        },
+        Case {
+            name: "flood_no_dupe_relays",
+            next_hop: None,
+            inject_dupe: false,
+            want: Want { b_tx: 1 },
+        },
+    ];
+    for case in cases {
+        let mut sim = Sim::new(0x4341_4E43);
+        let a = n(0xA1);
+        let ia = sim.add_node(a, 1, &[1]).expect("a");
+        let ib = sim.add_node(b, 2, &[1]).expect("b");
+        sim.link(ia, ib, Snr::from_db(0), 0, 0);
+        let first = inject_next_hop(a, case.next_hop, 9).expect("frame");
+        sim.inject_rx(ib, Instant::ZERO, first.as_bytes(), Snr::from_db(-8));
+        if case.inject_dupe {
+            let mut dupe = first;
+            let _ = dupe.relay_mutate(other, None);
+            sim.inject_rx(
+                ib,
+                Instant::from_millis(10),
+                dupe.as_bytes(),
+                Snr::from_db(0),
+            );
+        }
+        sim.run_until(Instant::from_millis(10_000));
+        let b_tx = sim
+            .txs
+            .iter()
+            .filter(|t| t.sender == b && t.header.id == PacketId::new(9))
+            .count();
+        assert_eq!(Want { b_tx }, case.want, "case: {}", case.name);
+        let _ = ia;
+    }
 }
