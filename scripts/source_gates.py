@@ -30,6 +30,8 @@ GENERATED_MICROPB_IMPL_RE = re.compile(
     r"^\s*impl ::micropb::Message(?:Encode|Decode)\b",
     re.M,
 )
+HAS_SET_RE = re.compile(r"_has\s*\.\s*set_[A-Za-z_][A-Za-z0-9_]*\s*\(")
+HAS_HELPER = Path("core") / "pb" / "src" / "has.rs"
 
 
 def fail(msg: str) -> None:
@@ -527,6 +529,28 @@ def check_removed_surfaces() -> int:
     return errors
 
 
+def check_micropb_has() -> int:
+    errors = 0
+    helper = ROOT / HAS_HELPER
+    if not helper.is_file():
+        fail(f"missing {HAS_HELPER.as_posix()} (micropb _has helpers)")
+        errors += 1
+    for path in rust_files(ROOT / "core", ROOT / "shells"):
+        rel = path.relative_to(ROOT)
+        if rel == HAS_HELPER:
+            continue
+        text = path.read_text(encoding="utf-8")
+        code, _ = scan_rust(text)
+        for match in HAS_SET_RE.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            fail(
+                f"{rel.as_posix()}:{line}: raw _has.set_* is forbidden; "
+                f"use mesh_pb::has ({HAS_HELPER.as_posix()})"
+            )
+            errors += 1
+    return errors
+
+
 def check_proto_isolation() -> int:
     errors = 0
     for rel in git_ls_files("*.proto"):
@@ -620,6 +644,12 @@ GATES: tuple[Gate, ...] = (
         "Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only)",
         check_removed_surfaces,
         "check_removed_surfaces",
+    ),
+    Gate(
+        "micropb-has",
+        "Raw micropb `_has.set_*` is forbidden outside `core/pb/src/has.rs`",
+        check_micropb_has,
+        "check_micropb_has",
     ),
 )
 

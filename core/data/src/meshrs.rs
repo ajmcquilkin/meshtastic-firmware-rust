@@ -3,6 +3,7 @@ use crate::classify::{Addressing, HeardSlot, RxMeta};
 use crate::config::{ConfigExt, FirehoseMode};
 use crate::phone::MAX_TO_FROM_RADIO;
 use crate::{DecodeError, EncodeError, encode_pb, map_decode};
+use mesh_pb::has;
 use mesh_pb::meshrs::meshrs_::v1_ as m;
 use mesh_pb::meshtastic_ as pb;
 use micropb::MessageDecode;
@@ -73,19 +74,21 @@ pub fn encode_meshrs_heard(slot: &HeardSlot, out: &mut [u8]) -> Result<usize, En
     let bytes = packet.get(..n).ok_or(EncodeError::BufferFull)?;
     let mut heard = m::Heard {
         addressing: m::Addressing(i32::from(slot.addressing.as_u8())),
-        meta: m::RxMeta {
-            duplicate: slot.meta.duplicate,
-            relayed_by_us: slot.meta.relayed_by_us,
-            rssi: i32::from(slot.meta.rssi_dbm),
-            snr: i32::from(slot.meta.snr_quarter_db),
-        },
         ..m::Heard::default()
     };
     heard
         .packet
         .extend_from_slice(bytes)
         .map_err(|_| EncodeError::PayloadTooLong)?;
-    heard._has.set_meta();
+    has::set_meta(
+        &mut heard,
+        m::RxMeta {
+            duplicate: slot.meta.duplicate,
+            relayed_by_us: slot.meta.relayed_by_us,
+            rssi: i32::from(slot.meta.rssi_dbm),
+            snr: i32::from(slot.meta.snr_quarter_db),
+        },
+    );
     encode_pb(
         &m::FromRadio {
             payload: Some(m::FromRadio_::Payload::Heard(heard)),
@@ -174,12 +177,11 @@ fn mesh_packet_pb(slot: &HeardSlot) -> Result<pb::MeshPacket, EncodeError> {
         hop_start: u32::from(slot.hop_start),
         next_hop: u32::from(slot.next_hop),
         relay_node: u32::from(slot.relay_node),
-        rx_rssi: i32::from(slot.meta.rssi_dbm),
         rx_snr: f32::from(slot.meta.snr_quarter_db) / 4.0,
         payload_variant,
         ..pb::MeshPacket::default()
     };
-    pkt._has.set_rx_rssi();
+    has::set_rx_rssi(&mut pkt, i32::from(slot.meta.rssi_dbm));
     Ok(pkt)
 }
 

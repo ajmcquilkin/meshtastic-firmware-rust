@@ -45,6 +45,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `proto-isolation` | GPL Meshtastic `.proto` files exist only in `third_party/meshtastic-protobufs`; project-owned MIT `meshrs.v1` protos live only in `proto/meshrs/`; generated micropb is never committed | `scripts/source_gates.py` `check_proto_isolation` |
 | `transport-control` | Device control/config/commands are transport-agnostic; USB CDC and TCP `:4403` are thin adapters. Do not put command/config logic in `net.rs` / `usb.rs` | `scripts/source_gates.py` `check_transport_agnostic_control` |
 | `removed-surfaces` | Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only) | `scripts/source_gates.py` `check_removed_surfaces` |
+| `micropb-has` | Raw micropb `_has.set_*` is forbidden outside `core/pb/src/has.rs` | `scripts/source_gates.py` `check_micropb_has` |
 | `lints-inheritance` | Every workspace crate declares `[lints]` | `scripts/verify.sh` |
 | `docs-sync` | AGENTS.md crate DAG and rule table match the check registry | `scripts/verify.sh` |
 | `deny-licenses` | License policy via cargo deny | `scripts/verify.sh`; `.github/workflows/ci.yml` |

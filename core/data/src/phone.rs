@@ -3,6 +3,7 @@ use crate::config::{
     DeviceConfig, LoRaConfig, LoRaPatch, ModemPreset, Owner, PersistError, RegionCode,
 };
 use crate::{Data, DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
+use mesh_pb::has;
 use mesh_pb::meshtastic_ as pb;
 use micropb::MessageDecode;
 
@@ -474,10 +475,9 @@ fn config_to_pb(cfg: DeviceConfig) -> pb::Config {
 fn node_info_to_pb(node_num: u32, owner: Owner) -> Result<pb::NodeInfo, EncodeError> {
     let mut info = pb::NodeInfo {
         num: node_num,
-        user: user_to_pb(node_num, owner)?,
         ..pb::NodeInfo::default()
     };
-    info._has.set_user();
+    has::set_user(&mut info, user_to_pb(node_num, owner)?);
     Ok(info)
 }
 
@@ -541,14 +541,16 @@ fn primary_channel_to_pb() -> Result<pb::Channel, EncodeError> {
     psk.push(1).map_err(|_| EncodeError::PayloadTooLong)?;
     let mut ch = pb::Channel {
         index: 0,
-        settings: pb::ChannelSettings {
-            psk,
-            name: heapless::String::new(),
-        },
         role: pb::Channel_::Role(CHANNEL_ROLE_PRIMARY),
         ..pb::Channel::default()
     };
-    ch._has.set_settings();
+    has::set_settings(
+        &mut ch,
+        pb::ChannelSettings {
+            psk,
+            name: heapless::String::new(),
+        },
+    );
     Ok(ch)
 }
 
