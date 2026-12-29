@@ -12,6 +12,7 @@ mod port;
 mod position;
 mod table;
 mod telemetry;
+mod time;
 
 pub use battery::{Battery, BatteryReading, NoopBattery, lipo_percent};
 pub use broadcast::{
@@ -35,3 +36,4 @@ pub use table::NodeTable;
 pub use telemetry::{
     DeviceTelemetry, TELEMETRY_INTERVAL_MS, TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS,
 };
+pub use time::{CoarseTime, NoopTime, TimeQuality, TimeSource, UnixMillis, require_precise};
