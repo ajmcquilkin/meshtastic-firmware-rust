@@ -2,7 +2,7 @@
 
 use embassy_executor::Spawner;
 use mesh_data::DeviceConfig;
-use mesh_node::ClientTime;
+use mesh_node::{ClientTime, TimeQuality, TimeSource, UnixMillis};
 use mesh_shell_shared::control::{ControlError, Device};
 
 use crate::client;
@@ -72,6 +72,14 @@ impl Device for BoardDevice {
     fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError> {
         persist::apply_client_time(time);
         Ok(())
+    }
+
+    fn now_unix(&self) -> Option<(UnixMillis, TimeQuality)> {
+        crate::time::RakTime.now_unix()
+    }
+
+    fn last_sync_age_ms(&self) -> Option<u64> {
+        crate::time::RakTime.last_sync_age_ms()
     }
 }
 

@@ -6,7 +6,7 @@ use mesh_data::{
     WANT_CONFIG_FRAMES, decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id,
     encode_meshrs_from_radio,
 };
-use mesh_node::{ClientTime, UnixMillis};
+use mesh_node::{ClientTime, TimeQuality, TimeSource, UnixMillis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
@@ -69,6 +69,14 @@ pub trait Device {
     fn ipv4(&self) -> Option<[u8; 4]>;
     fn client_time(&self) -> ClientTime;
     fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError>;
+
+    fn now_unix(&self) -> Option<(UnixMillis, TimeQuality)> {
+        self.client_time().now_unix()
+    }
+
+    fn last_sync_age_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, ControlError> {
@@ -202,7 +210,6 @@ pub fn encode_phone_outcome<D: Device>(
 
 pub fn encode_want_config_frames<D: Device>(
     dev: &D,
-    nonce: u32,
     out: &mut [u8],
 ) -> Result<[usize; WANT_CONFIG_FRAMES], mesh_data::EncodeError> {
     let node = dev.node_num();
@@ -215,7 +222,6 @@ pub fn encode_want_config_frames<D: Device>(
         },
         FromRadio::Config(dev.config()),
         FromRadio::ChannelPrimary,
-        FromRadio::ConfigComplete(nonce),
     ];
     let mut pos = 0usize;
     let mut lens = [0usize; WANT_CONFIG_FRAMES];
@@ -228,6 +234,112 @@ pub fn encode_want_config_frames<D: Device>(
         pos = pos.saturating_add(n);
     }
     Ok(lens)
+}
+
+pub fn encode_want_config_complete(
+    id: u32,
+    nonce: u32,
+    out: &mut [u8],
+) -> Result<usize, mesh_data::EncodeError> {
+    encode_from_radio_id(id, FromRadio::ConfigComplete(nonce), out)
+}
+
+pub const LOG_RECORD_MAX: usize = 256;
+
+pub fn next_log_line(bytes: &[u8], from: usize) -> Option<(usize, &[u8])> {
+    let rest = bytes.get(from..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.iter().position(|&b| b == b'\n') {
+        Some(i) => Some((
+            from.saturating_add(i).saturating_add(1),
+            rest.get(..i).unwrap_or(&[]),
+        )),
+        None => Some((from.saturating_add(rest.len()), rest)),
+    }
+}
+
+pub fn encode_log_record_line(
+    id: u32,
+    line: &[u8],
+    out: &mut [u8],
+) -> Result<usize, mesh_data::EncodeError> {
+    if line.is_empty() || core::str::from_utf8(line).is_err() {
+        return Ok(0);
+    }
+    let n = core::cmp::min(line.len(), LOG_RECORD_MAX);
+    let line = line.get(..n).unwrap_or(&[]);
+    encode_from_radio_id(id, FromRadio::LogRecord(line), out)
+}
+
+pub fn format_time_status<D: Device>(dev: &D, out: &mut [u8]) -> usize {
+    match dev.now_unix() {
+        Some((unix, TimeQuality::Ntp { stratum })) => {
+            let mut pos = 0usize;
+            pos = copy_at(out, pos, b"sntp stratum=");
+            pos = write_u32_at(out, pos, u32::from(stratum));
+            pos = copy_at(out, pos, b" sntp age_ms=");
+            let age = dev
+                .last_sync_age_ms()
+                .and_then(|a| u32::try_from(a).ok())
+                .unwrap_or(u32::MAX);
+            pos = write_u32_at(out, pos, age);
+            pos = copy_at(out, pos, b" unix_s=");
+            pos = write_u32_at(out, pos, unix_secs(unix));
+            pos
+        }
+        Some((unix, _)) => {
+            let mut pos = 0usize;
+            pos = copy_at(out, pos, b"unix_s=");
+            pos = write_u32_at(out, pos, unix_secs(unix));
+            pos
+        }
+        None => copy_at(out, 0, b"sntp none"),
+    }
+}
+
+fn unix_secs(unix: UnixMillis) -> u32 {
+    u32::try_from(unix.as_millis() / 1_000).unwrap_or(u32::MAX)
+}
+
+fn copy_at(buf: &mut [u8], pos: usize, bytes: &[u8]) -> usize {
+    let Some(dst) = buf.get_mut(pos..) else {
+        return pos;
+    };
+    let n = core::cmp::min(dst.len(), bytes.len());
+    if let (Some(d), Some(s)) = (dst.get_mut(..n), bytes.get(..n)) {
+        d.copy_from_slice(s);
+        return pos.saturating_add(n);
+    }
+    pos
+}
+
+fn write_u32_at(buf: &mut [u8], pos: usize, mut n: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut i = 0usize;
+    if n == 0 {
+        if let Some(slot) = digits.get_mut(0) {
+            *slot = b'0';
+            i = 1;
+        }
+    } else {
+        while n > 0 && i < digits.len() {
+            if let Some(slot) = digits.get_mut(i) {
+                *slot = b'0' + (n % 10) as u8;
+                i = i.saturating_add(1);
+            }
+            n /= 10;
+        }
+    }
+    let mut out = pos;
+    while i > 0 {
+        i = i.saturating_sub(1);
+        if let Some(&d) = digits.get(i) {
+            out = copy_at(buf, out, &[d]);
+        }
+    }
+    out
 }
 
 pub fn to_command_bytes(bytes: &[u8]) -> Result<Command<'_>, ControlError> {
@@ -259,14 +371,15 @@ mod tests {
         assert_control_handle,
     };
     use mesh_data::{
-        ConfigExt, ConfigStore, DecodedFromRadio, FirehoseMode, FrameDecoder, FrameKind,
+        ConfigExt, ConfigStore, DecodedFromRadio, FirehoseMode, FrameDecoder, FrameKind, FromRadio,
         LoRaConfig, LoRaPatch, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore,
-        RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
-        encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
-        encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_fixed_position,
-        encode_to_radio_set_owner, encode_to_radio_set_time, encode_to_radio_want_config,
+        RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_from_radio_id,
+        encode_meshrs_to_radio, encode_to_radio_get_config, encode_to_radio_heartbeat,
+        encode_to_radio_packet, encode_to_radio_reboot, encode_to_radio_set_config,
+        encode_to_radio_set_fixed_position, encode_to_radio_set_owner, encode_to_radio_set_time,
+        encode_to_radio_want_config,
     };
-    use mesh_node::{CoarseTime, TimeQuality, TimeSource};
+    use mesh_node::{CoarseTime, TimeQuality, TimeSource, UnixMillis};
     use std::vec::Vec;
 
     struct Fake {
@@ -280,6 +393,8 @@ mod tests {
         busy: bool,
         fail_long: bool,
         time: ClientTime,
+        clock: Option<(UnixMillis, TimeQuality)>,
+        age_ms: Option<u64>,
     }
 
     impl Default for Fake {
@@ -295,6 +410,8 @@ mod tests {
                 busy: false,
                 fail_long: false,
                 time: ClientTime::MISSING,
+                clock: None,
+                age_ms: None,
             }
         }
     }
@@ -341,6 +458,12 @@ mod tests {
         fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError> {
             self.time = time;
             Ok(())
+        }
+        fn now_unix(&self) -> Option<(UnixMillis, TimeQuality)> {
+            self.clock.or_else(|| self.time.now_unix())
+        }
+        fn last_sync_age_ms(&self) -> Option<u64> {
+            self.age_ms
         }
     }
 
@@ -494,7 +617,7 @@ mod tests {
         };
         let nonce = 0xDEAD_BEEF;
         let mut packed = [0u8; 512];
-        let lens = encode_want_config_frames(&fake, nonce, &mut packed).unwrap();
+        let lens = encode_want_config_frames(&fake, &mut packed).unwrap();
         assert_eq!(lens.len(), WANT_CONFIG_FRAMES);
         let mut off = 0usize;
         let mut last_id = 0u32;
@@ -503,7 +626,6 @@ mod tests {
         let mut saw_meta = false;
         let mut saw_channel = false;
         let mut saw_lora = false;
-        let mut complete = None;
         for n in lens {
             let bytes = packed.get(off..off.saturating_add(n)).expect("frame slice");
             let decoded = decode_from_radio(bytes).expect("decode FromRadio");
@@ -528,19 +650,217 @@ mod tests {
                     saw_channel = true;
                     radio_id
                 }
-                DecodedFromRadio::ConfigComplete { radio_id, nonce: n } => {
-                    complete = Some(n);
-                    radio_id
-                }
-                DecodedFromRadio::Other { radio_id } => radio_id,
+                DecodedFromRadio::LogRecord { radio_id }
+                | DecodedFromRadio::ConfigComplete { radio_id, .. }
+                | DecodedFromRadio::Other { radio_id } => radio_id,
             };
             assert!(radio_id > last_id);
             last_id = radio_id;
             off = off.saturating_add(n);
         }
-        assert_eq!(complete, Some(nonce));
+        let mut complete = [0u8; 32];
+        let n =
+            encode_want_config_complete(last_id.saturating_add(1), nonce, &mut complete).unwrap();
+        assert_eq!(
+            decode_from_radio(complete.get(..n).unwrap()).unwrap(),
+            DecodedFromRadio::ConfigComplete {
+                radio_id: last_id.saturating_add(1),
+                nonce
+            }
+        );
         assert!(saw_my && saw_node && saw_meta && saw_channel && saw_lora);
         assert_ne!(nonce, 1);
+    }
+
+    #[test]
+    fn next_log_line_table() {
+        struct Case {
+            name: &'static str,
+            bytes: &'static [u8],
+            from: usize,
+            want: Option<(usize, &'static [u8])>,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                bytes: b"",
+                from: 0,
+                want: None,
+            },
+            Case {
+                name: "one_nl",
+                bytes: b"t=1 hi\n",
+                from: 0,
+                want: Some((7, b"t=1 hi")),
+            },
+            Case {
+                name: "second",
+                bytes: b"a\nb\n",
+                from: 2,
+                want: Some((4, b"b")),
+            },
+            Case {
+                name: "no_nl",
+                bytes: b"abc",
+                from: 0,
+                want: Some((3, b"abc")),
+            },
+            Case {
+                name: "past_end",
+                bytes: b"x\n",
+                from: 2,
+                want: None,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                next_log_line(case.bytes, case.from),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn format_time_status_table() {
+        struct Case {
+            name: &'static str,
+            clock: Option<(UnixMillis, TimeQuality)>,
+            age_ms: Option<u64>,
+            want: &'static [u8],
+        }
+        let unix = UnixMillis::from_secs(1_700_000_000);
+        let cases = [
+            Case {
+                name: "none",
+                clock: None,
+                age_ms: None,
+                want: b"sntp none",
+            },
+            Case {
+                name: "ntp",
+                clock: Some((unix, TimeQuality::Ntp { stratum: 2 })),
+                age_ms: Some(45),
+                want: b"sntp stratum=2 sntp age_ms=45 unix_s=1700000000",
+            },
+            Case {
+                name: "client_set",
+                clock: Some((unix, TimeQuality::ClientSet)),
+                age_ms: None,
+                want: b"unix_s=1700000000",
+            },
+        ];
+        for case in cases {
+            let fake = Fake {
+                clock: case.clock,
+                age_ms: case.age_ms,
+                ..Fake::default()
+            };
+            let mut buf = [0u8; 96];
+            let n = format_time_status(&fake, &mut buf);
+            assert_eq!(buf.get(..n), Some(case.want), "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn want_config_log_records_before_complete() {
+        let fake = Fake {
+            logs: b"t=1 sntp stratum=3\nt=2 sntp age_ms=0\n".to_vec(),
+            clock: Some((
+                UnixMillis::from_secs(1_700_000_000),
+                TimeQuality::Ntp { stratum: 3 },
+            )),
+            age_ms: Some(0),
+            node: 7,
+            ..Fake::default()
+        };
+        let nonce = 9;
+        let mut packed = [0u8; 512];
+        let lens = encode_want_config_frames(&fake, &mut packed).unwrap();
+        let mut frames = Vec::new();
+        let mut off = 0usize;
+        for n in lens {
+            frames.push(packed.get(off..off.saturating_add(n)).unwrap().to_vec());
+            off = off.saturating_add(n);
+        }
+        let mut status = [0u8; 96];
+        let sn = format_time_status(&fake, &mut status);
+        let mut rec = [0u8; 128];
+        let rn = encode_log_record_line(6, status.get(..sn).unwrap(), &mut rec).unwrap();
+        frames.push(rec.get(..rn).unwrap().to_vec());
+        let mut snap_off = 0usize;
+        let mut id = 7u32;
+        while let Some((next, line)) = next_log_line(&fake.logs, snap_off) {
+            snap_off = next;
+            let n = encode_log_record_line(id, line, &mut rec).unwrap();
+            if n > 0 {
+                frames.push(rec.get(..n).unwrap().to_vec());
+                id = id.saturating_add(1);
+            }
+        }
+        let n = encode_want_config_complete(id, nonce, &mut rec).unwrap();
+        frames.push(rec.get(..n).unwrap().to_vec());
+
+        let kinds: Vec<_> = frames
+            .iter()
+            .map(|f| decode_from_radio(f).unwrap())
+            .collect();
+        assert_eq!(
+            kinds.last(),
+            Some(&DecodedFromRadio::ConfigComplete {
+                radio_id: id,
+                nonce
+            })
+        );
+        let logs: Vec<_> = kinds
+            .iter()
+            .filter(|k| matches!(k, DecodedFromRadio::LogRecord { .. }))
+            .collect();
+        assert_eq!(logs.len(), 3);
+        let mut live = [0u8; 128];
+        let want_live = encode_from_radio_id(
+            6,
+            FromRadio::LogRecord(b"sntp stratum=3 sntp age_ms=0 unix_s=1700000000"),
+            &mut live,
+        )
+        .unwrap();
+        assert_eq!(
+            frames.get(5).map(Vec::as_slice),
+            Some(live.get(..want_live).unwrap())
+        );
+        let mut ring0 = [0u8; 128];
+        let w0 = encode_from_radio_id(7, FromRadio::LogRecord(b"t=1 sntp stratum=3"), &mut ring0)
+            .unwrap();
+        assert_eq!(
+            frames.get(6).map(Vec::as_slice),
+            Some(ring0.get(..w0).unwrap())
+        );
+        let mut ring1 = [0u8; 128];
+        let w1 = encode_from_radio_id(8, FromRadio::LogRecord(b"t=2 sntp age_ms=0"), &mut ring1)
+            .unwrap();
+        assert_eq!(
+            frames.get(7).map(Vec::as_slice),
+            Some(ring1.get(..w1).unwrap())
+        );
+        for (prev, next) in kinds.iter().zip(kinds.iter().skip(1)) {
+            let a = radio_id(*prev);
+            let b = radio_id(*next);
+            assert!(b > a, "{prev:?} then {next:?}");
+        }
+    }
+
+    fn radio_id(decoded: DecodedFromRadio) -> u32 {
+        match decoded {
+            DecodedFromRadio::MyInfo { radio_id, .. }
+            | DecodedFromRadio::NodeInfo { radio_id, .. }
+            | DecodedFromRadio::Metadata { radio_id }
+            | DecodedFromRadio::Config { radio_id, .. }
+            | DecodedFromRadio::Channel { radio_id }
+            | DecodedFromRadio::LogRecord { radio_id }
+            | DecodedFromRadio::ConfigComplete { radio_id, .. }
+            | DecodedFromRadio::Other { radio_id } => radio_id,
+        }
     }
 
     #[test]

@@ -8,8 +8,9 @@ use mesh_data::{
 };
 use mesh_rak4631_ota::{HEADER_LEN, Header, ImageSource, OtaError, read_exact};
 use mesh_shell_shared::control::{
-    Device, MeshrsOutcome, Outcome, encode_meshrs_outcome, encode_phone_outcome,
-    encode_want_config_frames, from_meshrs_bytes, handle, handle_meshrs, to_command_bytes,
+    Device, MeshrsOutcome, Outcome, encode_log_record_line, encode_meshrs_outcome,
+    encode_phone_outcome, encode_want_config_complete, encode_want_config_frames,
+    format_time_status, from_meshrs_bytes, handle, handle_meshrs, next_log_line, to_command_bytes,
 };
 
 use crate::device::{self, BoardDevice};
@@ -226,13 +227,32 @@ async fn write_phone_outcome<P: Port>(
 ) -> Result<(), ()> {
     if let Outcome::ConfigNonce(nonce) = outcome {
         let mut packed = [0u8; 512];
-        let lens = encode_want_config_frames(dev, nonce, &mut packed).map_err(|_| ())?;
+        let lens = encode_want_config_frames(dev, &mut packed).map_err(|_| ())?;
         let mut off = 0usize;
+        let mut id = 0u32;
         for n in lens {
             let payload = packed.get(off..off.saturating_add(n)).ok_or(())?;
             write_frame(port, FrameKind::PhoneApi, payload).await?;
             off = off.saturating_add(n);
+            id = id.saturating_add(1);
         }
+        let mut status = [0u8; 96];
+        let sn = format_time_status(dev, &mut status);
+        id = id.saturating_add(1);
+        write_log_line(port, id, status.get(..sn).unwrap_or(&[])).await?;
+        let mut snap = [0u8; 512];
+        let sn = dev.snapshot_logs(&mut snap);
+        let snap = snap.get(..sn).unwrap_or(&[]);
+        let mut log_off = 0usize;
+        while let Some((next, line)) = next_log_line(snap, log_off) {
+            log_off = next;
+            id = id.saturating_add(1);
+            write_log_line(port, id, line).await?;
+        }
+        id = id.saturating_add(1);
+        let mut complete = [0u8; 32];
+        let n = encode_want_config_complete(id, nonce, &mut complete).map_err(|_| ())?;
+        write_frame(port, FrameKind::PhoneApi, complete.get(..n).unwrap_or(&[])).await?;
         return Ok(());
     }
     let mut payload = [0u8; 256];
@@ -241,6 +261,15 @@ async fn write_phone_outcome<P: Port>(
         return Ok(());
     }
     write_frame(port, FrameKind::PhoneApi, payload.get(..pn).unwrap_or(&[])).await
+}
+
+async fn write_log_line<P: Port>(port: &mut P, id: u32, line: &[u8]) -> Result<(), ()> {
+    let mut payload = [0u8; MAX_TO_FROM_RADIO];
+    let n = encode_log_record_line(id, line, &mut payload).map_err(|_| ())?;
+    if n == 0 {
+        return Ok(());
+    }
+    write_frame(port, FrameKind::PhoneApi, payload.get(..n).unwrap_or(&[])).await
 }
 
 async fn write_frame<P: Port>(port: &mut P, kind: FrameKind, payload: &[u8]) -> Result<(), ()> {

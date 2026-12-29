@@ -25,7 +25,7 @@ const LORA_HOP_LIMIT: u32 = 8;
 const LORA_TX_ENABLED: u32 = 9;
 pub const HW_MODEL_RAK4631: u32 = 9;
 pub const CHANNEL_ROLE_PRIMARY: u32 = 1;
-pub const WANT_CONFIG_FRAMES: usize = 6;
+pub const WANT_CONFIG_FRAMES: usize = 5;
 const FIRMWARE_VERSION: &str = "0.0.0-rust";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +257,7 @@ pub enum DecodedFromRadio {
     Metadata { radio_id: u32 },
     Config { radio_id: u32, cfg: DeviceConfig },
     Channel { radio_id: u32 },
+    LogRecord { radio_id: u32 },
     ConfigComplete { radio_id: u32, nonce: u32 },
     Other { radio_id: u32 },
 }
@@ -283,6 +284,9 @@ pub fn decode_from_radio(bytes: &[u8]) -> Result<DecodedFromRadio, DecodeError> 
         }),
         Some(pb::FromRadio_::PayloadVariant::Channel(_)) => {
             Ok(DecodedFromRadio::Channel { radio_id })
+        }
+        Some(pb::FromRadio_::PayloadVariant::LogRecord(_)) => {
+            Ok(DecodedFromRadio::LogRecord { radio_id })
         }
         Some(pb::FromRadio_::PayloadVariant::ConfigCompleteId(nonce)) => {
             Ok(DecodedFromRadio::ConfigComplete { radio_id, nonce })
@@ -1408,7 +1412,7 @@ mod tests {
         let n = encode_from_radio(FromRadio::LogRecord(b"hi"), &mut buf).unwrap();
         assert_eq!(
             decode_from_radio(buf.get(..n).unwrap()).unwrap(),
-            DecodedFromRadio::Other { radio_id: 0 }
+            DecodedFromRadio::LogRecord { radio_id: 0 }
         );
         let n = encode_from_radio(FromRadio::Rebooted, &mut buf).unwrap();
         assert_eq!(

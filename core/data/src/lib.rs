@@ -22,9 +22,9 @@ pub use classify::{
 };
 pub use config::{
     ConfigExt, ConfigFlash, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT,
-    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, LocSource, ModemPreset, NeighborInfoConfig, Owner,
-    PERSIST_MAX, PersistError, RamConfigStore, RegionCode, SavePlan, SavedPosition,
-    TelemetryConfig, commit_config,
+    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, LocSource, ModemPreset, NTP_SERVER_MAX,
+    NeighborInfoConfig, NtpServer, Owner, PERSIST_MAX, PersistError, RamConfigStore, RegionCode,
+    SavePlan, SavedPosition, TelemetryConfig, commit_config,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,

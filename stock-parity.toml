@@ -464,8 +464,31 @@ Wall clock is GPS or phone AdminMessage.set_time_only via perhapsSetRTC
 Option<(UnixMillis, TimeQuality)> with Gps, Ntp { stratum }, ClientSet, Mesh,
 None. Phone set_time_only is ClientTime / ClientSet through the control API
 (RAM, not DeviceConfig); require_precise (Gps/Ntp only) refuses it. Host reads
-the OS clock as Ntp; sim is a fake clock with configurable error. No GPS driver.
-No SNTP client.
+the OS clock as Ntp; sim is a fake clock with configurable error. RAK4631
+disciplines a monotonic wall clock from SNTP (RFC 4330) over embassy-net
+UDP/DNS as TimeQuality::Ntp { stratum }. No GPS driver.
+"""
+
+[[divergences]]
+name = "rak4631_sntp_poe"
+baseline = "2.7.26"
+baseline_file = "src/mesh/eth/ethClient.cpp"
+baseline_line = 19
+develop_file = "src/mesh/eth/ethClient.cpp"
+develop_line = 38
+rationale = """
+Stock Ethernet NTP is Arduino NTPClient against config.network.ntp_server
+(default meshtastic.pool.ntp.org), perhapsSetRTC(RTCQualityNTP), success
+refresh 12 h / fail retry 5 min, then timeClient.end() to free a W5100S
+socket. We speak RFC 4330 SNTP on embassy-net (MACRAW, so the UDP socket
+stays bound), persist the hostname in DeviceConfig NtpServer (MCFG v7,
+factory meshtastic.pool.ntp.org), and expose TimeSource rather than
+RTCQuality. Same 12 h / 5 min cadence. No NetworkConfig PhoneAPI.
+Client-set remains RAM ClientTime; SNTP wins when a sample exists. No GPS.
+Stock PhoneAPI streams LogRecord while debugLogApiEnabled (RedirectablePrint);
+want_config itself does not dump logs. USB CDC here is PhoneAPI-only (no RTT),
+so want_config emits live TimeSource status plus logbuf as LogRecord frames
+before config_complete.
 """
 
 [[divergences]]

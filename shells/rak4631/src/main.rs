@@ -17,7 +17,9 @@ mod ota_key;
 mod persist;
 mod radio;
 mod rng;
+mod sntp;
 mod stream;
+mod time;
 mod usb;
 
 use embassy_executor::Spawner;
@@ -55,7 +57,7 @@ bind_interrupts!(struct Irqs {
     SAADC => embassy_nrf::saadc::InterruptHandler;
 });
 
-static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
+static RESOURCES: StaticCell<StackResources<10>> = StaticCell::new();
 static RX_META: StaticCell<[embassy_net::udp::PacketMetadata; 4]> = StaticCell::new();
 static TX_META: StaticCell<[embassy_net::udp::PacketMetadata; 4]> = StaticCell::new();
 static RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
@@ -128,6 +130,7 @@ async fn main(spawner: Spawner) {
 
     device::spawn_or_reset(&spawner, spawner.spawn(net::phone_4403_task(stack, flash)));
     device::spawn_or_reset(&spawner, spawner.spawn(usb::usb_task(p.USBD, flash)));
+    device::spawn_or_reset(&spawner, spawner.spawn(sntp::task(stack)));
 
     let self_num = board::node_num();
     logbuf::log_u32(b"node ", self_num.get());
