@@ -220,7 +220,7 @@ async fn write_http(
     ctype: &[u8],
     body: &[u8],
 ) -> Result<(), ()> {
-    let mut hdr = [0u8; 96];
+    let mut hdr = [0u8; 160];
     let mut pos = 0;
     pos = copy(&mut hdr, pos, b"HTTP/1.0 ");
     pos = copy(&mut hdr, pos, status);
