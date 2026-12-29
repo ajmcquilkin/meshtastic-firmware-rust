@@ -21,7 +21,7 @@ NEXT_H2_RE = re.compile(r"^##\s+", re.M)
 PLACEHOLDER_RE = re.compile(
     r"\b("
     r"tbd|todo|placeholder|pending|n/?a|xxx|"
-    r"coming soon|not yet|fill in|to be (filled|run|done)|"
+    r"coming soon|not(?:\s+\S+){0,6}\s+yet|fill in|to be (filled|run|done)|"
     r"after live|we'll run|will run|once we run|"
     r"awaiting hardware|need hardware"
     r")\b",
@@ -106,5 +106,26 @@ def main() -> int:
     return 0
 
 
+def _selftest() -> int:
+    cases = (
+        ("Not recorded yet. HTTP + USB serial on 192.168.2.5 after ajserver-001.", True),
+        ("not yet run on hardware at 192.168.2.5 with HTTP and USB serial.", True),
+        (
+            "192.168.2.5 GET / -> mesh-rak4631 lora_tx=inhibit; "
+            "POST /lora/tx arm -> 200 armed; USB CDC PhoneAPI 0x94 0xC3 want_config replied.",
+            False,
+        ),
+    )
+    failed = 0
+    for text, want in cases:
+        hit = PLACEHOLDER_RE.search(text) is not None
+        if hit != want:
+            fail(f"selftest: {text!r} hit={hit} want={want}")
+            failed = 1
+    return failed
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        sys.exit(_selftest())
     sys.exit(main())
