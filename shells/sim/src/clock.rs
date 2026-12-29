@@ -17,9 +17,10 @@ pub enum Kind {
     },
 }
 
+/// Total order is `(at, seq)` only. Kind and node are not in `Ord`; same-ms events follow push order.
 pub struct HeapEvent {
     pub at: Instant,
-    seq: u64,
+    pub seq: u64,
     pub kind: Kind,
 }
 

@@ -4,6 +4,7 @@
 mod battery;
 mod client;
 mod clock;
+mod digest;
 mod metrics;
 mod node_store;
 mod radio;
@@ -19,6 +20,7 @@ use mesh_router::Modem;
 
 pub use battery::SimBattery;
 pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
+pub use digest::EventLogHash;
 pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
 pub use mesh_node::{
     ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
@@ -49,6 +51,10 @@ pub use topology::{
 };
 
 use clock::{EventClock, Kind};
+use digest::{
+    EventLog, KIND_CAD, KIND_DELIVER, KIND_DROP_COLLISION, KIND_DROP_LOSS, KIND_RX, KIND_TRUNCATED,
+    KIND_TX, KIND_TX_DONE, KIND_WAKE_IDLE, KIND_WAKE_RESCHEDULE, KIND_WAKE_TICK, LogEvent,
+};
 use radio::Medium;
 
 const EVENT_CAP: u64 = 50_000;
@@ -66,6 +72,7 @@ pub struct Sim {
     events: u64,
     event_cap: u64,
     truncated: bool,
+    log: EventLog,
 }
 
 impl Sim {
@@ -81,6 +88,7 @@ impl Sim {
             events: 0,
             event_cap: EVENT_CAP,
             truncated: false,
+            log: EventLog::new(),
         }
     }
 
@@ -111,6 +119,10 @@ impl Sim {
 
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub fn event_log_hash(&self) -> EventLogHash {
+        self.log.finish()
     }
 
     pub fn set_event_cap(&mut self, cap: u64) {
@@ -217,9 +229,11 @@ impl Sim {
     }
 
     pub fn inject_rx(&mut self, i: usize, now: Instant, bytes: &[u8], snr: Snr) {
+        self.log_rx(now, 0, i, bytes, snr);
         self.apply(
             i,
             now,
+            0,
             Event::Received {
                 bytes,
                 signal: Signal::from_snr(snr),
@@ -236,39 +250,60 @@ impl Sim {
             self.events = self.events.saturating_add(1);
             if self.events > self.event_cap {
                 self.truncated = true;
+                self.log.event(LogEvent {
+                    extra: u32::try_from(self.events).unwrap_or(u32::MAX),
+                    ..LogEvent::new(ev.at, ev.seq, 0, KIND_TRUNCATED)
+                });
                 break;
             }
             match ev.kind {
                 Kind::Wake(i) => {
                     let wake = self.nodes.get(i).and_then(|n| n.next_wake());
                     match wake {
-                        None => {}
+                        None => {
+                            self.log
+                                .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_IDLE));
+                        }
                         Some(w) => {
                             if w > ev.at {
+                                self.log.event(LogEvent::new(
+                                    ev.at,
+                                    ev.seq,
+                                    i,
+                                    KIND_WAKE_RESCHEDULE,
+                                ));
                                 self.clock.push(w, Kind::Wake(i));
                             } else {
-                                self.apply(i, ev.at, Event::Tick);
+                                self.log
+                                    .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_TICK));
+                                self.apply(i, ev.at, ev.seq, Event::Tick);
                             }
                         }
                     }
                 }
                 Kind::TxDone { sender, bytes } => {
+                    self.log_tx_done(ev.at, ev.seq, sender, &bytes);
                     self.apply(
                         sender,
                         ev.at,
+                        ev.seq,
                         Event::TxReport(TxReport::lora_only(Leg::Sent)),
                     );
-                    self.spread(sender, ev.at, &bytes);
+                    self.spread(sender, ev.at, ev.seq, &bytes);
                     self.radio.prune(ev.at);
                 }
-                Kind::Rx { node, bytes, snr } => self.apply(
-                    node,
-                    ev.at,
-                    Event::Received {
-                        bytes: &bytes,
-                        signal: Signal::from_snr(snr),
-                    },
-                ),
+                Kind::Rx { node, bytes, snr } => {
+                    self.log_rx(ev.at, ev.seq, node, &bytes, snr);
+                    self.apply(
+                        node,
+                        ev.at,
+                        ev.seq,
+                        Event::Received {
+                            bytes: &bytes,
+                            signal: Signal::from_snr(snr),
+                        },
+                    );
+                }
             }
         }
         self.radio.prune(until);
@@ -300,7 +335,7 @@ impl Sim {
             .collect()
     }
 
-    fn spread(&mut self, sender: usize, now: Instant, bytes: &[u8]) {
+    fn spread(&mut self, sender: usize, now: Instant, seq: u64, bytes: &[u8]) {
         let air = self
             .nodes
             .get(sender)
@@ -311,10 +346,22 @@ impl Sim {
             .ok()
             .and_then(|frame| frame.header().ok());
         let packet_id = parsed.and_then(|header| header.id);
+        let hop = parsed
+            .map(|header| header.hop_limit.as_u8())
+            .unwrap_or(0xFF);
         let origin = parsed.map(|header| header.from);
         let sender_num = self.nodes.get(sender).map(|n| n.num());
         for offer in self.radio.spread(sender, start, now) {
             if let Some(reason) = offer.drop {
+                let kind = match reason {
+                    DropReason::Loss => KIND_DROP_LOSS,
+                    DropReason::Collision => KIND_DROP_COLLISION,
+                };
+                self.log.event(LogEvent {
+                    packet_id: PacketId::to_wire(packet_id),
+                    hop,
+                    ..LogEvent::new(now, seq, offer.peer, kind)
+                });
                 if let (Some(radio), Some(peer)) =
                     (sender_num, self.nodes.get(offer.peer).map(|n| n.num()))
                 {
@@ -330,9 +377,11 @@ impl Sim {
             }
             let at = now.saturating_add_millis(offer.delay_ms);
             if offer.delay_ms == 0 {
+                self.log_rx(at, seq, offer.peer, bytes, offer.snr);
                 self.apply(
                     offer.peer,
                     at,
+                    seq,
                     Event::Received {
                         bytes,
                         signal: Signal::from_snr(offer.snr),
@@ -351,7 +400,7 @@ impl Sim {
         }
     }
 
-    fn apply(&mut self, i: usize, now: Instant, event: Event<'_>) {
+    fn apply(&mut self, i: usize, now: Instant, seq: u64, event: Event<'_>) {
         enum Pending {
             Tx {
                 bytes: Vec<u8>,
@@ -407,7 +456,11 @@ impl Sim {
         }
         match pending {
             Pending::Cad { busy } => {
-                self.apply(i, now, Event::CadDone { busy });
+                self.log.event(LogEvent {
+                    extra: u32::from(busy),
+                    ..LogEvent::new(now, seq, i, KIND_CAD)
+                });
+                self.apply(i, now, seq, Event::CadDone { busy });
                 return;
             }
             Pending::Tx {
@@ -416,6 +469,17 @@ impl Sim {
                 header,
                 sender,
             } => {
+                let (packet_id, hop) = match header {
+                    Some(h) => (PacketId::to_wire(h.id), h.hop_limit.as_u8()),
+                    None => (0, 0xFF),
+                };
+                self.log.event(LogEvent {
+                    packet_id,
+                    hop,
+                    extra: air,
+                    ..LogEvent::new(now, seq, i, KIND_TX)
+                });
+                self.log.payload(&bytes);
                 if let Some(header) = header {
                     self.txs.push(LoggedTx {
                         at: now,
@@ -433,6 +497,13 @@ impl Sim {
                 plaintext,
                 node,
             } => {
+                self.log.event(LogEvent {
+                    packet_id: PacketId::to_wire(header.id),
+                    hop: header.hop_limit.as_u8(),
+                    extra: u32::try_from(plaintext.len()).unwrap_or(u32::MAX),
+                    ..LogEvent::new(now, seq, i, KIND_DELIVER)
+                });
+                self.log.payload(&plaintext);
                 self.deliveries.push(LoggedDelivery {
                     at: now,
                     node,
@@ -445,6 +516,28 @@ impl Sim {
         self.schedule_wake(i, now);
     }
 
+    fn log_tx_done(&mut self, at: Instant, seq: u64, node: usize, bytes: &[u8]) {
+        let (packet_id, hop) = frame_id_hop(bytes);
+        self.log.event(LogEvent {
+            packet_id,
+            hop,
+            extra: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            ..LogEvent::new(at, seq, node, KIND_TX_DONE)
+        });
+        self.log.payload(bytes);
+    }
+
+    fn log_rx(&mut self, at: Instant, seq: u64, node: usize, bytes: &[u8], snr: Snr) {
+        let (packet_id, hop) = frame_id_hop(bytes);
+        self.log.event(LogEvent {
+            packet_id,
+            hop,
+            extra: u32::from(snr.quarter_db().cast_unsigned()),
+            ..LogEvent::new(at, seq, node, KIND_RX)
+        });
+        self.log.payload(bytes);
+    }
+
     fn schedule_wake(&mut self, i: usize, now: Instant) {
         let Some(node) = self.nodes.get(i) else {
             return;
@@ -453,6 +546,16 @@ impl Sim {
             let at = if w < now { now } else { w };
             self.clock.push(at, Kind::Wake(i));
         }
+    }
+}
+
+fn frame_id_hop(bytes: &[u8]) -> (u32, u8) {
+    match Frame::parse(bytes)
+        .ok()
+        .and_then(|frame| frame.header().ok())
+    {
+        Some(header) => (PacketId::to_wire(header.id), header.hop_limit.as_u8()),
+        None => (0, 0xFF),
     }
 }
 
