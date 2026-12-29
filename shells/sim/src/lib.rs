@@ -52,10 +52,15 @@ pub use topology::{
 
 use clock::{EventClock, Kind};
 use digest::{
-    EventLog, KIND_CAD, KIND_DELIVER, KIND_DROP_COLLISION, KIND_DROP_LOSS, KIND_RX, KIND_TRUNCATED,
-    KIND_TX, KIND_TX_DONE, KIND_WAKE_IDLE, KIND_WAKE_RESCHEDULE, KIND_WAKE_TICK, LogEvent,
+    EventLog, KIND_CAD, KIND_CHURN_LINK, KIND_CHURN_LINK_DIRECTED, KIND_CHURN_OFFLINE,
+    KIND_CHURN_ONLINE, KIND_CHURN_UNLINK, KIND_CHURN_UNLINK_DIRECTED, KIND_DELIVER,
+    KIND_DROP_COLLISION, KIND_DROP_LOSS, KIND_RX, KIND_RX_OFFLINE, KIND_TRUNCATED, KIND_TX,
+    KIND_TX_DONE, KIND_WAKE_IDLE, KIND_WAKE_OFFLINE, KIND_WAKE_RESCHEDULE, KIND_WAKE_TICK,
+    LogEvent,
 };
 use radio::Medium;
+
+pub use clock::Churn;
 
 const EVENT_CAP: u64 = 50_000;
 
@@ -65,6 +70,7 @@ pub struct Sim {
     nodes: Vec<SimNode>,
     radio: Medium,
     clock: EventClock,
+    online: Vec<bool>,
     pub deliveries: Vec<LoggedDelivery>,
     pub heard: Vec<HeardSlot>,
     pub txs: Vec<LoggedTx>,
@@ -81,6 +87,7 @@ impl Sim {
             nodes: Vec::new(),
             radio: Medium::new(seed),
             clock: EventClock::new(),
+            online: Vec::new(),
             deliveries: Vec::new(),
             heard: Vec::new(),
             txs: Vec::new(),
@@ -145,12 +152,49 @@ impl Sim {
         );
         let idx = self.nodes.len();
         self.nodes.push(node);
+        self.online.push(true);
         self.radio.add_node();
         Ok(idx)
     }
 
     pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
         self.radio.link(a, b, snr, loss_percent, delay_ms);
+    }
+
+    pub fn link_directed(
+        &mut self,
+        src: usize,
+        dst: usize,
+        snr: Snr,
+        loss_percent: u8,
+        delay_ms: u64,
+    ) {
+        self.radio
+            .link_directed(src, dst, snr, loss_percent, delay_ms);
+    }
+
+    pub fn unlink(&mut self, a: usize, b: usize) {
+        self.radio.unlink(a, b);
+    }
+
+    pub fn unlink_directed(&mut self, src: usize, dst: usize) {
+        self.radio.unlink_directed(src, dst);
+    }
+
+    pub fn schedule(&mut self, at: Instant, churn: Churn) {
+        self.clock.push(at, Kind::Churn(churn));
+    }
+
+    pub fn is_online(&self, i: usize) -> bool {
+        self.online.get(i).copied().unwrap_or(false)
+    }
+
+    pub fn directed_link_count(&self) -> usize {
+        self.radio.directed_link_count()
+    }
+
+    pub fn link_count(&self) -> usize {
+        self.radio.link_count()
     }
 
     pub fn node(&self, i: usize) -> Option<&SimNode> {
@@ -229,6 +273,10 @@ impl Sim {
     }
 
     pub fn inject_rx(&mut self, i: usize, now: Instant, bytes: &[u8], snr: Snr) {
+        if !self.is_online(i) {
+            self.log_rx_offline(now, 0, i, bytes);
+            return;
+        }
         self.log_rx(now, 0, i, bytes, snr);
         self.apply(
             i,
@@ -258,25 +306,30 @@ impl Sim {
             }
             match ev.kind {
                 Kind::Wake(i) => {
-                    let wake = self.nodes.get(i).and_then(|n| n.next_wake());
-                    match wake {
-                        None => {
-                            self.log
-                                .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_IDLE));
-                        }
-                        Some(w) => {
-                            if w > ev.at {
-                                self.log.event(LogEvent::new(
-                                    ev.at,
-                                    ev.seq,
-                                    i,
-                                    KIND_WAKE_RESCHEDULE,
-                                ));
-                                self.clock.push(w, Kind::Wake(i));
-                            } else {
+                    if !self.is_online(i) {
+                        self.log
+                            .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_OFFLINE));
+                    } else {
+                        let wake = self.nodes.get(i).and_then(|n| n.next_wake());
+                        match wake {
+                            None => {
                                 self.log
-                                    .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_TICK));
-                                self.apply(i, ev.at, ev.seq, Event::Tick);
+                                    .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_IDLE));
+                            }
+                            Some(w) => {
+                                if w > ev.at {
+                                    self.log.event(LogEvent::new(
+                                        ev.at,
+                                        ev.seq,
+                                        i,
+                                        KIND_WAKE_RESCHEDULE,
+                                    ));
+                                    self.clock.push(w, Kind::Wake(i));
+                                } else {
+                                    self.log
+                                        .event(LogEvent::new(ev.at, ev.seq, i, KIND_WAKE_TICK));
+                                    self.apply(i, ev.at, ev.seq, Event::Tick);
+                                }
                             }
                         }
                     }
@@ -293,17 +346,22 @@ impl Sim {
                     self.radio.prune(ev.at);
                 }
                 Kind::Rx { node, bytes, snr } => {
-                    self.log_rx(ev.at, ev.seq, node, &bytes, snr);
-                    self.apply(
-                        node,
-                        ev.at,
-                        ev.seq,
-                        Event::Received {
-                            bytes: &bytes,
-                            signal: Signal::from_snr(snr),
-                        },
-                    );
+                    if !self.is_online(node) {
+                        self.log_rx_offline(ev.at, ev.seq, node, &bytes);
+                    } else {
+                        self.log_rx(ev.at, ev.seq, node, &bytes, snr);
+                        self.apply(
+                            node,
+                            ev.at,
+                            ev.seq,
+                            Event::Received {
+                                bytes: &bytes,
+                                signal: Signal::from_snr(snr),
+                            },
+                        );
+                    }
                 }
+                Kind::Churn(churn) => self.apply_churn(ev.at, ev.seq, churn),
             }
         }
         self.radio.prune(until);
@@ -353,6 +411,9 @@ impl Sim {
         let sender_num = self.nodes.get(sender).map(|n| n.num());
         for offer in self.radio.spread(sender, start, now) {
             if let Some(reason) = offer.drop {
+                if !self.is_online(offer.peer) {
+                    continue;
+                }
                 let kind = match reason {
                     DropReason::Loss => KIND_DROP_LOSS,
                     DropReason::Collision => KIND_DROP_COLLISION,
@@ -377,6 +438,10 @@ impl Sim {
             }
             let at = now.saturating_add_millis(offer.delay_ms);
             if offer.delay_ms == 0 {
+                if !self.is_online(offer.peer) {
+                    self.log_rx_offline(at, seq, offer.peer, bytes);
+                    continue;
+                }
                 self.log_rx(at, seq, offer.peer, bytes, offer.snr);
                 self.apply(
                     offer.peer,
@@ -400,6 +465,70 @@ impl Sim {
         }
     }
 
+    fn apply_churn(&mut self, at: Instant, seq: u64, churn: Churn) {
+        match churn {
+            Churn::Offline(i) => {
+                self.log
+                    .event(LogEvent::new(at, seq, i, KIND_CHURN_OFFLINE));
+                if let Some(slot) = self.online.get_mut(i) {
+                    *slot = false;
+                }
+            }
+            Churn::Online(i) => {
+                self.log.event(LogEvent::new(at, seq, i, KIND_CHURN_ONLINE));
+                if let Some(slot) = self.online.get_mut(i) {
+                    *slot = true;
+                }
+                self.schedule_wake(i, at);
+            }
+            Churn::LinkDirected {
+                src,
+                dst,
+                snr,
+                loss_percent,
+                delay_ms,
+            } => {
+                self.log.event(LogEvent {
+                    packet_id: u32::try_from(dst).unwrap_or(u32::MAX),
+                    hop: loss_percent,
+                    extra: u32::try_from(delay_ms).unwrap_or(u32::MAX),
+                    ..LogEvent::new(at, seq, src, KIND_CHURN_LINK_DIRECTED)
+                });
+                self.radio
+                    .link_directed(src, dst, snr, loss_percent, delay_ms);
+            }
+            Churn::UnlinkDirected { src, dst } => {
+                self.log.event(LogEvent {
+                    packet_id: u32::try_from(dst).unwrap_or(u32::MAX),
+                    ..LogEvent::new(at, seq, src, KIND_CHURN_UNLINK_DIRECTED)
+                });
+                self.radio.unlink_directed(src, dst);
+            }
+            Churn::Link {
+                a,
+                b,
+                snr,
+                loss_percent,
+                delay_ms,
+            } => {
+                self.log.event(LogEvent {
+                    packet_id: u32::try_from(b).unwrap_or(u32::MAX),
+                    hop: loss_percent,
+                    extra: u32::try_from(delay_ms).unwrap_or(u32::MAX),
+                    ..LogEvent::new(at, seq, a, KIND_CHURN_LINK)
+                });
+                self.radio.link(a, b, snr, loss_percent, delay_ms);
+            }
+            Churn::Unlink { a, b } => {
+                self.log.event(LogEvent {
+                    packet_id: u32::try_from(b).unwrap_or(u32::MAX),
+                    ..LogEvent::new(at, seq, a, KIND_CHURN_UNLINK)
+                });
+                self.radio.unlink(a, b);
+            }
+        }
+    }
+
     fn apply(&mut self, i: usize, now: Instant, seq: u64, event: Event<'_>) {
         enum Pending {
             Tx {
@@ -417,6 +546,9 @@ impl Sim {
                 busy: bool,
             },
             None,
+        }
+        if !self.is_online(i) && !matches!(event, Event::TxReport(_)) {
+            return;
         }
         let cad_busy = self.radio.cad_busy(i, now);
         let (pending, heard) = {
@@ -534,6 +666,16 @@ impl Sim {
             hop,
             extra: u32::from(snr.quarter_db().cast_unsigned()),
             ..LogEvent::new(at, seq, node, KIND_RX)
+        });
+        self.log.payload(bytes);
+    }
+
+    fn log_rx_offline(&mut self, at: Instant, seq: u64, node: usize, bytes: &[u8]) {
+        let (packet_id, hop) = frame_id_hop(bytes);
+        self.log.event(LogEvent {
+            packet_id,
+            hop,
+            ..LogEvent::new(at, seq, node, KIND_RX_OFFLINE)
         });
         self.log.payload(bytes);
     }

@@ -4,7 +4,7 @@ use mesh_router::Rng;
 
 use crate::rng::XorShift32;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub peer: usize,
     pub snr: Snr,
@@ -52,34 +52,73 @@ impl Medium {
         self.links.push(Vec::new());
     }
 
-    pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
-        if a == b {
+    pub fn link_directed(
+        &mut self,
+        src: usize,
+        dst: usize,
+        snr: Snr,
+        loss_percent: u8,
+        delay_ms: u64,
+    ) {
+        if src == dst {
             return;
         }
-        if let Some(list) = self.links.get_mut(a) {
-            list.push(Link {
-                peer: b,
-                snr,
-                loss_percent,
-                delay_ms,
-            });
+        let Some(list) = self.links.get_mut(src) else {
+            return;
+        };
+        if let Some(existing) = list.iter_mut().find(|l| l.peer == dst) {
+            existing.snr = snr;
+            existing.loss_percent = loss_percent;
+            existing.delay_ms = delay_ms;
+            return;
         }
-        if let Some(list) = self.links.get_mut(b) {
-            list.push(Link {
-                peer: a,
-                snr,
-                loss_percent,
-                delay_ms,
-            });
+        list.push(Link {
+            peer: dst,
+            snr,
+            loss_percent,
+            delay_ms,
+        });
+    }
+
+    pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
+        self.link_directed(a, b, snr, loss_percent, delay_ms);
+        self.link_directed(b, a, snr, loss_percent, delay_ms);
+    }
+
+    pub fn unlink_directed(&mut self, src: usize, dst: usize) {
+        if let Some(list) = self.links.get_mut(src) {
+            list.retain(|l| l.peer != dst);
         }
+    }
+
+    pub fn unlink(&mut self, a: usize, b: usize) {
+        self.unlink_directed(a, b);
+        self.unlink_directed(b, a);
     }
 
     pub fn neighbors(&self, a: usize) -> &[Link] {
         self.links.get(a).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    pub fn are_neighbors(&self, a: usize, b: usize) -> bool {
-        self.neighbors(a).iter().any(|l| l.peer == b)
+    pub fn are_neighbors(&self, src: usize, dst: usize) -> bool {
+        self.neighbors(src).iter().any(|l| l.peer == dst)
+    }
+
+    pub fn directed_link_count(&self) -> usize {
+        self.links.iter().map(Vec::len).sum()
+    }
+
+    pub fn link_count(&self) -> usize {
+        let mut n = 0usize;
+        for (src, list) in self.links.iter().enumerate() {
+            for link in list {
+                let dst = link.peer;
+                if src < dst || (src > dst && !self.are_neighbors(dst, src)) {
+                    n = n.saturating_add(1);
+                }
+            }
+        }
+        n
     }
 
     pub fn prune(&mut self, now: Instant) {
@@ -95,7 +134,7 @@ impl Medium {
             air.sender != node
                 && now >= air.start
                 && now < air.end
-                && self.are_neighbors(node, air.sender)
+                && self.are_neighbors(air.sender, node)
         })
     }
 
@@ -244,5 +283,144 @@ mod tests {
             offers.iter().map(|o| (o.peer, o.drop)).collect::<Vec<_>>(),
             vec![(1, Some(DropReason::Loss))]
         );
+    }
+
+    #[test]
+    fn directed_spread_unlink_and_counts() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            directed: bool,
+            unlink: Option<(usize, usize, bool)>,
+            spread_from: usize,
+            want_peers: &'static [usize],
+            want_undirected: usize,
+            want_directed: usize,
+        }
+        const CASES: &[Case] = &[
+            Case {
+                name: "a_to_b_only",
+                directed: true,
+                unlink: None,
+                spread_from: 0,
+                want_peers: &[1],
+                want_undirected: 1,
+                want_directed: 1,
+            },
+            Case {
+                name: "b_has_no_reverse",
+                directed: true,
+                unlink: None,
+                spread_from: 1,
+                want_peers: &[],
+                want_undirected: 1,
+                want_directed: 1,
+            },
+            Case {
+                name: "symmetric_both_ways",
+                directed: false,
+                unlink: None,
+                spread_from: 0,
+                want_peers: &[1],
+                want_undirected: 1,
+                want_directed: 2,
+            },
+            Case {
+                name: "unlink_directed_leaves_reverse",
+                directed: false,
+                unlink: Some((0, 1, true)),
+                spread_from: 0,
+                want_peers: &[],
+                want_undirected: 1,
+                want_directed: 1,
+            },
+            Case {
+                name: "unlink_both_clears",
+                directed: false,
+                unlink: Some((0, 1, false)),
+                spread_from: 0,
+                want_peers: &[],
+                want_undirected: 0,
+                want_directed: 0,
+            },
+        ];
+        let got: Vec<(&str, Vec<usize>, usize, usize)> = CASES
+            .iter()
+            .map(|case| {
+                let mut m = Medium::new(1);
+                m.add_node();
+                m.add_node();
+                if case.directed {
+                    m.link_directed(0, 1, Snr::from_db(8), 0, 0);
+                } else {
+                    m.link(0, 1, Snr::from_db(8), 0, 0);
+                }
+                if let Some((src, dst, directed)) = case.unlink {
+                    if directed {
+                        m.unlink_directed(src, dst);
+                    } else {
+                        m.unlink(src, dst);
+                    }
+                }
+                let start = Instant::ZERO;
+                let end = Instant::from_millis(100);
+                m.begin_tx(case.spread_from, start, end);
+                let peers: Vec<usize> = m
+                    .spread(case.spread_from, start, end)
+                    .iter()
+                    .map(|o| o.peer)
+                    .collect();
+                (case.name, peers, m.link_count(), m.directed_link_count())
+            })
+            .collect();
+        let want: Vec<(&str, Vec<usize>, usize, usize)> = CASES
+            .iter()
+            .map(|case| {
+                (
+                    case.name,
+                    case.want_peers.to_vec(),
+                    case.want_undirected,
+                    case.want_directed,
+                )
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn cad_busy_follows_tx_direction() {
+        let mut m = Medium::new(1);
+        m.add_node();
+        m.add_node();
+        m.link_directed(0, 1, Snr::from_db(0), 0, 0);
+        let start = Instant::ZERO;
+        let end = Instant::from_millis(50);
+        m.begin_tx(0, start, end);
+        assert_eq!(
+            (
+                m.cad_busy(1, Instant::from_millis(10)),
+                m.cad_busy(0, Instant::from_millis(10))
+            ),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn link_directed_upserts_same_edge() {
+        let mut m = Medium::new(1);
+        m.add_node();
+        m.add_node();
+        m.link_directed(0, 1, Snr::from_db(4), 0, 0);
+        m.link_directed(0, 1, Snr::from_db(-8), 10, 25);
+        assert_eq!(
+            m.neighbors(0),
+            [Link {
+                peer: 1,
+                snr: Snr::from_db(-8),
+                loss_percent: 10,
+                delay_ms: 25,
+            }]
+        );
+        assert_eq!(m.directed_link_count(), 1);
     }
 }

@@ -14,6 +14,14 @@ pub(crate) const KIND_CAD: u8 = 8;
 pub(crate) const KIND_DELIVER: u8 = 9;
 pub(crate) const KIND_TX: u8 = 10;
 pub(crate) const KIND_TRUNCATED: u8 = 11;
+pub(crate) const KIND_CHURN_OFFLINE: u8 = 12;
+pub(crate) const KIND_CHURN_ONLINE: u8 = 13;
+pub(crate) const KIND_CHURN_LINK_DIRECTED: u8 = 14;
+pub(crate) const KIND_CHURN_UNLINK_DIRECTED: u8 = 15;
+pub(crate) const KIND_CHURN_LINK: u8 = 16;
+pub(crate) const KIND_CHURN_UNLINK: u8 = 17;
+pub(crate) const KIND_WAKE_OFFLINE: u8 = 18;
+pub(crate) const KIND_RX_OFFLINE: u8 = 19;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;

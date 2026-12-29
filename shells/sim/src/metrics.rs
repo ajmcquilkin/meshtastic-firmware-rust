@@ -395,10 +395,6 @@ impl Sim {
             .map(|i| self.neighbors(i).iter().map(|l| l.peer).collect())
             .collect()
     }
-
-    pub fn link_count(&self) -> usize {
-        self.adjacency().iter().map(Vec::len).sum::<usize>() / 2
-    }
 }
 
 #[cfg(test)]
