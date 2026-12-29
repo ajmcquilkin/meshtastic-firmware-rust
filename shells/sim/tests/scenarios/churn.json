@@ -1,0 +1,249 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "position": {
+        "x": 10,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 2,
+      "position": {
+        "x": 20,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 3,
+      "position": {
+        "x": 30,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 4,
+      "position": {
+        "x": 40,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 5,
+      "position": {
+        "x": 50,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 6,
+      "position": {
+        "x": 60,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 7,
+      "position": {
+        "x": 70,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    },
+    {
+      "id": 8,
+      "position": {
+        "x": 80,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5,
+        "position_interval_secs": 10,
+        "telemetry_interval_secs": 30,
+        "nodeinfo_interval_secs": 15
+      }
+    }
+  ],
+  "links": [
+    {
+      "src": 0,
+      "dst": 1,
+      "snr_db": 8
+    },
+    {
+      "src": 1,
+      "dst": 0,
+      "snr_db": 8
+    },
+    {
+      "src": 1,
+      "dst": 2,
+      "snr_db": 8
+    },
+    {
+      "src": 2,
+      "dst": 1,
+      "snr_db": 8
+    },
+    {
+      "src": 2,
+      "dst": 3,
+      "snr_db": 8
+    },
+    {
+      "src": 3,
+      "dst": 2,
+      "snr_db": 8
+    },
+    {
+      "src": 3,
+      "dst": 4,
+      "snr_db": 8
+    },
+    {
+      "src": 4,
+      "dst": 3,
+      "snr_db": 8
+    },
+    {
+      "src": 4,
+      "dst": 5,
+      "snr_db": 8
+    },
+    {
+      "src": 5,
+      "dst": 4,
+      "snr_db": 8
+    },
+    {
+      "src": 5,
+      "dst": 6,
+      "snr_db": 8
+    },
+    {
+      "src": 6,
+      "dst": 5,
+      "snr_db": 8
+    },
+    {
+      "src": 6,
+      "dst": 7,
+      "snr_db": 8
+    },
+    {
+      "src": 7,
+      "dst": 6,
+      "snr_db": 8
+    }
+  ],
+  "churn": [
+    {
+      "at_ms": 40000,
+      "op": {
+        "kind": "link_down",
+        "src": 3,
+        "dst": 4
+      }
+    },
+    {
+      "at_ms": 40000,
+      "op": {
+        "kind": "link_down",
+        "src": 4,
+        "dst": 3
+      }
+    },
+    {
+      "at_ms": 45000,
+      "op": {
+        "kind": "offline",
+        "node": 7
+      }
+    },
+    {
+      "at_ms": 65000,
+      "op": {
+        "kind": "link_up",
+        "src": 3,
+        "dst": 4,
+        "snr_db": 8
+      }
+    },
+    {
+      "at_ms": 65000,
+      "op": {
+        "kind": "link_up",
+        "src": 4,
+        "dst": 3,
+        "snr_db": 8
+      }
+    },
+    {
+      "at_ms": 70000,
+      "op": {
+        "kind": "online",
+        "node": 7
+      }
+    }
+  ],
+  "load": {
+    "duration_ms": 90000
+  }
+}
