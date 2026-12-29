@@ -79,3 +79,7 @@ Fix forward on `main`. No backward-compat shims for this project's own earlier f
 ## One thing per PR
 
 Each PR does one semantic thing.
+
+## Sim sample meshes
+
+Curated JSON scenarios live in `shells/sim/tests/scenarios/` and run through `run_with_invariants` on PRs: seeds 1, 7, 99 for n≤25; ni50 is seed 1 only. `.github/workflows/sim-nightly.yml` (cron schedule plus workflow_dispatch) runs the ignored large-budget sample and generator sweeps plus the sim sweep binary with --full. Hop delivery and airtime stay metrics. Protocol invariant failures still fail the job. The sweep binary remains a bench; do not golden hop‰ or airtime.

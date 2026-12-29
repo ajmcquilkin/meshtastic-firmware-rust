@@ -135,6 +135,7 @@ done
 # check: cargo-test: Workspace tests (`cargo test --locked --workspace`)
 cargo test --locked --workspace
 # check: sim-sweep-guards: mesh-sim-sweep all records SHA/seeds, multi-seed break (CI 1,7,99; --full for more), and hard-fails identical configs and invariant violations
+# PR cargo test covers curated sample meshes (seeds 1,7,99; ni50 seed 1). Nightly .github/workflows/sim-nightly.yml runs the ignored large-budget sample/generator sweeps plus --full. Do not add --full here.
 cargo run --locked --release -p mesh-sim --bin mesh-sim-sweep -- all
 
 # shells/rak4631 is excluded from the host workspace. It is thumb-only.
