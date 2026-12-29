@@ -355,6 +355,45 @@ def git_ls_files(*patterns: str) -> list[str]:
     return [p.decode() for p in raw.split(b"\0") if p]
 
 
+TRANSPORT_FILES = (
+    ROOT / "shells" / "rak4631" / "src" / "net.rs",
+    ROOT / "shells" / "rak4631" / "src" / "usb.rs",
+)
+TRANSPORT_FORBIDDEN = (
+    (re.compile(r"\bset_tx_armed\b"), "set_tx_armed"),
+    (re.compile(r"\bTX_ARMED\b"), "TX_ARMED"),
+    (re.compile(r"\blora::tx_armed\b"), "lora::tx_armed"),
+    (re.compile(r"\bclient::SEND\b"), "client::SEND"),
+    (re.compile(r"\bTextOut\b"), "TextOut"),
+    (re.compile(r"SCB::sys_reset"), "SCB::sys_reset"),
+    (re.compile(r"\bhandle_lora_tx\b"), "handle_lora_tx"),
+)
+
+
+def check_transport_agnostic_control() -> int:
+    errors = 0
+    for path in TRANSPORT_FILES:
+        if not path.is_file():
+            fail(f"missing transport module {path.relative_to(ROOT)}")
+            errors += 1
+            continue
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8")
+        code, _ = scan_rust(text)
+        for lineno, line in enumerate(code.splitlines(), 1):
+            for regex, name in TRANSPORT_FORBIDDEN:
+                if regex.search(line):
+                    fail(
+                        f"{rel}:{lineno}: {name} is device control; "
+                        "transports must call mesh_shell_shared::control"
+                    )
+                    errors += 1
+        if "mesh_shell_shared::control" not in text and "control::" not in text:
+            fail(f"{rel}: transport must use mesh_shell_shared::control")
+            errors += 1
+    return errors
+
+
 def check_proto_isolation() -> int:
     errors = 0
     for rel in git_ls_files("*.proto"):
@@ -389,6 +428,7 @@ def main(argv: list[str]) -> int:
     errors += check_crate_expect(rust_files(ROOT / "core", ROOT / "shells"))
     errors += check_todo_comments(rust_files(ROOT / "core", ROOT / "shells"))
     errors += check_proto_isolation()
+    errors += check_transport_agnostic_control()
     if errors:
         fail(f"{errors} violation(s)")
         return 1

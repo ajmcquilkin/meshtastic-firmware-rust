@@ -53,6 +53,15 @@ jobs:
         run: |
           git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
           python3 scripts/pr_expect.py
+      - name: Device PRs require live hardware verification
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
+          python3 scripts/pr_live_verify.py
       - run: ./scripts/verify.sh
 
   interop:

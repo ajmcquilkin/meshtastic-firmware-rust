@@ -5,6 +5,7 @@
 mod board;
 mod client;
 mod clock;
+mod device;
 mod logbuf;
 mod lora;
 mod net;
@@ -85,7 +86,7 @@ async fn main(spawner: Spawner) {
     let mac = board::mac_addr();
     // RST P0.21 (WB_IO3), INT P0.10 (WB_IO6, NFC pin; crate enables nfc-pins-as-gpio).
     let (device, eth_runner) = net::bring_up_wiznet(spim, p.P0_26, p.P0_21, p.P0_10, mac).await;
-    net::spawn_or_reset(&spawner, spawner.spawn(net::ethernet_task(eth_runner)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::ethernet_task(eth_runner)));
 
     let mut hw_rng = HwRng::new(Rng::new(p.RNG, Irqs));
     let seed = u64::from(MeshRng::next_u32(&mut hw_rng))
@@ -96,7 +97,7 @@ async fn main(spawner: Spawner) {
         RESOURCES.init(StackResources::new()),
         seed,
     );
-    net::spawn_or_reset(&spawner, spawner.spawn(net::net_task(net_runner)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::net_task(net_runner)));
 
     logbuf::log(b"rak4631 main\n");
     logbuf::log(b"dhcp wait");
@@ -105,13 +106,13 @@ async fn main(spawner: Spawner) {
 
     let flash = net::init_flash(p.NVMC);
     if net::confirm_boot(flash).await {
-        net::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(wdt_handle, led)));
+        device::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(wdt_handle, led)));
     }
     net::join_mesh(stack).await;
 
-    net::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));
-    net::spawn_or_reset(&spawner, spawner.spawn(net::http_task(stack, flash)));
-    net::spawn_or_reset(&spawner, spawner.spawn(usb::usb_ota_task(p.USBD, flash)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));
+    device::spawn_or_reset(&spawner, spawner.spawn(net::http_task(stack, flash)));
+    device::spawn_or_reset(&spawner, spawner.spawn(usb::usb_task(p.USBD, flash)));
 
     let self_num = board::node_num();
     logbuf::log_u32(b"node ", self_num.get());

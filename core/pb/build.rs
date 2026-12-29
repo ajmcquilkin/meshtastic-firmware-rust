@@ -33,11 +33,15 @@ fn main() {
     );
     let mesh_proto = proto_root.join("meshtastic/mesh.proto");
     let portnums_proto = proto_root.join("meshtastic/portnums.proto");
+    let config_proto = proto_root.join("meshtastic/config.proto");
+    let admin_proto = proto_root.join("meshtastic/admin.proto");
     let out = PathBuf::from(req_var("OUT_DIR")).join("meshtastic.rs");
 
     println!("cargo:rerun-if-changed={}", proto_root.display());
     println!("cargo:rerun-if-changed={}", mesh_proto.display());
     println!("cargo:rerun-if-changed={}", portnums_proto.display());
+    println!("cargo:rerun-if-changed={}", config_proto.display());
+    println!("cargo:rerun-if-changed={}", admin_proto.display());
 
     let mut generator = Generator::new();
     generator
@@ -70,9 +74,215 @@ fn main() {
             ".meshtastic.MeshPacket.encrypted",
             Config::new().max_bytes(256),
         )
+        .configure(
+            ".meshtastic.ToRadio",
+            Config::new().skip(false).no_accessors(true),
+        )
         .configure_many(
             &[
-                ".meshtastic.MeshPacket.decoded",
+                ".meshtastic.ToRadio.xmodemPacket",
+                ".meshtastic.ToRadio.mqttClientProxyMessage",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.Heartbeat",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.FromRadio",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.FromRadio.node_info",
+                ".meshtastic.FromRadio.moduleConfig",
+                ".meshtastic.FromRadio.channel",
+                ".meshtastic.FromRadio.queueStatus",
+                ".meshtastic.FromRadio.xmodemPacket",
+                ".meshtastic.FromRadio.metadata",
+                ".meshtastic.FromRadio.mqttClientProxyMessage",
+                ".meshtastic.FromRadio.fileInfo",
+                ".meshtastic.FromRadio.clientNotification",
+                ".meshtastic.FromRadio.deviceuiConfig",
+                ".meshtastic.FromRadio.lockdown_status",
+                ".meshtastic.FromRadio.region_presets",
+                ".meshtastic.FromRadio.display_frame",
+                ".meshtastic.FromRadio.display_palette",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.MyNodeInfo",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.MyNodeInfo.reboot_count",
+                ".meshtastic.MyNodeInfo.min_app_version",
+                ".meshtastic.MyNodeInfo.device_id",
+                ".meshtastic.MyNodeInfo.pio_env",
+                ".meshtastic.MyNodeInfo.firmware_edition",
+                ".meshtastic.MyNodeInfo.nodedb_count",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.LogRecord",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.LogRecord.message",
+            Config::new().max_bytes(256),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.LogRecord.time",
+                ".meshtastic.LogRecord.source",
+                ".meshtastic.LogRecord.level",
+                ".meshtastic.LogRecord.Level",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.Config",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Config.device",
+                ".meshtastic.Config.position",
+                ".meshtastic.Config.power",
+                ".meshtastic.Config.network",
+                ".meshtastic.Config.display",
+                ".meshtastic.Config.bluetooth",
+                ".meshtastic.Config.security",
+                ".meshtastic.Config.sessionkey",
+                ".meshtastic.Config.device_ui",
+                ".meshtastic.Config.DeviceConfig",
+                ".meshtastic.Config.PositionConfig",
+                ".meshtastic.Config.PowerConfig",
+                ".meshtastic.Config.NetworkConfig",
+                ".meshtastic.Config.DisplayConfig",
+                ".meshtastic.Config.BluetoothConfig",
+                ".meshtastic.Config.SecurityConfig",
+                ".meshtastic.Config.SessionkeyConfig",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.Config.LoRaConfig",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Config.LoRaConfig.use_preset",
+                ".meshtastic.Config.LoRaConfig.modem_preset",
+                ".meshtastic.Config.LoRaConfig.bandwidth",
+                ".meshtastic.Config.LoRaConfig.spread_factor",
+                ".meshtastic.Config.LoRaConfig.coding_rate",
+                ".meshtastic.Config.LoRaConfig.frequency_offset",
+                ".meshtastic.Config.LoRaConfig.region",
+                ".meshtastic.Config.LoRaConfig.hop_limit",
+                ".meshtastic.Config.LoRaConfig.tx_power",
+                ".meshtastic.Config.LoRaConfig.channel_num",
+                ".meshtastic.Config.LoRaConfig.override_duty_cycle",
+                ".meshtastic.Config.LoRaConfig.sx126x_rx_boosted_gain",
+                ".meshtastic.Config.LoRaConfig.override_frequency",
+                ".meshtastic.Config.LoRaConfig.pa_fan_disabled",
+                ".meshtastic.Config.LoRaConfig.ignore_incoming",
+                ".meshtastic.Config.LoRaConfig.ignore_mqtt",
+                ".meshtastic.Config.LoRaConfig.config_ok_to_mqtt",
+                ".meshtastic.Config.LoRaConfig.fem_lna_mode",
+                ".meshtastic.Config.LoRaConfig.serial_hal_only",
+                ".meshtastic.Config.LoRaConfig.transparent_mode",
+                ".meshtastic.Config.LoRaConfig.RegionCode",
+                ".meshtastic.Config.LoRaConfig.ModemPreset",
+                ".meshtastic.Config.LoRaConfig.FEM_LNA_Mode",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.AdminMessage",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.AdminMessage.ConfigType",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure(
+            ".meshtastic.AdminMessage.session_passkey",
+            Config::new().skip(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.AdminMessage.get_channel_request",
+                ".meshtastic.AdminMessage.get_channel_response",
+                ".meshtastic.AdminMessage.get_owner_request",
+                ".meshtastic.AdminMessage.get_owner_response",
+                ".meshtastic.AdminMessage.get_config_response",
+                ".meshtastic.AdminMessage.get_module_config_request",
+                ".meshtastic.AdminMessage.get_module_config_response",
+                ".meshtastic.AdminMessage.get_canned_message_module_messages_request",
+                ".meshtastic.AdminMessage.get_canned_message_module_messages_response",
+                ".meshtastic.AdminMessage.get_device_metadata_request",
+                ".meshtastic.AdminMessage.get_device_metadata_response",
+                ".meshtastic.AdminMessage.get_ringtone_request",
+                ".meshtastic.AdminMessage.get_ringtone_response",
+                ".meshtastic.AdminMessage.get_device_connection_status_request",
+                ".meshtastic.AdminMessage.get_device_connection_status_response",
+                ".meshtastic.AdminMessage.set_ham_mode",
+                ".meshtastic.AdminMessage.get_node_remote_hardware_pins_request",
+                ".meshtastic.AdminMessage.get_node_remote_hardware_pins_response",
+                ".meshtastic.AdminMessage.enter_dfu_mode_request",
+                ".meshtastic.AdminMessage.delete_file_request",
+                ".meshtastic.AdminMessage.set_scale",
+                ".meshtastic.AdminMessage.backup_preferences",
+                ".meshtastic.AdminMessage.restore_preferences",
+                ".meshtastic.AdminMessage.remove_backup_preferences",
+                ".meshtastic.AdminMessage.send_input_event",
+                ".meshtastic.AdminMessage.set_owner",
+                ".meshtastic.AdminMessage.set_channel",
+                ".meshtastic.AdminMessage.set_module_config",
+                ".meshtastic.AdminMessage.set_canned_message_module_messages",
+                ".meshtastic.AdminMessage.set_ringtone_message",
+                ".meshtastic.AdminMessage.remove_by_nodenum",
+                ".meshtastic.AdminMessage.set_favorite_node",
+                ".meshtastic.AdminMessage.remove_favorite_node",
+                ".meshtastic.AdminMessage.set_fixed_position",
+                ".meshtastic.AdminMessage.remove_fixed_position",
+                ".meshtastic.AdminMessage.set_time_only",
+                ".meshtastic.AdminMessage.get_ui_config_request",
+                ".meshtastic.AdminMessage.get_ui_config_response",
+                ".meshtastic.AdminMessage.store_ui_config",
+                ".meshtastic.AdminMessage.set_ignored_node",
+                ".meshtastic.AdminMessage.remove_ignored_node",
+                ".meshtastic.AdminMessage.toggle_muted_node",
+                ".meshtastic.AdminMessage.get_display_frame_request",
+                ".meshtastic.AdminMessage.set_display_mirror",
+                ".meshtastic.AdminMessage.begin_edit_settings",
+                ".meshtastic.AdminMessage.commit_edit_settings",
+                ".meshtastic.AdminMessage.add_contact",
+                ".meshtastic.AdminMessage.key_verification",
+                ".meshtastic.AdminMessage.factory_reset_device",
+                ".meshtastic.AdminMessage.reboot_ota_seconds",
+                ".meshtastic.AdminMessage.exit_simulator",
+                ".meshtastic.AdminMessage.shutdown_seconds",
+                ".meshtastic.AdminMessage.factory_reset_config",
+                ".meshtastic.AdminMessage.nodedb_reset",
+                ".meshtastic.AdminMessage.ota_request",
+                ".meshtastic.AdminMessage.sensor_config",
+                ".meshtastic.AdminMessage.lockdown_auth",
+                ".meshtastic.AdminMessage.play_ringtone_request",
+                ".meshtastic.AdminMessage.ModuleConfigType",
+                ".meshtastic.AdminMessage.BackupLocation",
+                ".meshtastic.AdminMessage.InputEvent",
+                ".meshtastic.AdminMessage.OTAEvent",
+            ],
+            Config::new().skip(true),
+        )
+        .configure_many(
+            &[
                 ".meshtastic.MeshPacket.rx_time",
                 ".meshtastic.MeshPacket.rx_snr",
                 ".meshtastic.MeshPacket.priority",
@@ -100,7 +310,10 @@ fn main() {
         .add_protoc_arg("/usr/include");
 
     req_io(
-        generator.compile_protos(&[portnums_proto, mesh_proto], &out),
+        generator.compile_protos(
+            &[portnums_proto, mesh_proto, config_proto, admin_proto],
+            &out,
+        ),
         "micropb-gen",
     );
 

@@ -6,9 +6,11 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 
 - `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. Core never depends on a shell, never uses `async`, and never does I/O. `scripts/verify.sh` discovers crates via `core/*/Cargo.toml` (no hardcoded package list).
 - Crate DAG: `mesh-wire` <- `mesh-data` <- `mesh-pb`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext (`mesh-data` / `mesh-crypto`). `mesh-wire` has no workspace deps. `mesh-data` may depend only on `mesh-pb`. `mesh-pb` is isolated micropb-gen output (`OUT_DIR` include, never committed) and is `--exclude`d from production clippy `-F clippy::allow_attributes`.
-- `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), and `contract` trait invariants. Never name this `driver`. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
+- `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), `control` (transport-agnostic device commands/config), and `contract` trait invariants. Never name this `driver`. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
 - `shells/sim` and `shells/host` use matching per-interface modules: `radio.rs`, `clock.rs`, `rng.rs`, `node_store.rs`, `client.rs`. Sim is the discrete-event multi-node host. Host (`mesh-host`) is async UDP: unicast peers and multicast protobuf `MeshPacket` on `224.0.0.69:4403` and `239.0.0.69:4403` (firmware `30ff12ee` used 239; 2.6/2.7 and current `develop` use 224).
 - Contract tests: invariants relied on by `core/node` or `shells/shared` live in `shells/shared/src/contract.rs`. Transport/chip-specific invariants stay in that shell's tests.
+- Device control, config, and commands are a `#![no_std]` interface (`shells/shared` `control`, PhoneAPI codecs in `core/data`). HTTP, USB CDC, TCP, BLE, and mesh are thin adapters only. Do not put command/config logic in `net.rs` / `usb.rs`. USB CDC demuxes MOTA OTA (`ImageSource`) from framed PhoneAPI (`0x94 0xC3`).
+- `main` is known-good: CI plus live hardware when the PR touches device behavior. Partial or untested work stays on a branch or draft PR until that verification is recorded.
 - `shells/rak4631` is the nRF52840 Embassy firmware (W5100S Ethernet `Radio` on `224.0.0.69:4403`, dual-slot `embassy-boot-nrf` OTA). Excluded from the host workspace; own `Cargo.lock` / `[lints]`. `scripts/verify.sh` clippy-checks it for `thumbv7em-none-eabihf`.
 
 ## Verify
@@ -47,3 +49,5 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 | No narration comments; comments only for C++/silicon/timing we cannot change | `REVIEW.md`; run `/no-comments` before a PR |
 | Core stays sans-IO, bounded, golden vectors for wire/crypto/codec | `REVIEW.md` and `.cursor/rules/no-std-core.mdc` |
 | Shared vs shell-specific contract tests | `REVIEW.md`; `shells/shared/src/contract.rs` |
+| Device control/config/commands are transport-agnostic; HTTP/serial/BLE/mesh are thin adapters | `scripts/source_gates.py` `check_transport_agnostic_control` |
+| `main` is completely working (CI + live hardware for device PRs). Untested work stays on draft PRs. Ready PRs that touch `shells/rak4631/**`, `scripts/ota-*`, or `scripts/sign-ota*` need a real `## Live verification` section | `.github/workflows/ci.yml` + `scripts/pr_live_verify.py` (drafts skipped) |

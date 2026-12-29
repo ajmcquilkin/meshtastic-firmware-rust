@@ -961,6 +961,7 @@ dependencies = [
 name = "mesh-shell-shared"
 version = "0.0.0"
 dependencies = [
+ "mesh-data",
  "mesh-node",
  "mesh-router",
  "mesh-wire",

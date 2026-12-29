@@ -13,6 +13,10 @@
     irrefutable_let_patterns,
     reason = "micropb-gen oneof match is irrefutable when only Encrypted is generated"
 )]
+#![allow(
+    unused_variables,
+    reason = "micropb-gen compute_size binds unused val_ref on some oneof arms"
+)]
 #![allow(clippy::all, reason = "micropb-gen output is not hand-written")]
 
 include!(concat!(env!("OUT_DIR"), "/meshtastic.rs"));
