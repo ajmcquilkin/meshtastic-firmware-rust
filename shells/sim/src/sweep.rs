@@ -14,6 +14,8 @@ pub const THRESHOLD_50: u32 = 500;
 pub const COMPARE_SIZES: [usize; 4] = [25, 50, 100, 200];
 pub const COMPARE_SEEDS: [u32; 3] = [1, 7, 99];
 pub const COMPARE_IMPAIRMENTS: [(u8, u64); 2] = [(0, 0), (10, 25)];
+pub const BREAK_SEEDS_CI: [u32; 3] = COMPARE_SEEDS;
+pub const BREAK_SEEDS_FULL: [u32; 7] = [1, 7, 99, 13, 42, 123, 256];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepConfig {
@@ -182,6 +184,24 @@ impl CurvePoint {
             origin_blocked: agg.origin_blocked,
         }
     }
+
+    pub const fn failed(load: u32, tx_bound: u64) -> Self {
+        Self {
+            load,
+            hop_permille: 0,
+            util_permille: 0,
+            airtime_ms: 0,
+            p95_ms: None,
+            beyond: 0,
+            dups: 0,
+            tx_max: 0,
+            tx_bound,
+            truncated: true,
+            polite: false,
+            duty: false,
+            origin_blocked: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,7 +282,7 @@ impl AggMetrics {
     }
 
     pub fn curve_header() -> &'static str {
-        "| config | axis | load | hop‰ | util‰ | air_ms | p95_ms | beyond | storms | tx_max | tx_ok | polite | duty | blocked |"
+        "| config | axis | load | hop‰ | hop_min | hop_max | Δmean | Δmin | Δmax | util‰ | air_ms | p95_ms | beyond | storms | tx_max | tx_ok | polite | duty | blocked |"
     }
 
     pub fn from_single(metrics: &Metrics, origin_blocked: u32) -> Self {
@@ -319,6 +339,107 @@ pub fn break_summary(curve: &[CurvePoint]) -> BreakSummary {
         below_90: first_below(curve, THRESHOLD_90),
         below_50: first_below(curve, THRESHOLD_50),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedStats {
+    pub n: u32,
+    pub mean: u32,
+    pub min: u32,
+    pub max: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaStats {
+    pub n: u32,
+    pub mean: i32,
+    pub min: i32,
+    pub max: i32,
+}
+
+pub fn break_seeds(full: bool) -> &'static [u32] {
+    if full {
+        &BREAK_SEEDS_FULL
+    } else {
+        &BREAK_SEEDS_CI
+    }
+}
+
+pub fn seed_stats(values: &[u32]) -> Option<SeedStats> {
+    let first = values.first().copied()?;
+    let n = u32::try_from(values.len()).unwrap_or(u32::MAX);
+    let mut min = first;
+    let mut max = first;
+    let mut sum = 0u64;
+    for &v in values {
+        min = min.min(v);
+        max = max.max(v);
+        sum = sum.saturating_add(u64::from(v));
+    }
+    let mean = match u64::from(n) {
+        0 => 0,
+        denom => u32::try_from(sum / denom).unwrap_or(u32::MAX),
+    };
+    Some(SeedStats { n, mean, min, max })
+}
+
+pub fn hop_deltas(cfg: &[u32], baseline: &[u32]) -> Option<DeltaStats> {
+    if cfg.len() != baseline.len() || cfg.is_empty() {
+        return None;
+    }
+    let n = u32::try_from(cfg.len()).unwrap_or(u32::MAX);
+    let mut min = i32::MAX;
+    let mut max = i32::MIN;
+    let mut sum = 0i64;
+    for (c, b) in cfg.iter().zip(baseline.iter()) {
+        let delta = hop_i32(*c).saturating_sub(hop_i32(*b));
+        min = min.min(delta);
+        max = max.max(delta);
+        sum = sum.saturating_add(i64::from(delta));
+    }
+    let mean = match i64::from(n) {
+        0 => 0,
+        denom => i32::try_from(sum / denom).unwrap_or(0),
+    };
+    Some(DeltaStats { n, mean, min, max })
+}
+
+pub fn aggregate_curve_points(points: &[CurvePoint]) -> Option<CurvePoint> {
+    let first = *points.first()?;
+    let hops: Vec<u32> = points.iter().map(|p| p.hop_permille).collect();
+    let hop = seed_stats(&hops)?;
+    let utils: Vec<u32> = points.iter().map(|p| p.util_permille).collect();
+    let blocked: Vec<u32> = points.iter().map(|p| p.origin_blocked).collect();
+    let airs: Vec<u64> = points.iter().map(|p| p.airtime_ms).collect();
+    let p95s: Vec<u64> = points.iter().filter_map(|p| p.p95_ms).collect();
+    Some(CurvePoint {
+        load: first.load,
+        hop_permille: hop.mean,
+        util_permille: seed_stats(&utils).map(|s| s.mean).unwrap_or(0),
+        airtime_ms: mean_u64(&airs).unwrap_or(0),
+        p95_ms: mean_u64(&p95s),
+        beyond: points.iter().map(|p| p.beyond).max().unwrap_or(0),
+        dups: points.iter().map(|p| p.dups).max().unwrap_or(0),
+        tx_max: points.iter().map(|p| p.tx_max).max().unwrap_or(0),
+        tx_bound: first.tx_bound,
+        truncated: points.iter().any(|p| p.truncated),
+        polite: points.iter().any(|p| p.polite),
+        duty: points.iter().any(|p| p.duty),
+        origin_blocked: seed_stats(&blocked).map(|s| s.mean).unwrap_or(0),
+    })
+}
+
+fn hop_i32(v: u32) -> i32 {
+    i32::try_from(v).unwrap_or(i32::MAX)
+}
+
+fn mean_u64(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let n = u64::try_from(values.len()).unwrap_or(1);
+    let sum = values.iter().fold(0u64, |acc, v| acc.saturating_add(*v));
+    Some(sum / n.max(1))
 }
 
 pub fn rate_steps() -> &'static [u32] {
@@ -630,13 +751,14 @@ pub fn sensitivity_ok(got: Sensitivity, expected_identical: bool) -> bool {
     )
 }
 
-pub fn sweep_banner(commit: &str) -> String {
+pub fn sweep_banner(commit: &str, break_seeds: &[u32]) -> String {
     format!(
-        "# commit={commit} seeds={} n={} loss={} window_ms={}",
+        "# commit={commit} seeds={} n={} loss={} window_ms={} break_seeds={}",
         join_u32(&COMPARE_SEEDS),
         join_usize(&COMPARE_SIZES),
         join_loss(&COMPARE_IMPAIRMENTS),
-        LoadSpec::WINDOW_MS
+        LoadSpec::WINDOW_MS,
+        join_u32(break_seeds),
     )
 }
 
@@ -1348,8 +1470,306 @@ mod tests {
     #[test]
     fn sweep_banner_records_commit_and_seeds() {
         assert_eq!(
-            sweep_banner("0123456789abcdef0123456789abcdef01234567"),
-            "# commit=0123456789abcdef0123456789abcdef01234567 seeds=1,7,99 n=25,50,100,200 loss=0/0,10/25 window_ms=60000"
+            sweep_banner("0123456789abcdef0123456789abcdef01234567", &BREAK_SEEDS_CI),
+            "# commit=0123456789abcdef0123456789abcdef01234567 seeds=1,7,99 n=25,50,100,200 loss=0/0,10/25 window_ms=60000 break_seeds=1,7,99"
+        );
+        assert_eq!(
+            sweep_banner(
+                "0123456789abcdef0123456789abcdef01234567",
+                break_seeds(true)
+            ),
+            "# commit=0123456789abcdef0123456789abcdef01234567 seeds=1,7,99 n=25,50,100,200 loss=0/0,10/25 window_ms=60000 break_seeds=1,7,99,13,42,123,256"
+        );
+    }
+
+    #[test]
+    fn break_seeds_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            full: bool,
+            want: &'static [u32],
+        }
+        let cases = [
+            Case {
+                name: "ci",
+                full: false,
+                want: &[1, 7, 99],
+            },
+            Case {
+                name: "full_extends_ci",
+                full: true,
+                want: &[1, 7, 99, 13, 42, 123, 256],
+            },
+        ];
+        for case in cases {
+            assert_eq!(break_seeds(case.full), case.want, "{}", case.name);
+        }
+        assert_eq!(BREAK_SEEDS_CI, COMPARE_SEEDS);
+        assert_eq!(&BREAK_SEEDS_FULL[..3], &COMPARE_SEEDS[..]);
+    }
+
+    #[test]
+    fn seed_stats_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            hops: &'static [u32],
+            want: Option<SeedStats>,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                hops: &[],
+                want: None,
+            },
+            Case {
+                name: "single",
+                hops: &[800],
+                want: Some(SeedStats {
+                    n: 1,
+                    mean: 800,
+                    min: 800,
+                    max: 800,
+                }),
+            },
+            Case {
+                name: "matrix_n50_lossless",
+                hops: &[500, 970, 735],
+                want: Some(SeedStats {
+                    n: 3,
+                    mean: 735,
+                    min: 500,
+                    max: 970,
+                }),
+            },
+            Case {
+                name: "truncating_mean",
+                hops: &[100, 101],
+                want: Some(SeedStats {
+                    n: 2,
+                    mean: 100,
+                    min: 100,
+                    max: 101,
+                }),
+            },
+            Case {
+                name: "all_equal",
+                hops: &[859, 859, 859],
+                want: Some(SeedStats {
+                    n: 3,
+                    mean: 859,
+                    min: 859,
+                    max: 859,
+                }),
+            },
+        ];
+        for case in cases {
+            assert_eq!(seed_stats(case.hops), case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn hop_deltas_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            cfg: &'static [u32],
+            baseline: &'static [u32],
+            want: Option<DeltaStats>,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                cfg: &[],
+                baseline: &[],
+                want: None,
+            },
+            Case {
+                name: "len_mismatch",
+                cfg: &[800, 900],
+                baseline: &[800],
+                want: None,
+            },
+            Case {
+                name: "identical",
+                cfg: &[800, 900, 700],
+                baseline: &[800, 900, 700],
+                want: Some(DeltaStats {
+                    n: 3,
+                    mean: 0,
+                    min: 0,
+                    max: 0,
+                }),
+            },
+            Case {
+                name: "spread_cancels",
+                cfg: &[850, 850],
+                baseline: &[800, 900],
+                want: Some(DeltaStats {
+                    n: 2,
+                    mean: 0,
+                    min: -50,
+                    max: 50,
+                }),
+            },
+            Case {
+                name: "opt1_style_loss",
+                cfg: &[476, 739, 1000],
+                baseline: &[1000, 739, 1000],
+                want: Some(DeltaStats {
+                    n: 3,
+                    mean: -174,
+                    min: -524,
+                    max: 0,
+                }),
+            },
+            Case {
+                name: "single_gain",
+                cfg: &[889],
+                baseline: &[803],
+                want: Some(DeltaStats {
+                    n: 1,
+                    mean: 86,
+                    min: 86,
+                    max: 86,
+                }),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                hop_deltas(case.cfg, case.baseline),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_curve_points_table() {
+        fn pt(hop: u32, util: u32, air: u64, p95: Option<u64>, beyond: u64) -> CurvePoint {
+            CurvePoint {
+                load: 4,
+                hop_permille: hop,
+                util_permille: util,
+                airtime_ms: air,
+                p95_ms: p95,
+                beyond,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                polite: false,
+                duty: false,
+                origin_blocked: 0,
+            }
+        }
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            points: Vec<CurvePoint>,
+            want: Option<CurvePoint>,
+        }
+        let a = pt(500, 10, 100, Some(10), 0);
+        let b = pt(970, 30, 300, Some(30), 0);
+        let c = pt(735, 20, 200, None, 1);
+        let cases = [
+            Case {
+                name: "empty",
+                points: Vec::new(),
+                want: None,
+            },
+            Case {
+                name: "single",
+                points: vec![a],
+                want: Some(a),
+            },
+            Case {
+                name: "three_seeds",
+                points: vec![a, b, c],
+                want: Some(CurvePoint {
+                    load: 4,
+                    hop_permille: 735,
+                    util_permille: 20,
+                    airtime_ms: 200,
+                    p95_ms: Some(20),
+                    beyond: 1,
+                    dups: 0,
+                    tx_max: 1,
+                    tx_bound: 1,
+                    truncated: false,
+                    polite: false,
+                    duty: false,
+                    origin_blocked: 0,
+                }),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                aggregate_curve_points(&case.points),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn break_summary_uses_mean_hop() {
+        let curve = [
+            CurvePoint {
+                load: 1,
+                hop_permille: 950,
+                util_permille: 0,
+                airtime_ms: 0,
+                p95_ms: None,
+                beyond: 0,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                polite: false,
+                duty: false,
+                origin_blocked: 0,
+            },
+            CurvePoint {
+                load: 4,
+                hop_permille: 880,
+                util_permille: 0,
+                airtime_ms: 0,
+                p95_ms: None,
+                beyond: 0,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                polite: false,
+                duty: false,
+                origin_blocked: 0,
+            },
+            CurvePoint {
+                load: 960,
+                hop_permille: 400,
+                util_permille: 0,
+                airtime_ms: 0,
+                p95_ms: None,
+                beyond: 0,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                polite: false,
+                duty: false,
+                origin_blocked: 0,
+            },
+        ];
+        assert_eq!(
+            break_summary(&curve),
+            BreakSummary {
+                below_90: Some(curve[1]),
+                below_50: Some(curve[2]),
+            }
         );
     }
 

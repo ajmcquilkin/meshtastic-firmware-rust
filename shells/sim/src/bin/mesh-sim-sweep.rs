@@ -5,31 +5,46 @@ use std::process::{Command, ExitCode};
 
 use mesh_sim::{
     AggMetrics, COMPARE_IMPAIRMENTS, COMPARE_SEEDS, COMPARE_SIZES, CompareFp, CurvePoint, LoadSpec,
-    ScaleSpec, SweepConfig, break_summary, collect_guard_fails, concurrent_steps, degree_steps,
-    rate_steps, run_compare, run_loaded, size_steps, sweep_banner,
+    ScaleSpec, SweepConfig, aggregate_curve_points, break_seeds, break_summary,
+    collect_guard_fails, concurrent_steps, degree_steps, hop_deltas, rate_steps, run_compare,
+    run_loaded, seed_stats, size_steps, sweep_banner,
 };
 
+struct SeededStep {
+    point: CurvePoint,
+    hops: Vec<u32>,
+}
+
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    let mode = args.next();
+    let mut mode: Option<String> = None;
+    let mut full = false;
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "--full" => full = true,
+            "all" | "compare" | "break" if mode.is_none() => mode = Some(arg),
+            other => {
+                let mut out = io::stdout();
+                let _ = writeln!(
+                    out,
+                    "usage: mesh-sim-sweep [all|compare|break] [--full] (got {other})"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let seeds = break_seeds(full);
     let mut out = io::stdout();
-    let _ = writeln!(out, "{}", sweep_banner(&git_commit()));
+    let _ = writeln!(out, "{}", sweep_banner(&git_commit(), seeds));
     let mut compare_rows = Vec::new();
     let mut curve_rows = Vec::new();
     match mode.as_deref() {
         None | Some("all") => {
             compare(&mut out, &mut compare_rows);
-            breaking(&mut out, &mut curve_rows);
+            breaking(&mut out, &mut curve_rows, seeds);
         }
         Some("compare") => compare(&mut out, &mut compare_rows),
-        Some("break") => breaking(&mut out, &mut curve_rows),
-        Some(other) => {
-            let _ = writeln!(
-                out,
-                "usage: mesh-sim-sweep [all|compare|break] (got {other})"
-            );
-            return ExitCode::from(2);
-        }
+        Some("break") => breaking(&mut out, &mut curve_rows, seeds),
+        Some(_) => return ExitCode::from(2),
     }
     let fails = collect_guard_fails(&compare_rows, &curve_rows);
     if fails.is_empty() {
@@ -89,35 +104,52 @@ fn compare(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CompareFp)>) {
     }
 }
 
-fn breaking(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CurvePoint)>) {
+fn breaking(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CurvePoint)>, seeds: &[u32]) {
     let _ = writeln!(out, "## Breaking-point sweep");
     let _ = writeln!(out, "{}", AggMetrics::curve_header());
     let mut summaries: Vec<(SweepConfig, &'static str, Vec<CurvePoint>)> = Vec::new();
+    let mut baseline_hops: Vec<(&'static str, u32, Vec<u32>)> = Vec::new();
     for config in SweepConfig::ALL {
-        let rate = collect_rate(config);
-        let concurrent = collect_concurrent(config);
-        let degree = collect_degree(config);
-        let size = collect_size(config);
-        for point in &rate {
-            write_curve(out, config, "rate", *point);
-            rows.push((config, *point));
-        }
-        for point in &concurrent {
-            write_curve(out, config, "concurrent", *point);
-            rows.push((config, *point));
-        }
-        for point in &degree {
-            write_curve(out, config, "degree", *point);
-            rows.push((config, *point));
-        }
-        for point in &size {
-            write_curve(out, config, "n", *point);
-            rows.push((config, *point));
-        }
-        summaries.push((config, "rate", rate));
-        summaries.push((config, "concurrent", concurrent));
-        summaries.push((config, "degree", degree));
-        summaries.push((config, "n", size));
+        let rate = collect_rate(config, seeds);
+        let concurrent = collect_concurrent(config, seeds);
+        let degree = collect_degree(config, seeds);
+        let size = collect_size(config, seeds);
+        write_axis(
+            out,
+            rows,
+            &mut summaries,
+            &mut baseline_hops,
+            config,
+            "rate",
+            &rate,
+        );
+        write_axis(
+            out,
+            rows,
+            &mut summaries,
+            &mut baseline_hops,
+            config,
+            "concurrent",
+            &concurrent,
+        );
+        write_axis(
+            out,
+            rows,
+            &mut summaries,
+            &mut baseline_hops,
+            config,
+            "degree",
+            &degree,
+        );
+        write_axis(
+            out,
+            rows,
+            &mut summaries,
+            &mut baseline_hops,
+            config,
+            "n",
+            &size,
+        );
     }
     let _ = writeln!(out, "## Break summary");
     let _ = writeln!(
@@ -129,86 +161,135 @@ fn breaking(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CurvePoint)>) {
     }
 }
 
-fn collect_rate(config: SweepConfig) -> Vec<CurvePoint> {
+fn write_axis(
+    out: &mut impl Write,
+    rows: &mut Vec<(SweepConfig, CurvePoint)>,
+    summaries: &mut Vec<(SweepConfig, &'static str, Vec<CurvePoint>)>,
+    baseline_hops: &mut Vec<(&'static str, u32, Vec<u32>)>,
+    config: SweepConfig,
+    axis: &'static str,
+    steps: &[SeededStep],
+) {
+    let mut curve = Vec::new();
+    for step in steps {
+        let base = if config == SweepConfig::Baseline {
+            baseline_hops.push((axis, step.point.load, step.hops.clone()));
+            None
+        } else {
+            baseline_hops
+                .iter()
+                .find(|(a, load, _)| *a == axis && *load == step.point.load)
+                .map(|(_, _, hops)| hops.as_slice())
+        };
+        write_curve(out, config, axis, &step.point, &step.hops, base);
+        rows.push((config, step.point));
+        curve.push(step.point);
+    }
+    summaries.push((config, axis, curve));
+}
+
+fn collect_rate(config: SweepConfig, seeds: &[u32]) -> Vec<SeededStep> {
     let mut out = Vec::new();
     for &rate in rate_steps() {
-        let spec = config.scale(50, 7);
-        let load = LoadSpec::rate(rate);
-        push_loaded(&mut out, config, rate, spec, load);
+        out.push(collect_seeds(config, seeds, rate, |seed| {
+            (config.scale(50, seed), LoadSpec::rate(rate))
+        }));
     }
     out
 }
 
-fn collect_concurrent(config: SweepConfig) -> Vec<CurvePoint> {
+fn collect_concurrent(config: SweepConfig, seeds: &[u32]) -> Vec<SeededStep> {
     let mut out = Vec::new();
     for &conc in concurrent_steps() {
-        let spec = config.scale(50, 7);
-        let load = LoadSpec::burst(conc);
-        push_loaded(&mut out, config, conc, spec, load);
+        out.push(collect_seeds(config, seeds, conc, |seed| {
+            (config.scale(50, seed), LoadSpec::burst(conc))
+        }));
     }
     out
 }
 
-fn collect_degree(config: SweepConfig) -> Vec<CurvePoint> {
+fn collect_degree(config: SweepConfig, seeds: &[u32]) -> Vec<SeededStep> {
     let mut out = Vec::new();
     for &degree in degree_steps() {
-        let spec = config.scale(50, 7).with_degree(degree);
-        let load = LoadSpec::rate(12);
-        push_loaded(&mut out, config, degree, spec, load);
+        out.push(collect_seeds(config, seeds, degree, |seed| {
+            (
+                config.scale(50, seed).with_degree(degree),
+                LoadSpec::rate(12),
+            )
+        }));
     }
     out
 }
 
-fn collect_size(config: SweepConfig) -> Vec<CurvePoint> {
+fn collect_size(config: SweepConfig, seeds: &[u32]) -> Vec<SeededStep> {
     let mut out = Vec::new();
     for &n in size_steps() {
-        let spec = config.scale(n, 7);
-        let load = LoadSpec::rate(60);
         let load_n = u32::try_from(n).unwrap_or(u32::MAX);
-        push_loaded(&mut out, config, load_n, spec, load);
+        out.push(collect_seeds(config, seeds, load_n, |seed| {
+            (config.scale(n, seed), LoadSpec::rate(60))
+        }));
     }
     out
 }
 
-fn push_loaded(
-    out: &mut Vec<CurvePoint>,
+fn collect_seeds(
     config: SweepConfig,
+    seeds: &[u32],
     load: u32,
-    spec: ScaleSpec,
-    load_spec: LoadSpec,
-) {
-    match run_loaded(spec, load_spec) {
-        Ok(agg) => out.push(CurvePoint::from_agg(load, config.tx_bound(), &agg)),
-        Err(_) => out.push(CurvePoint {
-            load,
-            hop_permille: 0,
-            util_permille: 0,
-            airtime_ms: 0,
-            p95_ms: None,
-            beyond: 0,
-            dups: 0,
-            tx_max: 0,
-            tx_bound: config.tx_bound(),
-            truncated: true,
-            polite: false,
-            duty: false,
-            origin_blocked: 0,
-        }),
+    spec_for: impl Fn(u32) -> (ScaleSpec, LoadSpec),
+) -> SeededStep {
+    let mut points = Vec::new();
+    let mut hops = Vec::new();
+    for &seed in seeds {
+        let (spec, load_spec) = spec_for(seed);
+        let point = match run_loaded(spec, load_spec) {
+            Ok(agg) => CurvePoint::from_agg(load, config.tx_bound(), &agg),
+            Err(_) => CurvePoint::failed(load, config.tx_bound()),
+        };
+        hops.push(point.hop_permille);
+        points.push(point);
     }
+    let point =
+        aggregate_curve_points(&points).unwrap_or(CurvePoint::failed(load, config.tx_bound()));
+    SeededStep { point, hops }
 }
 
-fn write_curve(out: &mut impl Write, config: SweepConfig, axis: &str, point: CurvePoint) {
+fn write_curve(
+    out: &mut impl Write,
+    config: SweepConfig,
+    axis: &str,
+    point: &CurvePoint,
+    hops: &[u32],
+    base_hops: Option<&[u32]>,
+) {
+    let hop = seed_stats(hops);
+    let (hop_min, hop_max) = match hop {
+        Some(s) => (s.min.to_string(), s.max.to_string()),
+        None => ("-".to_string(), "-".to_string()),
+    };
+    let (dmean, dmin, dmax) = match base_hops {
+        None => ("0".to_string(), "0".to_string(), "0".to_string()),
+        Some(base) => match hop_deltas(hops, base) {
+            Some(d) => (d.mean.to_string(), d.min.to_string(), d.max.to_string()),
+            None => ("-".to_string(), "-".to_string(), "-".to_string()),
+        },
+    };
     let p95 = match point.p95_ms {
         Some(v) => v.to_string(),
         None => "-".to_string(),
     };
     let _ = writeln!(
         out,
-        "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+        "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         config.name(),
         axis,
         point.load,
         point.hop_permille,
+        hop_min,
+        hop_max,
+        dmean,
+        dmin,
+        dmax,
         point.util_permille,
         point.airtime_ms,
         p95,

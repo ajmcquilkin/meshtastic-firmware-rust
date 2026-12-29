@@ -57,7 +57,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `clippy-tests` | Tests use `--tests -D warnings`; `clippy.toml` exempts `#[test]` / `#[cfg(test)]` only | `scripts/verify.sh` |
 | `thumb-no-std` | Every `core/*` crate + `shells/shared` builds host and `thumbv7em-none-eabihf` with `--no-default-features` | `scripts/verify.sh` |
 | `cargo-test` | Workspace tests (`cargo test --locked --workspace`) | `scripts/verify.sh` |
-| `sim-sweep-guards` | mesh-sim-sweep all records SHA/seeds and hard-fails identical configs and invariant violations | `scripts/verify.sh` |
+| `sim-sweep-guards` | mesh-sim-sweep all records SHA/seeds, multi-seed break (CI 1,7,99; --full for more), and hard-fails identical configs and invariant violations | `scripts/verify.sh` |
 | `rak4631` | `shells/rak4631` thumb clippy, build, link, UF2, and ota tests | `scripts/verify.sh` |
 | `commit-identity` | Commit author/committer is Adam's GitHub noreply; no `Co-authored-by: Cursor` (`::warning::` only, always exits 0) | `.github/workflows/ci.yml` |
 | `pr-expect` | New production `#[expect(` named in the PR body (`scripts/pr_expect.py`) | `.github/workflows/ci.yml` |
