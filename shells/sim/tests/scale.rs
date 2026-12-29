@@ -15,6 +15,7 @@ fn pair_spec() -> ScaleSpec {
         hop_limit: Hops::DEFAULT,
         until_ms: 5_000,
         event_cap: 50_000,
+        slotted: mesh_sim::SlottedTxSpec::OFF,
     }
 }
 
