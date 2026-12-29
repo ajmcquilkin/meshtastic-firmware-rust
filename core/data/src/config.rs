@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_LEN: usize = 12;
-const PAYLOAD: usize = 4;
+const PAYLOAD: usize = 69;
+const SHORT_MAX: usize = 5;
+const LONG_MAX: usize = 24;
+const PUBKEY_MAX: usize = 32;
 
-pub const PERSIST_MAX: usize = 16;
+pub const PERSIST_MAX: usize = 96;
+pub const HOP_LIMIT_DEFAULT: u8 = 3;
+pub const HOP_LIMIT_MAX: u8 = 7;
 pub const REGION_MAX: u8 = 37;
 pub const PRESET_MAX: u8 = 16;
 
@@ -86,28 +91,112 @@ pub struct LoRaConfig {
     pub tx_enabled: bool,
     pub region: RegionCode,
     pub modem_preset: ModemPreset,
+    pub hop_limit: u8,
+}
+
+impl LoRaConfig {
+    pub const FACTORY: Self = Self {
+        tx_enabled: false,
+        region: RegionCode::US,
+        modem_preset: ModemPreset::LONG_FAST,
+        hop_limit: HOP_LIMIT_DEFAULT,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub short_name: [u8; SHORT_MAX],
+    pub short_len: u8,
+    pub long_name: [u8; LONG_MAX],
+    pub long_len: u8,
+    pub public_key: [u8; PUBKEY_MAX],
+    pub public_key_len: u8,
+}
+
+impl Owner {
+    pub const EMPTY: Self = Self {
+        short_name: [0; SHORT_MAX],
+        short_len: 0,
+        long_name: [0; LONG_MAX],
+        long_len: 0,
+        public_key: [0; PUBKEY_MAX],
+        public_key_len: 0,
+    };
+
+    pub fn from_bytes(short: &[u8], long: &[u8], public_key: &[u8]) -> Result<Self, PersistError> {
+        if short.len() > SHORT_MAX || long.len() > LONG_MAX {
+            return Err(PersistError::BufferFull);
+        }
+        if !public_key.is_empty() && public_key.len() != PUBKEY_MAX {
+            return Err(PersistError::Invalid);
+        }
+        let mut owner = Self::EMPTY;
+        let sn = owner
+            .short_name
+            .get_mut(..short.len())
+            .ok_or(PersistError::BufferFull)?;
+        sn.copy_from_slice(short);
+        owner.short_len = u8::try_from(short.len()).map_err(|_| PersistError::BufferFull)?;
+        let ln = owner
+            .long_name
+            .get_mut(..long.len())
+            .ok_or(PersistError::BufferFull)?;
+        ln.copy_from_slice(long);
+        owner.long_len = u8::try_from(long.len()).map_err(|_| PersistError::BufferFull)?;
+        if !public_key.is_empty() {
+            owner.public_key.copy_from_slice(public_key);
+            owner.public_key_len =
+                u8::try_from(PUBKEY_MAX).map_err(|_| PersistError::BufferFull)?;
+        }
+        Ok(owner)
+    }
+
+    pub fn short_bytes(&self) -> &[u8] {
+        self.short_name
+            .get(..usize::from(self.short_len))
+            .unwrap_or(&[])
+    }
+
+    pub fn long_bytes(&self) -> &[u8] {
+        self.long_name
+            .get(..usize::from(self.long_len))
+            .unwrap_or(&[])
+    }
+
+    pub fn public_key_bytes(&self) -> &[u8] {
+        self.public_key
+            .get(..usize::from(self.public_key_len))
+            .unwrap_or(&[])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
+    pub owner: Owner,
 }
 
 impl DeviceConfig {
     pub const FACTORY: Self = Self {
-        lora: LoRaConfig {
-            tx_enabled: false,
-            region: RegionCode::US,
-            modem_preset: ModemPreset::LONG_FAST,
-        },
+        lora: LoRaConfig::FACTORY,
         ext: ConfigExt::FACTORY,
+        owner: Owner::EMPTY,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
         RegionCode::from_u8(self.lora.region.as_u8()).ok_or(PersistError::Invalid)?;
         ModemPreset::from_u8(self.lora.modem_preset.as_u8()).ok_or(PersistError::Invalid)?;
         FirehoseMode::from_u8(self.ext.firehose_mode.as_u8()).ok_or(PersistError::Invalid)?;
+        if self.lora.hop_limit == 0 || self.lora.hop_limit > HOP_LIMIT_MAX {
+            return Err(PersistError::Invalid);
+        }
+        if self.owner.short_len as usize > SHORT_MAX
+            || self.owner.long_len as usize > LONG_MAX
+            || (self.owner.public_key_len != 0 && self.owner.public_key_len != PUBKEY_MAX as u8)
+        {
+            return Err(PersistError::Invalid);
+        }
         Ok(())
     }
 
@@ -115,12 +204,38 @@ impl DeviceConfig {
         self.validate()?;
         let total = HEADER_LEN.saturating_add(PAYLOAD);
         let dst = out.get_mut(..total).ok_or(PersistError::BufferFull)?;
-        let payload = [
-            u8::from(self.lora.tx_enabled),
-            self.lora.region.as_u8(),
-            self.lora.modem_preset.as_u8(),
-            self.ext.firehose_mode.as_u8(),
-        ];
+        let mut payload = [0u8; PAYLOAD];
+        if let Some(b) = payload.get_mut(0) {
+            *b = u8::from(self.lora.tx_enabled);
+        }
+        if let Some(b) = payload.get_mut(1) {
+            *b = self.lora.region.as_u8();
+        }
+        if let Some(b) = payload.get_mut(2) {
+            *b = self.lora.modem_preset.as_u8();
+        }
+        if let Some(b) = payload.get_mut(3) {
+            *b = self.ext.firehose_mode.as_u8();
+        }
+        if let Some(b) = payload.get_mut(4) {
+            *b = self.lora.hop_limit;
+        }
+        if let Some(b) = payload.get_mut(5) {
+            *b = self.owner.short_len;
+        }
+        if let Some(b) = payload.get_mut(6) {
+            *b = self.owner.long_len;
+        }
+        if let Some(b) = payload.get_mut(7) {
+            *b = self.owner.public_key_len;
+        }
+        copy_at(&mut payload, 8, &self.owner.short_name)?;
+        copy_at(&mut payload, 8 + SHORT_MAX, &self.owner.long_name)?;
+        copy_at(
+            &mut payload,
+            8 + SHORT_MAX + LONG_MAX,
+            &self.owner.public_key,
+        )?;
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
         copy_at(dst, 4, &VERSION.to_le_bytes())?;
@@ -157,15 +272,37 @@ impl DeviceConfig {
             .ok_or(PersistError::Invalid)?;
         let mode = FirehoseMode::from_u8(*payload.get(3).ok_or(PersistError::Corrupt)?)
             .ok_or(PersistError::Invalid)?;
+        let hop = *payload.get(4).ok_or(PersistError::Corrupt)?;
+        let hop_limit = if hop == 0 { HOP_LIMIT_DEFAULT } else { hop };
+        let mut owner = Owner::EMPTY;
+        owner.short_len = *payload.get(5).ok_or(PersistError::Corrupt)?;
+        owner.long_len = *payload.get(6).ok_or(PersistError::Corrupt)?;
+        owner.public_key_len = *payload.get(7).ok_or(PersistError::Corrupt)?;
+        let short = payload.get(8..8 + SHORT_MAX).ok_or(PersistError::Corrupt)?;
+        owner.short_name.copy_from_slice(short);
+        let long = payload
+            .get(8 + SHORT_MAX..8 + SHORT_MAX + LONG_MAX)
+            .ok_or(PersistError::Corrupt)?;
+        owner.long_name.copy_from_slice(long);
+        let key = payload
+            .get(8 + SHORT_MAX + LONG_MAX..PAYLOAD)
+            .ok_or(PersistError::Corrupt)?;
+        let dst = owner
+            .public_key
+            .get_mut(..key.len())
+            .ok_or(PersistError::Corrupt)?;
+        dst.copy_from_slice(key);
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
                 region,
                 modem_preset: preset,
+                hop_limit,
             },
             ext: ConfigExt {
                 firehose_mode: mode,
             },
+            owner,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -281,6 +418,8 @@ mod tests {
         assert!(!cfg.lora.tx_enabled);
         assert_eq!(cfg.lora.region, RegionCode::US);
         assert_eq!(cfg.lora.modem_preset, ModemPreset::LONG_FAST);
+        assert_eq!(cfg.lora.hop_limit, HOP_LIMIT_DEFAULT);
+        assert_eq!(cfg.owner, Owner::EMPTY);
         cfg.validate().unwrap();
     }
 
@@ -291,10 +430,12 @@ mod tests {
                 tx_enabled: true,
                 region: RegionCode::from_u8(3).unwrap(),
                 modem_preset: ModemPreset::from_u8(6).unwrap(),
+                hop_limit: HOP_LIMIT_DEFAULT,
             },
             ext: ConfigExt {
                 firehose_mode: FirehoseMode::ALL,
             },
+            ..DeviceConfig::FACTORY
         };
         let mut buf = [0u8; PERSIST_MAX];
         let n = cfg.encode_persist(&mut buf).unwrap();
@@ -360,10 +501,12 @@ mod tests {
                 tx_enabled: true,
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: HOP_LIMIT_DEFAULT,
             },
             ext: ConfigExt {
                 firehose_mode: FirehoseMode::ALL,
             },
+            ..DeviceConfig::FACTORY
         };
         store.save(&cfg).unwrap();
         assert_eq!(store.load(), cfg);
@@ -398,6 +541,28 @@ mod tests {
     }
 
     #[test]
+    fn persist_owner_and_hop_limit() {
+        let owner = Owner::from_bytes(b"ab", b"Ada", &[0xAB; 32]).unwrap();
+        let cfg = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: 5,
+            },
+            owner,
+            ..DeviceConfig::FACTORY
+        };
+        let mut buf = [0u8; PERSIST_MAX];
+        let n = cfg.encode_persist(&mut buf).unwrap();
+        let got = DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap();
+        assert_eq!(got, cfg);
+        assert_eq!(got.owner.short_bytes(), b"ab");
+        assert_eq!(got.owner.long_bytes(), b"Ada");
+        assert_eq!(got.owner.public_key_bytes(), &[0xAB; 32]);
+    }
+
+    #[test]
     fn ram_store_survives_reboot_copy() {
         let mut a = RamConfigStore::new();
         let cfg = DeviceConfig {
@@ -405,6 +570,7 @@ mod tests {
                 tx_enabled: true,
                 region: RegionCode::from_u8(1).unwrap(),
                 modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: HOP_LIMIT_DEFAULT,
             },
             ..DeviceConfig::FACTORY
         };

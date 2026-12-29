@@ -4,7 +4,7 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 
 ## Architecture
 
-The radio is a deliberately minimal node. It only handles mesh primitives: relay, dedup, hop limit, the channel crypto wrapper, ACKs, and NodeInfo. PhoneAPI is a firehose plus a control API. There are no standalone features on the radio. Every originated packet comes from the connected client.
+The radio is a deliberately minimal node. It only handles mesh primitives: relay, dedup, hop limit, the channel crypto wrapper, ACKs, and NodeInfo. PhoneAPI is a firehose plus a control API. There are no standalone features on the radio. Every originated packet comes from the connected client except those mesh primitives (relay, ACKs, NodeInfo replay).
 
 Stock Meshtastic PhoneAPI stays on `0x94 0xC3` (2-byte big-endian length) and must remain byte-identical for clients such as `meshtastic --host <ip> --info`. Project extensions live in `meshrs.v1` (MIT OR Apache-2.0 protobufs under `proto/meshrs/`, never in `third_party/meshtastic-protobufs`) and ride `0x94 0xC4` on the same USB CDC and TCP `:4403` streams. The radio sends `0xC4` only after the client sends `meshrs.v1.Hello{version}`. Settings that already exist on Meshtastic `Config` go only through stock `AdminMessage`. New settings live only in `meshrs.v1.ConfigExt`.
 

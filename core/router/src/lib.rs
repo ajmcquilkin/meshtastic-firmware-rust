@@ -27,6 +27,7 @@ pub const MIN_HISTORY: usize = 100;
 pub const DEFAULT_HISTORY: usize = 240;
 pub const TX_QUEUE: usize = 16;
 pub const OPAQUE_SEEN: usize = 32;
+pub const AIRTIME_LIMIT_PERCENT: u8 = 40;
 
 pub trait Rng {
     fn next_u32(&mut self) -> u32;
@@ -334,6 +335,10 @@ impl<const HISTORY: usize> Router<HISTORY> {
 
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    pub fn channel_util_percent(&self, now: Instant) -> u8 {
+        self.util_percent(now)
     }
 
     fn enqueue_relay(

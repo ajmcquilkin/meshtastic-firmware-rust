@@ -4,7 +4,7 @@ use embassy_executor::Spawner;
 use mesh_data::DeviceConfig;
 use mesh_shell_shared::control::{ControlError, Device};
 
-use crate::client::{self, TextOut};
+use crate::client;
 use crate::logbuf;
 use crate::lora;
 use crate::persist;
@@ -42,8 +42,10 @@ impl Device for BoardDevice {
         lora::last_snr_quarter()
     }
 
-    fn queue_text(&mut self, text: &[u8]) -> Result<(), ControlError> {
-        let msg = TextOut::from_bytes(text).ok_or(ControlError::PayloadTooLong)?;
+    fn queue_packet(&mut self, pkt: mesh_data::ClientPacket<'_>) -> Result<(), ControlError> {
+        let max = mesh_wire::Hops::new(persist::live().lora.hop_limit)
+            .unwrap_or(mesh_wire::Hops::DEFAULT);
+        let msg = client::PacketOut::from_client(pkt, max).ok_or(ControlError::PayloadTooLong)?;
         client::SEND.try_send(msg).map_err(|_| ControlError::Busy)
     }
 

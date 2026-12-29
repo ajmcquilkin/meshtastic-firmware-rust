@@ -128,8 +128,13 @@ where
     Clk: Clock,
     Cli: ClientInterface,
 {
+    node.boot(clock.now());
     let mut leftover = None;
     loop {
+        if let Some(settings) = client.node_config() {
+            node.set_max_hop_limit(settings.max_hop_limit);
+            node.set_owner(settings.owner);
+        }
         leftover = drain_tx(node, radio, clock, client, leftover).await;
         if leftover.is_some() {
             continue;
@@ -255,12 +260,7 @@ mod tests {
         async fn next_request(&mut self) -> Outgoing<'_> {
             if !self.used {
                 self.used = true;
-                return Outgoing {
-                    dest: Destination::BROADCAST,
-                    hop_limit: Hops::DEFAULT,
-                    want_ack: false,
-                    payload: self.payload,
-                };
+                return Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, self.payload);
             }
             pending().await
         }
@@ -382,7 +382,7 @@ mod tests {
         let mut node = sample_node(2);
         let mut radio = TestRadio {
             sent: Vec::new(),
-            stop_after: 1,
+            stop_after: 2,
         };
         let clock = JumpClock { now: Cell::new(0) };
         let mut client = TestClient {
@@ -394,7 +394,7 @@ mod tests {
         let err = block_on(run(&mut node, &mut radio, &clock, &mut client));
         assert_eq!(err, Err(()));
         assert!(matches!(client.result, Some(Ok(_))));
-        assert_eq!(radio.sent.len(), 1);
+        assert_eq!(radio.sent.len(), 2);
     }
 
     #[test]
@@ -402,12 +402,7 @@ mod tests {
         let mut tx = sample_node(2);
         tx.send(
             Instant::ZERO,
-            &Outgoing {
-                dest: Destination::BROADCAST,
-                hop_limit: Hops::DEFAULT,
-                want_ack: false,
-                payload: b"hi",
-            },
+            &Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi"),
         )
         .expect("send");
         let wake = tx.next_wake().expect("wake");
@@ -526,24 +521,19 @@ mod tests {
     fn back_to_back_tx_drains_queue() {
         let mut node = sample_node(2);
         let now = Instant::ZERO;
-        let msg = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"ab",
-        };
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"ab");
         node.send(now, &msg).expect("a");
         node.send(now, &msg).expect("b");
         node.send(now, &msg).expect("c");
         let mut radio = TestRadio {
             sent: Vec::new(),
-            stop_after: 3,
+            stop_after: 4,
         };
         let clock = JumpClock { now: Cell::new(0) };
         let mut client = HangClient;
         let err = block_on(run(&mut node, &mut radio, &clock, &mut client));
         assert_eq!(err, Err(()));
-        assert_eq!(radio.sent.len(), 3);
+        assert_eq!(radio.sent.len(), 4);
     }
 
     #[test]
@@ -551,12 +541,7 @@ mod tests {
         let mut tx = sample_node(2);
         tx.send(
             Instant::ZERO,
-            &Outgoing {
-                dest: Destination::BROADCAST,
-                hop_limit: Hops::DEFAULT,
-                want_ack: false,
-                payload: b"hi",
-            },
+            &Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi"),
         )
         .expect("send");
         let wake = tx.next_wake().expect("wake");
@@ -576,12 +561,7 @@ mod tests {
         let mut node = sample_node(3);
         node.send(
             Instant::ZERO,
-            &Outgoing {
-                dest: Destination::BROADCAST,
-                hop_limit: Hops::DEFAULT,
-                want_ack: false,
-                payload: b"yy",
-            },
+            &Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"yy"),
         )
         .expect("queued");
         let mut radio = ReadyTimerAndRx {
@@ -616,7 +596,7 @@ mod tests {
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
-            if self.sent.get() > 0 {
+            if self.sent.get() > 1 {
                 return Err(());
             }
             struct Flag<'a>(&'a Cell<bool>);

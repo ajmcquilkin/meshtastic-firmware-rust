@@ -8,12 +8,15 @@ mod radio;
 mod rng;
 
 use mesh_data::HeardSlot;
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Outgoing, Rng, Signal};
+use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Rng, Signal};
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
-pub use mesh_data::{Data, PortNum};
-pub use mesh_node::{Instant, MAX_FRAME, MAX_PAYLOAD, SendError, Snr};
+pub use mesh_data::{Data, Owner, PortNum, RoutingError};
+pub use mesh_node::{
+    ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
+    Outgoing, SendError, Snr, TX_QUEUE,
+};
 pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use node_store::{STORE, SimStore};
 pub use radio::Link;
@@ -89,18 +92,44 @@ impl Sim {
         hop_limit: Hops,
         text: &[u8],
     ) -> Result<PacketId, SendError> {
+        self.send(i, now, &Outgoing::text(dest, hop_limit, text))
+    }
+
+    pub fn send(
+        &mut self,
+        i: usize,
+        now: Instant,
+        msg: &Outgoing<'_>,
+    ) -> Result<PacketId, SendError> {
         let node = self.nodes.get_mut(i).ok_or(SendError::Dest)?;
-        let id = node.send(
-            now,
-            &Outgoing {
-                dest,
-                hop_limit,
-                want_ack: false,
-                payload: text,
-            },
-        )?;
+        let id = node.send(now, msg)?;
         self.schedule_wake(i, now);
         Ok(id)
+    }
+
+    pub fn boot(&mut self, i: usize, now: Instant) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.boot(now);
+            self.schedule_wake(i, now);
+        }
+    }
+
+    pub fn set_owner(&mut self, i: usize, owner: Owner) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_owner(owner);
+        }
+    }
+
+    pub fn set_max_hop_limit(&mut self, i: usize, hops: Hops) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.set_max_hop_limit(hops);
+        }
+    }
+
+    pub fn note_airtime(&mut self, i: usize, now: Instant, len: usize) {
+        if let Some(node) = self.nodes.get_mut(i) {
+            node.note_airtime(now, len);
+        }
     }
 
     pub fn inject_rx(&mut self, i: usize, now: Instant, bytes: &[u8], snr: Snr) {

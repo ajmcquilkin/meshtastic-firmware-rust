@@ -33,7 +33,7 @@ use mesh_shell_shared::{MuxRadio, run};
 use panic_reset as _;
 use static_cell::StaticCell;
 
-use crate::client::{ChannelClient, TextOut};
+use crate::client::ChannelClient;
 use crate::clock::EmbassyClock;
 use crate::node_store::BoardStore;
 use crate::radio::UdpMeshRadio;
@@ -176,10 +176,7 @@ async fn main(spawner: Spawner) {
     let udp_radio = UdpMeshRadio::new(sock, self_num);
     let mut radio = MuxRadio::new(lora_radio, udp_radio);
     let clock = EmbassyClock;
-    let mut client = ChannelClient::new(mesh_wire::Hops::DEFAULT);
-    if let Some(msg) = TextOut::from_bytes(b"rak4631-up") {
-        let _ = client::SEND.try_send(msg);
-    }
+    let mut client = ChannelClient::new();
     logbuf::log(b"run");
     let _ = run(&mut node, &mut radio, &clock, &mut client).await;
     loop {
