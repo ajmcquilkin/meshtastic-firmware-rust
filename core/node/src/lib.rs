@@ -19,7 +19,7 @@ pub use mesh_data::{
     TelemetryConfig,
 };
 pub use mesh_modules::{
-    Battery, BatteryReading, Broadcast, BroadcastPolicy, BroadcastSkip, CoarseTime,
+    Battery, BatteryReading, Broadcast, BroadcastPolicy, BroadcastSkip, ClientTime, CoarseTime,
     DeviceTelemetry, MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS, NEIGHBOR_MAX_AGE_MS,
     NEIGHBORINFO_INTERVAL_MS, NEIGHBORINFO_POLITE_UTIL_PERCENT, NEIGHBORINFO_REPLY_THROTTLE_MS,
     NEIGHBORINFO_START_DELAY_MS, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS,

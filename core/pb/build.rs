@@ -484,7 +484,6 @@ fn main() {
                 ".meshtastic.AdminMessage.remove_by_nodenum",
                 ".meshtastic.AdminMessage.set_favorite_node",
                 ".meshtastic.AdminMessage.remove_favorite_node",
-                ".meshtastic.AdminMessage.set_time_only",
                 ".meshtastic.AdminMessage.get_ui_config_request",
                 ".meshtastic.AdminMessage.get_ui_config_response",
                 ".meshtastic.AdminMessage.store_ui_config",

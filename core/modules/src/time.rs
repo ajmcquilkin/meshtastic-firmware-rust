@@ -11,6 +11,11 @@ impl UnixMillis {
         Self(ms)
     }
 
+    /// Stock `AdminMessage.set_time_only` is proto `fixed32` Unix seconds.
+    pub fn from_secs(secs: u32) -> Self {
+        Self(u64::from(secs).saturating_mul(1_000))
+    }
+
     pub const fn as_millis(self) -> u64 {
         self.0
     }
@@ -77,6 +82,36 @@ pub struct NoopTime;
 impl TimeSource for NoopTime {
     fn now_unix(&self) -> Option<(UnixMillis, TimeQuality)> {
         None
+    }
+}
+
+/// Phone `AdminMessage.set_time_only`. Stock 2.7.26 `AdminModule.cpp:448`
+/// calls `perhapsSetRTC(RTCQualityNTP)`; we tag [`TimeQuality::ClientSet`]
+/// so [`require_precise`] refuses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientTime {
+    unix: Option<UnixMillis>,
+}
+
+impl ClientTime {
+    pub const MISSING: Self = Self { unix: None };
+
+    pub const fn from_unix(unix: UnixMillis) -> Self {
+        Self { unix: Some(unix) }
+    }
+
+    pub fn set(&mut self, unix: UnixMillis) {
+        *self = Self::from_unix(unix);
+    }
+
+    pub const fn get(self) -> Option<UnixMillis> {
+        self.unix
+    }
+}
+
+impl TimeSource for ClientTime {
+    fn now_unix(&self) -> Option<(UnixMillis, TimeQuality)> {
+        self.unix.map(|unix| (unix, TimeQuality::ClientSet))
     }
 }
 
@@ -175,6 +210,59 @@ mod tests {
         }
         assert_eq!(NoopTime.now_unix(), None);
         assert_eq!(NoopTime.require_precise(), Err(CoarseTime::Missing));
+    }
+
+    #[test]
+    fn client_time_is_coarse() {
+        struct Case {
+            name: &'static str,
+            time: ClientTime,
+            want: Option<(UnixMillis, TimeQuality)>,
+            want_precise: Result<(UnixMillis, TimeQuality), CoarseTime>,
+        }
+        let t = UnixMillis::from_secs(1_700_000_000);
+        let cases = [
+            Case {
+                name: "missing",
+                time: ClientTime::MISSING,
+                want: None,
+                want_precise: Err(CoarseTime::Missing),
+            },
+            Case {
+                name: "set",
+                time: ClientTime::from_unix(t),
+                want: Some((t, TimeQuality::ClientSet)),
+                want_precise: Err(CoarseTime::Quality(TimeQuality::ClientSet)),
+            },
+            Case {
+                name: "epoch",
+                time: ClientTime::from_unix(UnixMillis::EPOCH),
+                want: Some((UnixMillis::EPOCH, TimeQuality::ClientSet)),
+                want_precise: Err(CoarseTime::Quality(TimeQuality::ClientSet)),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                (
+                    case.time.now_unix(),
+                    case.time.require_precise(),
+                    case.time.get(),
+                ),
+                (
+                    case.want,
+                    case.want_precise,
+                    case.want.map(|(unix, _)| unix),
+                ),
+                "{}",
+                case.name
+            );
+        }
+        let mut time = ClientTime::MISSING;
+        time.set(t);
+        assert_eq!(time, ClientTime::from_unix(t));
+        assert_eq!(ClientTime::default(), ClientTime::MISSING);
+        assert_eq!(UnixMillis::from_secs(1), UnixMillis::from_millis(1_000));
+        assert_eq!(UnixMillis::from_secs(0), UnixMillis::EPOCH);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use embassy_executor::Spawner;
 use mesh_data::DeviceConfig;
+use mesh_node::ClientTime;
 use mesh_shell_shared::control::{ControlError, Device};
 
 use crate::client;
@@ -62,6 +63,15 @@ impl Device for BoardDevice {
 
     fn ipv4(&self) -> Option<[u8; 4]> {
         self.ipv4
+    }
+
+    fn client_time(&self) -> ClientTime {
+        persist::client_time()
+    }
+
+    fn set_client_time(&mut self, time: ClientTime) -> Result<(), ControlError> {
+        persist::apply_client_time(time);
+        Ok(())
     }
 }
 
