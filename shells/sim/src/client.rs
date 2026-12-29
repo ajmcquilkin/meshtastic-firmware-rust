@@ -11,6 +11,7 @@ pub struct LoggedDelivery {
     pub node: NodeNum,
     pub header: Header,
     pub plaintext: Vec<u8>,
+    pub portnum: Option<PortNum>,
 }
 
 #[derive(Clone, Debug)]
@@ -19,6 +20,7 @@ pub struct LoggedTx {
     pub sender: NodeNum,
     pub header: Header,
     pub airtime_ms: u32,
+    pub portnum: Option<PortNum>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

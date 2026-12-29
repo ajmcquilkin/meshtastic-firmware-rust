@@ -70,6 +70,7 @@ fn inject_at_far(sim: &mut Sim, from: NodeNum, id: PacketId) {
         node,
         header,
         plaintext: Vec::new(),
+        portnum: None,
     });
 }
 

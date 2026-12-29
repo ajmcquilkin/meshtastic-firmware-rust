@@ -242,7 +242,7 @@ fn same_scenario_runtime_seed_is_bit_identical() {
         RunPin {
             name: "kitchen_s7",
             runtime_seed: 7,
-            digest: EventLogHash::from_u64(0x944f_f512_4bd4_e899),
+            digest: EventLogHash::from_u64(0x83ff_4c68_4cee_4d1d),
         },
         RunPin {
             name: "legacy_n8_deadbeef",
