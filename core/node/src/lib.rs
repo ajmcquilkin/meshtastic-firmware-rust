@@ -16,9 +16,10 @@ use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
 pub use mesh_modules::{
-    Broadcast, BroadcastPolicy, BroadcastSkip, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS,
-    NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, NodeTable, PRIMARY_CHANNEL,
-    PeriodicGates, UnicastGates, util_ok,
+    Broadcast, BroadcastPolicy, BroadcastSkip, MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS,
+    NEIGHBOR_MAX_AGE_MS, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK,
+    NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor, NeighborEntry, NeighborHear, Neighbors, NodeTable,
+    PRIMARY_CHANNEL, PeriodicGates, UnicastGates, util_ok,
 };
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
@@ -173,6 +174,7 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     pending: [Option<Pending>; PENDING_ACKS],
     max_hop_limit: Hops,
     nodeinfo: NodeInfo,
+    neighbors: Neighbors,
     cad: CadTx,
 }
 
@@ -196,6 +198,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             pending: [None; PENDING_ACKS],
             max_hop_limit: Hops::DEFAULT,
             nodeinfo: NodeInfo::new(num),
+            neighbors: Neighbors::new(),
             cad: CadTx::new(),
         }
     }
@@ -230,6 +233,10 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
 
     pub fn owner(&self) -> Owner {
         self.nodeinfo.owner()
+    }
+
+    pub fn neighbors(&self) -> &Neighbors {
+        &self.neighbors
     }
 
     pub fn note_airtime(&mut self, now: Instant, len: usize) {
@@ -417,6 +424,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
+        self.neighbors.expire(now);
         self.router.arm_echo_retries(now, &mut self.rng);
         if let Some(tx) = self
             .nodeinfo
@@ -487,6 +495,23 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         let id = self.send_inner(now, &msg, false)?;
         self.nodeinfo.mark(now, tx.dest.is_broadcast());
         Ok(id)
+    }
+
+    fn note_neighbor(&mut self, now: Instant, header: Header, snr: Snr, has_bitfield: bool) {
+        self.neighbors.expire(now);
+        let _ = self.neighbors.hear(
+            now,
+            NeighborHear {
+                from: header.from,
+                us: self.num,
+                hop_start: header.hop_start,
+                hop_limit: header.hop_limit,
+                relay_node: header.relay_node,
+                via_mqtt: header.via_mqtt,
+                has_bitfield,
+                snr,
+            },
+        );
     }
 
     fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
@@ -613,6 +638,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                 self.scratch.fill_from_slice(frame.payload()).ok()?;
                 self.router
                     .hear_opaque(now, &frame, signal.snr, &mut self.rng);
+                self.note_neighbor(now, header, signal.snr, false);
                 Some(Effect::Received(ClassifiedRx {
                     addressing: Addressing::Opaque,
                     meta: RxMeta {
@@ -686,6 +712,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                     }
                     let _ = self.scratch.fill_from_slice(saved.get(..n).unwrap_or(&[]));
                 }
+                self.note_neighbor(now, header, signal.snr, has_bitfield);
                 Some(Effect::Received(ClassifiedRx {
                     addressing,
                     meta: RxMeta {
@@ -1998,6 +2025,190 @@ mod tests {
         let data = Data::decode(payload).expect("data");
         assert_eq!(data.portnum, PortNum::TRACEROUTE_APP);
         RouteDiscovery::decode(data.payload).expect("rd")
+    }
+
+    fn neighbor_frame(
+        from: u32,
+        id: u32,
+        hop_start: u8,
+        hop_limit: u8,
+        relay: Option<u32>,
+        bitfield: Option<u32>,
+    ) -> Frame {
+        let from_num = NodeNum::new(from).expect("from");
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: from_num,
+            id: PacketId::new(id),
+            hop_limit: Hops::new(hop_limit).expect("lim"),
+            hop_start: Hops::new(hop_start).expect("start"),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: relay
+                .and_then(NodeNum::new)
+                .map(|num| num.relay_byte())
+                .or(Some(from_num.relay_byte())),
+        };
+        let data = Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"hi",
+            bitfield,
+            ..Data::default()
+        };
+        let mut buf = [0u8; 64];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    #[test]
+    fn on_received_feeds_direct_neighbor_table() {
+        struct Case {
+            name: &'static str,
+            prior: Option<(u32, i8)>,
+            from: u32,
+            hop_start: u8,
+            hop_limit: u8,
+            relay: Option<u32>,
+            bitfield: Option<u32>,
+            opaque: bool,
+            snr: i8,
+            at: u64,
+            want: Option<NeighborEntry>,
+            want_prior: Option<NeighborEntry>,
+        }
+        let cases = [
+            Case {
+                name: "direct_records_from",
+                prior: None,
+                from: 9,
+                hop_start: 3,
+                hop_limit: 3,
+                relay: None,
+                bitfield: Some(0),
+                opaque: false,
+                snr: 8,
+                at: 10,
+                want: Some(NeighborEntry {
+                    num: NodeNum::new(9).expect("n"),
+                    last_heard: Instant::from_millis(10),
+                    snr: Snr::from_quarter_db(8),
+                }),
+                want_prior: None,
+            },
+            Case {
+                name: "multi_hop_skips_originator",
+                prior: None,
+                from: 9,
+                hop_start: 3,
+                hop_limit: 2,
+                relay: Some(11),
+                bitfield: Some(0),
+                opaque: false,
+                snr: 8,
+                at: 10,
+                want: None,
+                want_prior: None,
+            },
+            Case {
+                name: "relay_node_updates_existing",
+                prior: Some((11, 4)),
+                from: 9,
+                hop_start: 3,
+                hop_limit: 2,
+                relay: Some(11),
+                bitfield: Some(0),
+                opaque: false,
+                snr: 12,
+                at: 20,
+                want: None,
+                want_prior: Some(NeighborEntry {
+                    num: NodeNum::new(11).expect("n"),
+                    last_heard: Instant::from_millis(20),
+                    snr: Snr::from_quarter_db(12),
+                }),
+            },
+            Case {
+                name: "opaque_direct_records_from",
+                prior: None,
+                from: 9,
+                hop_start: 3,
+                hop_limit: 3,
+                relay: None,
+                bitfield: Some(0),
+                opaque: true,
+                snr: 8,
+                at: 10,
+                want: Some(NeighborEntry {
+                    num: NodeNum::new(9).expect("n"),
+                    last_heard: Instant::from_millis(10),
+                    snr: Snr::from_quarter_db(8),
+                }),
+                want_prior: None,
+            },
+        ];
+        for case in cases {
+            let mut node = node();
+            if let Some((from, snr)) = case.prior {
+                let frame = neighbor_frame(from, 1, 3, 3, None, Some(0));
+                let _ = node.step(
+                    Instant::from_millis(1),
+                    Event::Received {
+                        bytes: frame.as_bytes(),
+                        signal: Signal {
+                            snr: Snr::from_quarter_db(snr),
+                            rssi_dbm: 0,
+                        },
+                    },
+                );
+            }
+            let frame = if case.opaque {
+                let from_num = NodeNum::new(case.from).expect("from");
+                let header = Header {
+                    to: Destination::BROADCAST,
+                    from: from_num,
+                    id: PacketId::new(2),
+                    hop_limit: Hops::new(case.hop_limit).expect("lim"),
+                    hop_start: Hops::new(case.hop_start).expect("start"),
+                    want_ack: false,
+                    via_mqtt: false,
+                    channel: ChannelHash::new(8),
+                    next_hop: None,
+                    relay_node: Some(from_num.relay_byte()),
+                };
+                Frame::new(&header, b"\xffnot-data").expect("opaque")
+            } else {
+                neighbor_frame(
+                    case.from,
+                    2,
+                    case.hop_start,
+                    case.hop_limit,
+                    case.relay,
+                    case.bitfield,
+                )
+            };
+            let _ = node.step(
+                Instant::from_millis(case.at),
+                Event::Received {
+                    bytes: frame.as_bytes(),
+                    signal: Signal {
+                        snr: Snr::from_quarter_db(case.snr),
+                        rssi_dbm: 0,
+                    },
+                },
+            );
+            let from = NodeNum::new(case.from).expect("from");
+            assert_eq!(node.neighbors().get(from), case.want, "from {}", case.name);
+            if let Some((prior, _)) = case.prior {
+                assert_eq!(
+                    node.neighbors().get(NodeNum::new(prior).expect("p")),
+                    case.want_prior,
+                    "prior {}",
+                    case.name
+                );
+            }
+        }
     }
 
     #[test]
