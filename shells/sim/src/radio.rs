@@ -76,6 +76,14 @@ impl Medium {
         self.neighbors(a).iter().any(|l| l.peer == b)
     }
 
+    pub fn prune(&mut self, now: Instant) {
+        self.air.retain(|air| air.end > now);
+    }
+
+    pub fn air_len(&self) -> usize {
+        self.air.len()
+    }
+
     pub fn cad_busy(&self, node: usize, now: Instant) -> bool {
         self.air.iter().any(|air| {
             air.sender != node
@@ -86,6 +94,7 @@ impl Medium {
     }
 
     pub fn begin_tx(&mut self, sender: usize, start: Instant, end: Instant) {
+        self.prune(start);
         self.air.push(Air { sender, start, end });
     }
 

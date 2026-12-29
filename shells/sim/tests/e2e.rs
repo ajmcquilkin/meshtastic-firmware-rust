@@ -117,21 +117,22 @@ fn hop_limit_zero_does_not_relay() {
     let ic = sim.add_node(c, 33, &[1]).expect("c");
     sim.link(ia, ib, Snr::from_db(0), 0, 0);
     sim.link(ib, ic, Snr::from_db(0), 0, 0);
-    sim.send_text(
-        ia,
-        Instant::ZERO,
-        Destination::BROADCAST,
-        Hops::ZERO,
-        b"local",
-    )
-    .expect("send");
+    let id = sim
+        .send_text(
+            ia,
+            Instant::ZERO,
+            Destination::BROADCAST,
+            Hops::ZERO,
+            b"local",
+        )
+        .expect("send");
     sim.run_until(Instant::from_millis(5_000));
     assert_eq!(text_for(&sim, b).count(), 1);
     assert_eq!(text_for(&sim, c).count(), 0);
     assert_eq!(
         sim.txs
             .iter()
-            .filter(|t| t.sender == b && t.header.from == a)
+            .filter(|t| t.sender == b && t.header.id == Some(id))
             .count(),
         0
     );
