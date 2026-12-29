@@ -5,6 +5,7 @@ mod battery;
 mod client;
 mod clock;
 mod digest;
+mod invariants;
 mod metrics;
 mod node_store;
 mod radio;
@@ -24,13 +25,14 @@ use mesh_router::Modem;
 pub use battery::SimBattery;
 pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
 pub use digest::EventLogHash;
+pub use invariants::{TickInvariant, Violation, ViolationDetail, run_with_invariants};
 pub use mesh_data::{
     Data, LocSource, NeighborInfoConfig, Owner, PortNum, RouteDiscovery, RoutingError,
     SavedPosition, TelemetryConfig,
 };
 pub use mesh_node::{
-    ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_PAYLOAD, NODEINFO_INTERVAL_MS,
-    Neighbors, Outgoing, SendError, Snr, TX_QUEUE,
+    ACK_RETRIES, AIRTIME_LIMIT_PERCENT, Instant, MAX_FRAME, MAX_NEIGHBORS, MAX_PAYLOAD,
+    NODEINFO_INTERVAL_MS, Neighbors, Outgoing, SendError, Snr, TX_QUEUE, max_age_ms,
 };
 pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{
@@ -68,6 +70,7 @@ use digest::{
     KIND_TX_DONE, KIND_WAKE_IDLE, KIND_WAKE_OFFLINE, KIND_WAKE_RESCHEDULE, KIND_WAKE_TICK,
     LogEvent,
 };
+use invariants::merge_unique;
 use radio::Medium;
 
 pub use clock::Churn;
@@ -110,6 +113,9 @@ pub struct Sim {
     event_cap: u64,
     truncated: bool,
     log: EventLog,
+    rf_last: Vec<Vec<Option<Instant>>>,
+    ever_link: Vec<Vec<bool>>,
+    last_expired: Vec<Option<Instant>>,
 }
 
 impl Sim {
@@ -127,6 +133,9 @@ impl Sim {
             event_cap: EVENT_CAP,
             truncated: false,
             log: EventLog::new(),
+            rf_last: Vec::new(),
+            ever_link: Vec::new(),
+            last_expired: Vec::new(),
         }
     }
 
@@ -176,11 +185,14 @@ impl Sim {
         self.nodes.push(node);
         self.online.push(true);
         self.radio.add_node();
+        self.grow_ground_truth();
         Ok(idx)
     }
 
     pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
         self.radio.link(a, b, snr, loss_percent, delay_ms);
+        self.mark_ever_link(a, b);
+        self.mark_ever_link(b, a);
     }
 
     pub fn link_directed(
@@ -191,8 +203,7 @@ impl Sim {
         loss_percent: u8,
         delay_ms: u64,
     ) {
-        self.radio
-            .link_directed(src, dst, snr, loss_percent, delay_ms);
+        self.connect_directed(src, dst, snr, loss_percent, delay_ms);
     }
 
     pub fn unlink(&mut self, a: usize, b: usize) {
@@ -384,6 +395,15 @@ impl Sim {
     }
 
     pub fn run_until(&mut self, until: Instant) {
+        let _ = self.run_until_inner(until, false);
+    }
+
+    pub fn run_until_with_invariants(&mut self, until: Instant) -> Vec<Violation> {
+        self.run_until_inner(until, true)
+    }
+
+    fn run_until_inner(&mut self, until: Instant, check: bool) -> Vec<Violation> {
+        let mut found = Vec::new();
         while let Some(ev) = self.clock.pop() {
             if ev.at > until {
                 self.clock.push(ev.at, ev.kind);
@@ -439,10 +459,16 @@ impl Sim {
                     self.spread(sender, ev.at, ev.seq, &bytes);
                     self.radio.prune(ev.at);
                 }
-                Kind::Rx { node, bytes, snr } => {
+                Kind::Rx {
+                    node,
+                    from,
+                    bytes,
+                    snr,
+                } => {
                     if !self.is_online(node) {
                         self.log_rx_offline(ev.at, ev.seq, node, &bytes);
                     } else {
+                        self.note_rf_rx(node, from, ev.at);
                         self.log_rx(ev.at, ev.seq, node, &bytes, snr);
                         self.apply(
                             node,
@@ -457,8 +483,15 @@ impl Sim {
                 }
                 Kind::Churn(churn) => self.apply_churn(ev.at, ev.seq, churn),
             }
+            if check {
+                merge_unique(&mut found, self.check_invariants_inner(ev.at, false));
+            }
         }
         self.radio.prune(until);
+        if check {
+            merge_unique(&mut found, self.check_invariants(until));
+        }
+        found
     }
 
     pub fn air_records(&self) -> usize {
@@ -536,6 +569,7 @@ impl Sim {
                     self.log_rx_offline(at, seq, offer.peer, bytes);
                     continue;
                 }
+                self.note_rf_rx(offer.peer, sender, at);
                 self.log_rx(at, seq, offer.peer, bytes, offer.snr);
                 self.apply(
                     offer.peer,
@@ -551,6 +585,7 @@ impl Sim {
                     at,
                     Kind::Rx {
                         node: offer.peer,
+                        from: sender,
                         bytes: bytes.to_vec(),
                         snr: offer.snr,
                     },
@@ -588,8 +623,7 @@ impl Sim {
                     extra: u32::try_from(delay_ms).unwrap_or(u32::MAX),
                     ..LogEvent::new(at, seq, src, KIND_CHURN_LINK_DIRECTED)
                 });
-                self.radio
-                    .link_directed(src, dst, snr, loss_percent, delay_ms);
+                self.connect_directed(src, dst, snr, loss_percent, delay_ms);
             }
             Churn::UnlinkDirected { src, dst } => {
                 self.log.event(LogEvent {
@@ -611,7 +645,7 @@ impl Sim {
                     extra: u32::try_from(delay_ms).unwrap_or(u32::MAX),
                     ..LogEvent::new(at, seq, a, KIND_CHURN_LINK)
                 });
-                self.radio.link(a, b, snr, loss_percent, delay_ms);
+                self.link(a, b, snr, loss_percent, delay_ms);
             }
             Churn::Unlink { a, b } => {
                 self.log.event(LogEvent {
@@ -643,6 +677,11 @@ impl Sim {
         }
         if !self.is_online(i) && !matches!(event, Event::TxReport(_)) {
             return;
+        }
+        if matches!(event, Event::Tick | Event::Received { .. })
+            && let Some(slot) = self.last_expired.get_mut(i)
+        {
+            *slot = Some(now);
         }
         let cad_busy = self.radio.cad_busy(i, now);
         let (pending, heard) = {
@@ -779,6 +818,44 @@ impl Sim {
             ..LogEvent::new(at, seq, node, KIND_RX_OFFLINE)
         });
         self.log.payload(bytes);
+    }
+
+    fn grow_ground_truth(&mut self) {
+        let n = self.nodes.len();
+        for row in &mut self.rf_last {
+            row.push(None);
+        }
+        self.rf_last.push(vec![None; n]);
+        for row in &mut self.ever_link {
+            row.push(false);
+        }
+        self.ever_link.push(vec![false; n]);
+        self.last_expired.push(None);
+    }
+
+    fn connect_directed(
+        &mut self,
+        src: usize,
+        dst: usize,
+        snr: Snr,
+        loss_percent: u8,
+        delay_ms: u64,
+    ) {
+        self.radio
+            .link_directed(src, dst, snr, loss_percent, delay_ms);
+        self.mark_ever_link(src, dst);
+    }
+
+    fn mark_ever_link(&mut self, src: usize, dst: usize) {
+        if let Some(flag) = self.ever_link.get_mut(src).and_then(|row| row.get_mut(dst)) {
+            *flag = true;
+        }
+    }
+
+    fn note_rf_rx(&mut self, rx: usize, tx: usize, at: Instant) {
+        if let Some(slot) = self.rf_last.get_mut(rx).and_then(|row| row.get_mut(tx)) {
+            *slot = Some(at);
+        }
     }
 
     fn schedule_wake(&mut self, i: usize, now: Instant) {

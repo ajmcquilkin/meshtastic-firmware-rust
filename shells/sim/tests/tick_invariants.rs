@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use mesh_sim::{
+    Churn, Instant, LoadSchedule, MAX_NEIGHBORS, NodeModules, Scenario, ScenarioLink, ScenarioNode,
+    Sim, Snr, TickInvariant, Violation, max_age_ms, run_with_invariants,
+};
+
+fn armed() -> NodeModules {
+    NodeModules {
+        hop_limit: Some(3),
+        tx_enabled: true,
+        neighbor_info_interval_secs: Some(5),
+        position_interval_secs: Some(10),
+        telemetry_interval_secs: Some(30),
+        nodeinfo_interval_secs: Some(15),
+    }
+}
+
+fn ni_only() -> NodeModules {
+    NodeModules {
+        hop_limit: Some(3),
+        tx_enabled: true,
+        neighbor_info_interval_secs: Some(5),
+        position_interval_secs: None,
+        telemetry_interval_secs: None,
+        nodeinfo_interval_secs: Some(5),
+    }
+}
+
+fn node(id: u32, modules: NodeModules) -> ScenarioNode {
+    ScenarioNode {
+        id,
+        position: None,
+        modules,
+    }
+}
+
+fn link(src: usize, dst: usize) -> ScenarioLink {
+    ScenarioLink {
+        src,
+        dst,
+        snr_db: 8,
+        rssi: 0,
+        loss_percent: 0,
+        delay_ms: 0,
+    }
+}
+
+fn bidir(a: usize, b: usize) -> [ScenarioLink; 2] {
+    [link(a, b), link(b, a)]
+}
+
+fn line(n: usize, modules: NodeModules, duration_ms: u64) -> Scenario {
+    let nodes = (0..n)
+        .map(|i| {
+            node(
+                u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                modules,
+            )
+        })
+        .collect();
+    let mut links = Vec::new();
+    for i in 0..n.saturating_sub(1) {
+        links.extend(bidir(i, i.saturating_add(1)));
+    }
+    Scenario {
+        nodes,
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms,
+            events: Vec::new(),
+        },
+    }
+}
+
+fn complete(n: usize, modules: NodeModules, duration_ms: u64) -> Scenario {
+    let nodes = (0..n)
+        .map(|i| {
+            node(
+                u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                modules,
+            )
+        })
+        .collect();
+    let mut links = Vec::new();
+    for src in 0..n {
+        for dst in 0..n {
+            if src != dst {
+                links.push(link(src, dst));
+            }
+        }
+    }
+    Scenario {
+        nodes,
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms,
+            events: Vec::new(),
+        },
+    }
+}
+
+fn star(n: usize, modules: NodeModules, duration_ms: u64) -> Scenario {
+    let nodes = (0..n)
+        .map(|i| {
+            node(
+                u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                modules,
+            )
+        })
+        .collect();
+    let mut links = Vec::new();
+    for leaf in 1..n {
+        links.extend(bidir(0, leaf));
+    }
+    Scenario {
+        nodes,
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms,
+            events: Vec::new(),
+        },
+    }
+}
+
+fn neighbor_nums(sim: &Sim) -> Vec<Vec<u32>> {
+    (0..sim.node_count())
+        .map(|i| {
+            let mut nums: Vec<u32> = sim
+                .neighbor_table(i)
+                .map(|table| table.entries().map(|e| e.num.get()).collect())
+                .unwrap_or_default();
+            nums.sort_unstable();
+            nums
+        })
+        .collect()
+}
+
+fn line_neighbors(n: usize) -> Vec<Vec<u32>> {
+    (0..n)
+        .map(|i| {
+            let id = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+            match i {
+                0 => vec![2],
+                last if last + 1 == n => vec![id.saturating_sub(1)],
+                _ => vec![id.saturating_sub(1), id.saturating_add(1)],
+            }
+        })
+        .collect()
+}
+
+fn no_self(neighbors: &[Vec<u32>]) -> bool {
+    neighbors.iter().enumerate().all(|(i, nums)| {
+        let us = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+        !nums.contains(&us)
+    })
+}
+
+fn within_cap(neighbors: &[Vec<u32>]) -> bool {
+    neighbors.iter().all(|nums| nums.len() <= MAX_NEIGHBORS)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunSnap {
+    violations: Vec<Violation>,
+    neighbors: Vec<Vec<u32>>,
+    truncated: bool,
+}
+
+fn snap(sim: &Sim, violations: Vec<Violation>) -> RunSnap {
+    RunSnap {
+        violations,
+        neighbors: neighbor_nums(sim),
+        truncated: sim.truncated(),
+    }
+}
+
+#[test]
+fn compressed_line_and_directed_hold() {
+    struct Case {
+        name: &'static str,
+        scenario: Scenario,
+        seed: u32,
+        neighbors: Vec<Vec<u32>>,
+    }
+    let cases = [
+        Case {
+            name: "line8_s1",
+            scenario: line(8, armed(), 60_000),
+            seed: 1,
+            neighbors: line_neighbors(8),
+        },
+        Case {
+            name: "line8_s7",
+            scenario: line(8, armed(), 60_000),
+            seed: 7,
+            neighbors: line_neighbors(8),
+        },
+        Case {
+            name: "directed_a_to_b",
+            scenario: Scenario {
+                nodes: vec![node(1, armed()), node(2, armed())],
+                links: vec![link(0, 1)],
+                churn: Vec::new(),
+                load: LoadSchedule {
+                    duration_ms: 60_000,
+                    events: Vec::new(),
+                },
+            },
+            seed: 1,
+            neighbors: vec![vec![], vec![1]],
+        },
+    ];
+    let got: Vec<(&str, RunSnap)> = cases
+        .iter()
+        .map(|case| {
+            let (sim, violations) = run_with_invariants(&case.scenario, case.seed).unwrap();
+            (case.name, snap(&sim, violations))
+        })
+        .collect();
+    let want: Vec<(&str, RunSnap)> = cases
+        .iter()
+        .map(|case| {
+            (
+                case.name,
+                RunSnap {
+                    violations: Vec::new(),
+                    neighbors: case.neighbors.clone(),
+                    truncated: false,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn cluster8_respects_cap_self_and_rf() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ClusterSnap {
+        violations: Vec<Violation>,
+        no_self: bool,
+        within_cap: bool,
+        only_peers: bool,
+        truncated: bool,
+    }
+    let seeds = [1u32, 7, 99];
+    let got: Vec<(u32, ClusterSnap)> = seeds
+        .iter()
+        .map(|seed| {
+            let (sim, violations) =
+                run_with_invariants(&complete(8, armed(), 60_000), *seed).expect("run");
+            let neighbors = neighbor_nums(&sim);
+            let only_peers = neighbors.iter().enumerate().all(|(i, nums)| {
+                let us = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+                nums.iter().all(|id| *id != us && (1..=8).contains(id))
+            });
+            (
+                *seed,
+                ClusterSnap {
+                    violations,
+                    no_self: no_self(&neighbors),
+                    within_cap: within_cap(&neighbors),
+                    only_peers,
+                    truncated: sim.truncated(),
+                },
+            )
+        })
+        .collect();
+    let want: Vec<(u32, ClusterSnap)> = seeds
+        .iter()
+        .map(|seed| {
+            (
+                *seed,
+                ClusterSnap {
+                    violations: Vec::new(),
+                    no_self: true,
+                    within_cap: true,
+                    only_peers: true,
+                    truncated: false,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn star12_respects_table_cap_without_self() {
+    let (sim, violations) = run_with_invariants(&star(12, armed(), 60_000), 1).expect("run");
+    let neighbors = neighbor_nums(&sim);
+    let hub = neighbors.first().cloned().unwrap_or_default();
+    let leaves: Vec<Vec<u32>> = neighbors.iter().skip(1).cloned().collect();
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct StarSnap {
+        violations: Vec<Violation>,
+        hub_len_ok: bool,
+        hub_in_range: bool,
+        hub_has_self: bool,
+        leaves: Vec<Vec<u32>>,
+        max_len: usize,
+        truncated: bool,
+    }
+    let got = StarSnap {
+        violations,
+        hub_len_ok: hub.len() <= MAX_NEIGHBORS,
+        hub_in_range: hub.iter().all(|id| (2..=12).contains(id)),
+        hub_has_self: hub.contains(&1),
+        leaves,
+        max_len: neighbors.iter().map(Vec::len).max().unwrap_or(0),
+        truncated: sim.truncated(),
+    };
+    let want = StarSnap {
+        violations: Vec::new(),
+        hub_len_ok: true,
+        hub_in_range: true,
+        hub_has_self: false,
+        leaves: vec![vec![1]; 11],
+        max_len: got.max_len,
+        truncated: false,
+    };
+    assert_eq!(got, want);
+    assert!(got.max_len <= MAX_NEIGHBORS);
+}
+
+fn intervals(sim: &Sim) -> Vec<Vec<u32>> {
+    (0..sim.node_count())
+        .map(|i| {
+            sim.neighbor_table(i)
+                .map(|table| table.entries().map(|e| e.interval_secs).collect())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn arm_pair() -> Sim {
+    Sim::from_scenario(
+        &Scenario {
+            nodes: vec![node(1, ni_only()), node(2, ni_only())],
+            links: vec![link(0, 1), link(1, 0)],
+            churn: Vec::new(),
+            load: LoadSchedule::default(),
+        },
+        1,
+    )
+}
+
+fn wait_ni_intervals(sim: &mut Sim) -> Instant {
+    let mut at = Instant::from_millis(35_000);
+    loop {
+        let _ = sim.run_until_with_invariants(at);
+        let ready = intervals(sim)
+            .iter()
+            .all(|row| !row.is_empty() && row.iter().all(|secs| *secs == 5));
+        if ready || at.as_millis() >= 120_000 {
+            return at;
+        }
+        at = at.saturating_add_millis(5_000);
+    }
+}
+
+#[test]
+fn expire_after_unlink_and_offline() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ExpireSnap {
+        name: &'static str,
+        armed: bool,
+        violations: Vec<Violation>,
+        neighbors: Vec<Vec<u32>>,
+        truncated: bool,
+    }
+    let got: Vec<ExpireSnap> = ["unlink", "offline"]
+        .iter()
+        .map(|name| {
+            let mut sim = arm_pair();
+            let armed_at = wait_ni_intervals(&mut sim);
+            let armed = intervals(&sim)
+                .iter()
+                .all(|row| !row.is_empty() && row.iter().all(|secs| *secs == 5));
+            match *name {
+                "unlink" => {
+                    sim.unlink(0, 1);
+                }
+                _ => sim.schedule(armed_at, Churn::Offline(1)),
+            }
+            let bound = max_age_ms(5).saturating_add(5_000);
+            let until = armed_at.saturating_add_millis(bound);
+            let violations = sim.run_until_with_invariants(until);
+            ExpireSnap {
+                name,
+                armed,
+                violations,
+                neighbors: neighbor_nums(&sim),
+                truncated: sim.truncated(),
+            }
+        })
+        .collect();
+    let want = vec![
+        ExpireSnap {
+            name: "unlink",
+            armed: true,
+            violations: Vec::new(),
+            neighbors: vec![vec![], vec![]],
+            truncated: false,
+        },
+        ExpireSnap {
+            name: "offline",
+            armed: true,
+            violations: Vec::new(),
+            neighbors: vec![vec![], vec![1]],
+            truncated: false,
+        },
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn junk_inject_rx_is_not_a_ghost() {
+    let mut sim = Sim::from_scenario(
+        &Scenario {
+            nodes: vec![node(1, ni_only()), node(2, ni_only())],
+            links: Vec::new(),
+            churn: Vec::new(),
+            load: LoadSchedule::default(),
+        },
+        1,
+    );
+    sim.inject_rx(0, Instant::from_millis(1), &[], Snr::from_db(8));
+    let got = sim.check_invariants(Instant::from_millis(1));
+    assert_eq!(got, Vec::<Violation>::new());
+}
+
+#[test]
+fn no_panic_checked_runner() {
+    let seeds = [1u32, 7, 99];
+    let scenarios = [
+        ("line8", line(8, armed(), 60_000)),
+        ("cluster8", complete(8, armed(), 60_000)),
+        ("star12", star(12, armed(), 60_000)),
+    ];
+    let mut got = Vec::new();
+    for (name, sc) in &scenarios {
+        for seed in seeds {
+            let (_sim, violations) = run_with_invariants(sc, seed).expect(name);
+            let protocol = violations
+                .iter()
+                .all(|v| v.invariant == TickInvariant::Truncated);
+            got.push((*name, seed, protocol));
+        }
+    }
+    let want: Vec<(&str, u32, bool)> = scenarios
+        .iter()
+        .flat_map(|(name, _)| seeds.iter().map(|seed| (*name, *seed, true)))
+        .collect();
+    assert_eq!(got, want);
+}
