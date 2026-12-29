@@ -64,10 +64,15 @@ def list_thumb_packages() -> list[str]:
 
 
 def rust_files(*roots: Path) -> list[Path]:
+    prefixes = tuple(
+        root.resolve().relative_to(ROOT).as_posix().rstrip("/") + "/"
+        for root in roots
+        if root.is_dir()
+    )
     files: list[Path] = []
-    for root in roots:
-        if root.is_dir():
-            files.extend(sorted(root.rglob("*.rs")))
+    for rel in git_ls_files("*.rs"):
+        if rel.startswith(prefixes):
+            files.append(ROOT / rel)
     return files
 
 
