@@ -2,6 +2,86 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+PROTO_SUBMODULE="third_party/meshtastic-protobufs"
+PROTO_SENTINEL="$PROTO_SUBMODULE/meshtastic/mesh.proto"
+
+ensure_protobuf_submodule() {
+  if [[ -f "$PROTO_SENTINEL" ]]; then
+    return 0
+  fi
+  echo "verify.sh: $PROTO_SENTINEL missing; initializing git submodule" >&2
+  if ! git submodule update --init -- "$PROTO_SUBMODULE"; then
+    echo "verify.sh: git submodule update --init failed for $PROTO_SUBMODULE" >&2
+    echo "verify.sh: clone with --recurse-submodules, or run: git submodule update --init -- $PROTO_SUBMODULE" >&2
+    exit 1
+  fi
+  if [[ ! -f "$PROTO_SENTINEL" ]]; then
+    echo "verify.sh: $PROTO_SENTINEL still missing after git submodule update --init" >&2
+    echo "verify.sh: clone with --recurse-submodules, or run: git submodule update --init -- $PROTO_SUBMODULE" >&2
+    exit 1
+  fi
+}
+
+ensure_protoc() {
+  if command -v protoc >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "verify.sh: protoc not found on PATH (needed by mesh-pb build.rs)" >&2
+  echo "verify.sh: install the protobuf compiler, then re-run" >&2
+  echo "verify.sh: Debian/Ubuntu: sudo apt-get install -y protobuf-compiler" >&2
+  echo "verify.sh: macOS: brew install protobuf" >&2
+  return 1
+}
+
+preflight() {
+  ensure_protobuf_submodule
+  ensure_protoc
+}
+
+selftest() {
+  ensure_protobuf_submodule
+  local err rc
+  set +e
+  err="$(
+    command() {
+      if [[ "${1:-}" == -v && "${2:-}" == protoc ]]; then
+        return 1
+      fi
+      builtin command "$@"
+    }
+    ensure_protoc 2>&1
+  )"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    echo "verify.sh --selftest: missing protoc should fail" >&2
+    echo "$err" >&2
+    exit 1
+  fi
+  if [[ "$err" != *"protoc not found"* || "$err" != *"protobuf-compiler"* ]]; then
+    echo "verify.sh --selftest: missing-protoc stderr is not actionable:" >&2
+    echo "$err" >&2
+    exit 1
+  fi
+  if command -v protoc >/dev/null 2>&1; then
+    preflight
+  fi
+}
+
+case "${1:-}" in
+  --preflight)
+    preflight
+    exit 0
+    ;;
+  --selftest)
+    selftest
+    exit 0
+    ;;
+esac
+
+preflight
+selftest
+
 # check: lints-inheritance: Every workspace crate declares `[lints]`
 export CARGO_BUILD_WARNINGS=deny
 
