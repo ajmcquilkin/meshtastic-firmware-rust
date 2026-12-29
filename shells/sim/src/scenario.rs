@@ -205,6 +205,10 @@ impl Scenario {
         serde_json::to_string(self)
     }
 
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
     pub fn from_graph(graph: &GeomGraph) -> Self {
         let nodes = graph
             .pos

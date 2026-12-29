@@ -1,0 +1,57 @@
+{
+  "runtime_seed": 7,
+  "digest": "0xab67cc3e2a89bf4d",
+  "scenario": {
+    "nodes": [
+      {
+        "id": 1,
+        "position": {
+          "x": 0,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      },
+      {
+        "id": 2,
+        "position": {
+          "x": 10,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      }
+    ],
+    "links": [
+      {
+        "src": 0,
+        "dst": 1,
+        "snr_db": 8,
+        "loss_percent": 10,
+        "delay_ms": 25
+      }
+    ],
+    "load": {
+      "duration_ms": 20000,
+      "events": [
+        {
+          "at_ms": 0,
+          "from": 0,
+          "payload": "flood"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "runtime_seed": 1,
+  "digest": "0x3aed4a71162bc43b",
+  "scenario": {
+    "nodes": [
+      {
+        "id": 1,
+        "position": {
+          "x": 0,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      },
+      {
+        "id": 2,
+        "position": {
+          "x": 10,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      },
+      {
+        "id": 3,
+        "position": {
+          "x": 20,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      },
+      {
+        "id": 4,
+        "position": {
+          "x": 30,
+          "y": 0
+        },
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "neighbor_info_interval_secs": 5,
+          "position_interval_secs": 10,
+          "telemetry_interval_secs": 30,
+          "nodeinfo_interval_secs": 15
+        }
+      }
+    ],
+    "links": [
+      {
+        "src": 0,
+        "dst": 1,
+        "snr_db": 8
+      },
+      {
+        "src": 1,
+        "dst": 0,
+        "snr_db": 8
+      },
+      {
+        "src": 1,
+        "dst": 2,
+        "snr_db": 8
+      },
+      {
+        "src": 2,
+        "dst": 1,
+        "snr_db": 8
+      },
+      {
+        "src": 2,
+        "dst": 3,
+        "snr_db": 8
+      },
+      {
+        "src": 3,
+        "dst": 2,
+        "snr_db": 8
+      }
+    ],
+    "load": {
+      "duration_ms": 30000
+    }
+  }
+}

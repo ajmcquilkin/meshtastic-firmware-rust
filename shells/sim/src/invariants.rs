@@ -4,12 +4,14 @@ use mesh_node::{
 };
 use mesh_router::UTIL_WINDOW_MS;
 use mesh_wire::NodeNum;
+use serde::{Deserialize, Serialize};
 
 use crate::client::LoggedTx;
 use crate::scenario::{LoadSchedule, Scenario};
 use crate::{SendError, Sim};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TickInvariant {
     GhostNeighbor,
     StaleNeighbor,
