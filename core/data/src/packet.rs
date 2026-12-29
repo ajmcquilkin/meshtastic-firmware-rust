@@ -1,5 +1,7 @@
-use crate::pb::{Reader, WIRE_32, WIRE_LEN, WIRE_VARINT, Writer};
-use crate::{DecodeError, EncodeError};
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::{DecodeError, EncodeError, borrow_bytes, encode_pb, map_decode};
+use mesh_pb::meshtastic_ as pb;
+use micropb::MessageDecode;
 
 /// nanopb `MeshPacket.encrypted` max_size in firmware `30ff12ee` `mesh.options`.
 pub const MAX_ENCRYPTED: usize = 256;
@@ -29,35 +31,27 @@ pub struct MeshPacket<'a> {
 
 impl<'a> MeshPacket<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(bytes);
-        let mut msg = MeshPacket::default();
-        while !r.at_end() {
-            let tag = r.varint32()?;
-            let field = tag >> 3;
-            let wire = tag & 7;
-            match (field, wire) {
-                (1, WIRE_32) => msg.from = r.fixed32()?,
-                (2, WIRE_32) => msg.to = r.fixed32()?,
-                (3, WIRE_VARINT) => msg.channel = r.varint32()?,
-                (5, WIRE_LEN) => {
-                    let len = r.varint32()?;
-                    let n = usize::try_from(len).map_err(|_| DecodeError::LengthOverflow)?;
-                    if n > MAX_ENCRYPTED {
-                        return Err(DecodeError::PayloadTooLong);
-                    }
-                    msg.encrypted = Some(r.take_len(n)?);
-                }
-                (6, WIRE_32) => msg.id = r.fixed32()?,
-                (9, WIRE_VARINT) => msg.hop_limit = r.varint32()?,
-                (10, WIRE_VARINT) => msg.want_ack = r.varint32()? != 0,
-                (14, WIRE_VARINT) => msg.via_mqtt = r.varint32()? != 0,
-                (15, WIRE_VARINT) => msg.hop_start = r.varint32()?,
-                (18, WIRE_VARINT) => msg.next_hop = r.varint32()?,
-                (19, WIRE_VARINT) => msg.relay_node = r.varint32()?,
-                _ => r.skip_field(wire)?,
+        let mut msg = pb::MeshPacket::default();
+        msg.decode_from_bytes(bytes).map_err(map_decode)?;
+        let encrypted = match msg.payload_variant {
+            Some(pb::MeshPacket_::PayloadVariant::Encrypted(ref ct)) => {
+                Some(borrow_bytes(bytes, ct.as_slice()))
             }
-        }
-        Ok(msg)
+            None => None,
+        };
+        Ok(Self {
+            from: msg.from,
+            to: msg.to,
+            channel: msg.channel,
+            encrypted,
+            id: msg.id,
+            hop_limit: msg.hop_limit,
+            want_ack: msg.want_ack,
+            via_mqtt: msg.via_mqtt,
+            hop_start: msg.hop_start,
+            next_hop: msg.next_hop,
+            relay_node: msg.relay_node,
+        })
     }
 
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
@@ -66,54 +60,26 @@ impl<'a> MeshPacket<'a> {
         {
             return Err(EncodeError::PayloadTooLong);
         }
-        let mut w = Writer::new(out);
-        if self.from != 0 {
-            w.key(1, WIRE_32)?;
-            w.fixed32(self.from)?;
-        }
-        if self.to != 0 {
-            w.key(2, WIRE_32)?;
-            w.fixed32(self.to)?;
-        }
-        if self.channel != 0 {
-            w.key(3, WIRE_VARINT)?;
-            w.varint32(self.channel)?;
-        }
-        if let Some(ct) = self.encrypted {
-            w.key(5, WIRE_LEN)?;
-            let len = u32::try_from(ct.len()).map_err(|_| EncodeError::PayloadTooLong)?;
-            w.varint32(len)?;
-            w.write_slice(ct)?;
-        }
-        if self.id != 0 {
-            w.key(6, WIRE_32)?;
-            w.fixed32(self.id)?;
-        }
-        if self.hop_limit != 0 {
-            w.key(9, WIRE_VARINT)?;
-            w.varint32(self.hop_limit)?;
-        }
-        if self.want_ack {
-            w.key(10, WIRE_VARINT)?;
-            w.varint32(1)?;
-        }
-        if self.via_mqtt {
-            w.key(14, WIRE_VARINT)?;
-            w.varint32(1)?;
-        }
-        if self.hop_start != 0 {
-            w.key(15, WIRE_VARINT)?;
-            w.varint32(self.hop_start)?;
-        }
-        if self.next_hop != 0 {
-            w.key(18, WIRE_VARINT)?;
-            w.varint32(self.next_hop)?;
-        }
-        if self.relay_node != 0 {
-            w.key(19, WIRE_VARINT)?;
-            w.varint32(self.relay_node)?;
-        }
-        Ok(w.pos())
+        let payload_variant = match self.encrypted {
+            Some(ct) => Some(pb::MeshPacket_::PayloadVariant::Encrypted(
+                heapless::Vec::from_slice(ct).map_err(|_| EncodeError::PayloadTooLong)?,
+            )),
+            None => None,
+        };
+        let msg = pb::MeshPacket {
+            from: self.from,
+            to: self.to,
+            channel: self.channel,
+            id: self.id,
+            hop_limit: self.hop_limit,
+            want_ack: self.want_ack,
+            via_mqtt: self.via_mqtt,
+            hop_start: self.hop_start,
+            next_hop: self.next_hop,
+            relay_node: self.relay_node,
+            payload_variant,
+        };
+        encode_pb(&msg, out)
     }
 }
 

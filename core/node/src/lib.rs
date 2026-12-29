@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Sans-IO node. `step` is shared by the simulator, Linux host, and Embassy.
 #![no_std]
 #![forbid(unsafe_code)]

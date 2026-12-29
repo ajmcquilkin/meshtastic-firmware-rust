@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic discrete-event multi-node virtual RF simulator.
 
 mod client;

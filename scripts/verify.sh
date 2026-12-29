@@ -28,10 +28,18 @@ if ((${#THUMB_PKGS[@]} == 0)); then
   exit 1
 fi
 
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny check licenses
+  cargo deny --manifest-path shells/rak4631/Cargo.toml check licenses
+else
+  echo "verify.sh: cargo-deny not installed; CI runs cargo deny check licenses" >&2
+fi
+
 set -x
 cargo fmt --all --check
-cargo clippy --locked --workspace --lib --bins -- "${PROD_CLIPPY[@]}"
-cargo clippy --locked --workspace --tests -- -D warnings
+# mesh-pb is micropb-gen output plus #![allow] wrappers. Isolated from core's -F gate.
+cargo clippy --locked --workspace --exclude mesh-pb --lib --bins -- "${PROD_CLIPPY[@]}"
+cargo clippy --locked --workspace --exclude mesh-pb --tests -- -D warnings
 for crate in "${THUMB_PKGS[@]}"; do
   cargo check --locked -p "$crate" --no-default-features
   cargo check --locked -p "$crate" --no-default-features --target thumbv7em-none-eabihf

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 

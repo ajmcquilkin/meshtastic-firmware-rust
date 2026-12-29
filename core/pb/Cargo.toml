@@ -1,0 +1,20 @@
+[package]
+name = "mesh-pb"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+heapless = { version = "0.9", default-features = false }
+micropb = { version = "0.8.0", default-features = false, features = [
+    "encode",
+    "decode",
+    "container-heapless-0-9",
+] }
+
+[build-dependencies]
+micropb-gen = "0.8.0"
+
+[lints]
+workspace = true

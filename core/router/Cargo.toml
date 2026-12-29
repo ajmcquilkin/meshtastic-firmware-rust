@@ -3,6 +3,7 @@ name = "mesh-router"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 mesh-wire = { path = "../wire" }

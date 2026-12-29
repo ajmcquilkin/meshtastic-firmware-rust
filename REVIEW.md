@@ -32,7 +32,7 @@ Every new production `#[expect(..., reason = "...")]` must be expression- or ite
 
 Do not `#[expect]` `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, or `indexing_slicing` in production: `verify.sh` `-F`s those on `--lib --bins`. Test exemptions live only in `clippy.toml`.
 
-Generated-code crates (for example future `micropb` output) that expand `#[allow(...)]` must be their own crate. Do not weaken core's `-F` gate to make codegen compile.
+Generated-code crates (`core/pb` / `mesh-pb`) that expand `#[allow(...)]` must stay their own crate. Do not weaken core's `-F` gate to make codegen compile.
 
 ## Shell contract tests
 

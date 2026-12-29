@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use embassy_time::{Duration, Instant as EmbassyInstant, Timer};
 use mesh_node::Instant;
 use mesh_shell_shared::Clock;

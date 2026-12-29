@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{Destination, Hops, Instant, NodeNum, Sim, Snr, random_topology};
 
 type Trace = Vec<(u64, u32, u32, u8)>;

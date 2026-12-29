@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use embassy_boot::FirmwareUpdater;
 use embassy_boot_nrf::FirmwareUpdaterConfig;
 use embassy_embedded_hal::adapter::BlockingAsync;

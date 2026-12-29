@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Channel PSK expansion, hash, and AES-CTR matching Meshtastic firmware `30ff12ee`.
 #![no_std]
 #![forbid(unsafe_code)]

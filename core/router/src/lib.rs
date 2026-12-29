@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Managed-flood router: history, TX queue, opaque seen, SNR backoff.
 #![no_std]
 #![forbid(unsafe_code)]

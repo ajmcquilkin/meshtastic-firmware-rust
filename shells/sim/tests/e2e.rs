@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{Data, Destination, Hops, Instant, NodeNum, PortNum, Sim, Snr, decode_text};
 
 fn n(v: u32) -> NodeNum {

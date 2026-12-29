@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_node::NodeNum;
 
 pub fn node_num() -> NodeNum {

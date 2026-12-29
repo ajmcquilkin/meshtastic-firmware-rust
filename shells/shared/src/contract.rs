@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Universal trait contracts. Shell tests map [`ContractError`] to a failure.
 
 use core::future::poll_fn;
