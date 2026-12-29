@@ -20,7 +20,7 @@ From repo root:
 
 That builds both bins, writes `target/rak4631/firmware.uf2` (boot + app), `firmware.hex` (serial DFU), and `active.bin` (Ethernet OTA payload). It copies the UF2 to `/Volumes/RAK4631` when that volume responds, otherwise Adafruit serial DFU on `/dev/cu.usbmodem2401`. Double-tap RESET if the UF2 volume is mounted but I/O hangs.
 
-OTA after the first image is up: `POST /ota` with `Content-Length` and the raw `active.bin` body. The new image calls `mark_booted` once DHCP succeeds; an unconfirmed image is reverted by embassy-boot on the next watchdog reset.
+OTA after the first image is up: `POST /ota` with `Content-Length` ≤ 392K (ACTIVE) and the raw `active.bin` body. The new image pets the 30 s bootloader WDT only after `mark_booted` succeeds (DHCP + W5100S link up). An unconfirmed image is reset by that WDT and reverted by embassy-boot.
 
 ## Network
 

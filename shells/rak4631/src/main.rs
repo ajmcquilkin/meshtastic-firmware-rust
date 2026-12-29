@@ -50,22 +50,20 @@ async fn main(spawner: Spawner) {
     Timer::after(Duration::from_millis(20)).await;
 
     let led = Output::new(p.P1_03, Level::Low, OutputDrive::Standard);
-    // Bootloader WatchdogFlash uses 5 s, Sleep=RUN, Halt=PAUSE, one RR handle.
+    // Must match bootloader WatchdogFlash: 30 s, Sleep=RUN, Halt=PAUSE, one RR handle.
     let wdt_cfg = wdt::Config::try_new(&p.WDT).unwrap_or_else(|| {
         let mut cfg = wdt::Config::default();
-        cfg.timeout_ticks = 32768 * 5;
+        cfg.timeout_ticks = 32768 * 30;
         cfg.action_during_sleep = SleepConfig::RUN;
         cfg.action_during_debug_halt = HaltConfig::PAUSE;
         cfg
     });
-    match Watchdog::try_new(p.WDT, wdt_cfg) {
-        Ok((_wdt, [handle])) => {
-            net::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(handle, led)));
-        }
+    let wdt_handle = match Watchdog::try_new(p.WDT, wdt_cfg) {
+        Ok((_wdt, [handle])) => handle,
         Err(_) => loop {
             Timer::after(Duration::from_secs(1)).await;
         },
-    }
+    };
 
     let mut spim_cfg = spim::Config::default();
     spim_cfg.frequency = spim::Frequency::M8;
@@ -92,7 +90,9 @@ async fn main(spawner: Spawner) {
     logbuf::log_ip(b"ipv4 ", ip);
 
     let flash = net::init_flash(p.NVMC);
-    net::confirm_boot(flash).await;
+    if net::confirm_boot(flash).await {
+        net::spawn_or_reset(&spawner, spawner.spawn(net::wdt_task(wdt_handle, led)));
+    }
     net::join_mesh(stack).await;
 
     net::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));

@@ -14,7 +14,9 @@ fn main() -> ! {
     let p = embassy_nrf::init(Default::default());
 
     let mut wdt_config = wdt::Config::default();
-    wdt_config.timeout_ticks = 32768 * 5;
+    // nRF WDT cannot be reconfigured after WatchdogFlash::start. 30 s covers W5100S link + DHCP
+    // before the app may pet; a hung image never reaches mark_booted and is rolled back.
+    wdt_config.timeout_ticks = 32768 * 30;
     wdt_config.action_during_sleep = SleepConfig::RUN;
     wdt_config.action_during_debug_halt = HaltConfig::PAUSE;
 

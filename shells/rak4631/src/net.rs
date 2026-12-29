@@ -24,6 +24,9 @@ use crate::client::{self, TextOut};
 use crate::logbuf;
 use crate::radio::{MESH_GROUP, MESH_GROUP_SCOPED, MESH_PORT};
 
+// ld/app.x FLASH LENGTH. DFU is 396K; embassy-boot copies DFU into this slot.
+const ACTIVE_BYTES: usize = 392 * 1024;
+
 type EthSpi = ExclusiveDevice<Spim<'static>, Output<'static>, Delay>;
 pub type WiznetRunner = Runner<'static, W5100S, EthSpi, Input<'static>, Output<'static>>;
 pub type NetDevice = Device<'static>;
@@ -159,14 +162,16 @@ pub fn init_flash(nvmc: Peri<'static, embassy_nrf::peripherals::NVMC>) -> &'stat
     FLASH.init(Mutex::new(BlockingAsync::new(Nvmc::new(nvmc))))
 }
 
-pub async fn confirm_boot(flash: &'static FlashMutex) {
+pub async fn confirm_boot(flash: &'static FlashMutex) -> bool {
     let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
     let mut magic = [0u8; 4];
     let mut updater = FirmwareUpdater::new(config, &mut magic);
     if updater.mark_booted().await.is_err() {
         logbuf::log(b"mark_booted fail");
+        false
     } else {
         logbuf::log(b"boot confirmed");
+        true
     }
 }
 
@@ -257,7 +262,7 @@ async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static Flas
         .await;
         return;
     };
-    if len == 0 || len > 396 * 1024 {
+    if len == 0 || len > ACTIVE_BYTES {
         let _ = write_http(sock, b"413 Payload Too Large", b"text/plain", b"size\n").await;
         return;
     }
