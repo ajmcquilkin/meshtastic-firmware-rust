@@ -2,7 +2,7 @@
 use mesh_data::decode_routing;
 use mesh_sim::{
     ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, Outgoing,
-    PacketId, PortNum, RoutingError, ScaleSpec, geometric_topology, hop_distances,
+    PacketId, PortNum, RoutingError, ScaleSpec, SlottedTxSpec, geometric_topology, hop_distances,
     receive_hop_budget,
 };
 
@@ -282,6 +282,7 @@ fn always_connected_pair_hop_split() {
         hop_limit: Hops::DEFAULT,
         until_ms: 5_000,
         event_cap: 50_000,
+        slotted: SlottedTxSpec::OFF,
     };
     assert_eq!(
         hop_split(spec),
