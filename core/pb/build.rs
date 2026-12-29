@@ -36,6 +36,7 @@ fn main() {
     let config_proto = proto_root.join("meshtastic/config.proto");
     let admin_proto = proto_root.join("meshtastic/admin.proto");
     let channel_proto = proto_root.join("meshtastic/channel.proto");
+    let telemetry_proto = proto_root.join("meshtastic/telemetry.proto");
     let out = PathBuf::from(req_var("OUT_DIR")).join("meshtastic.rs");
 
     println!("cargo:rerun-if-changed={}", proto_root.display());
@@ -44,6 +45,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", config_proto.display());
     println!("cargo:rerun-if-changed={}", admin_proto.display());
     println!("cargo:rerun-if-changed={}", channel_proto.display());
+    println!("cargo:rerun-if-changed={}", telemetry_proto.display());
 
     let mut generator = Generator::new();
     generator
@@ -341,6 +343,50 @@ fn main() {
             Config::new().skip(true),
         )
         .configure(
+            ".meshtastic.Telemetry",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.DeviceMetrics",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.DeviceMetrics.battery_level",
+                ".meshtastic.DeviceMetrics.voltage",
+                ".meshtastic.DeviceMetrics.channel_utilization",
+                ".meshtastic.DeviceMetrics.air_util_tx",
+                ".meshtastic.DeviceMetrics.uptime_seconds",
+            ],
+            Config::new().optional_repr(OptionalRepr::Option),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Telemetry.environment_metrics",
+                ".meshtastic.Telemetry.air_quality_metrics",
+                ".meshtastic.Telemetry.power_metrics",
+                ".meshtastic.Telemetry.local_stats",
+                ".meshtastic.Telemetry.health_metrics",
+                ".meshtastic.Telemetry.host_metrics",
+                ".meshtastic.Telemetry.traffic_management_stats",
+                ".meshtastic.Telemetry.soil_water_metrics",
+                ".meshtastic.EnvironmentMetrics",
+                ".meshtastic.AirQualityMetrics",
+                ".meshtastic.PowerMetrics",
+                ".meshtastic.LocalStats",
+                ".meshtastic.HealthMetrics",
+                ".meshtastic.HostMetrics",
+                ".meshtastic.TrafficManagementStats",
+                ".meshtastic.SoilWaterMetrics",
+                ".meshtastic.TelemetrySensorType",
+                ".meshtastic.Nau7802Config",
+                ".meshtastic.AS3935State",
+                ".meshtastic.SEN5XState",
+                ".meshtastic.SEN6XState",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
             ".meshtastic.AdminMessage",
             Config::new().skip(false).no_accessors(true),
         )
@@ -452,6 +498,7 @@ fn main() {
                 config_proto,
                 admin_proto,
                 channel_proto,
+                telemetry_proto,
             ],
             &out,
         ),

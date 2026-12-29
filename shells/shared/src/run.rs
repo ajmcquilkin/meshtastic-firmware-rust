@@ -3,7 +3,7 @@ use core::future::{Future, pending, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 
-use mesh_node::{Cipher, Effect, Event, Leg, Node, NodeStore, Rng, TxReport};
+use mesh_node::{Battery, Cipher, Effect, Event, Leg, Node, NodeStore, Rng, TxReport};
 use mesh_wire::Frame;
 
 use crate::{ClientInterface, Clock, Radio};
@@ -106,8 +106,8 @@ async fn drain_pending<Rad: Radio>(
     pending_tx
 }
 
-async fn drain_tx<C, S, R, Rad, Clk, Cli, const HISTORY: usize>(
-    node: &mut Node<C, S, R, HISTORY>,
+async fn drain_tx<C, S, R, B, Rad, Clk, Cli, const HISTORY: usize>(
+    node: &mut Node<C, S, R, B, HISTORY>,
     radio: &mut Rad,
     clock: &Clk,
     client: &mut Cli,
@@ -117,6 +117,7 @@ where
     C: Cipher,
     S: NodeStore,
     R: Rng,
+    B: Battery,
     Rad: Radio,
     Clk: Clock,
     Cli: ClientInterface,
@@ -151,8 +152,8 @@ where
 }
 
 /// Select among radio RX, client request, and `next_wake`. No protocol logic.
-pub async fn run<C, S, R, Rad, Clk, Cli, const HISTORY: usize>(
-    node: &mut Node<C, S, R, HISTORY>,
+pub async fn run<C, S, R, B, Rad, Clk, Cli, const HISTORY: usize>(
+    node: &mut Node<C, S, R, B, HISTORY>,
     radio: &mut Rad,
     clock: &Clk,
     client: &mut Cli,
@@ -161,6 +162,7 @@ where
     C: Cipher,
     S: NodeStore,
     R: Rng,
+    B: Battery,
     Rad: Radio,
     Clk: Clock,
     Cli: ClientInterface,
@@ -171,6 +173,7 @@ where
         if let Some(settings) = client.node_config() {
             node.set_max_hop_limit(settings.max_hop_limit);
             node.set_owner(settings.owner);
+            node.set_telemetry_config(clock.now(), settings.telemetry);
         }
         leftover = drain_tx(node, radio, clock, client, leftover).await;
         if leftover.is_some() {

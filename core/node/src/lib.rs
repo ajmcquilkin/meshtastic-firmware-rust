@@ -7,8 +7,8 @@ mod cipher;
 mod store;
 
 use mesh_data::{
-    Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
-    encode_routing,
+    Addressing, Data, DeviceMetrics, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery,
+    RoutingError, RxMeta, TelemetryConfig, encode_routing,
 };
 use mesh_modules::{NodeInfo, PortEvent, PortGates, PortModule, PortTx};
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
@@ -16,10 +16,12 @@ use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
 pub use mesh_modules::{
-    Broadcast, BroadcastPolicy, BroadcastSkip, MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS,
-    NEIGHBOR_MAX_AGE_MS, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK,
-    NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor, NeighborEntry, NeighborHear, Neighbors, NodeTable,
-    PRIMARY_CHANNEL, PeriodicGates, UnicastGates, util_ok,
+    Battery, BatteryReading, Broadcast, BroadcastPolicy, BroadcastSkip, DeviceTelemetry,
+    MAX_NEIGHBORS, NEIGHBOR_INTERVAL_SECS, NEIGHBOR_MAX_AGE_MS, NODEINFO_INTERVAL_MS,
+    NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor,
+    NeighborEntry, NeighborHear, Neighbors, NodeTable, NoopBattery, PRIMARY_CHANNEL, PeriodicGates,
+    TELEMETRY_INTERVAL_MS, TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS, UnicastGates,
+    lipo_percent, util_ok,
 };
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
@@ -162,24 +164,44 @@ pub enum Effect<'a> {
     Received(ClassifiedRx<'a>),
 }
 
-pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
+pub struct Node<C, S, R, B = NoopBattery, const HISTORY: usize = DEFAULT_HISTORY> {
     num: NodeNum,
     modem: Modem,
     router: Router<HISTORY>,
     cipher: C,
     store: S,
     rng: R,
+    battery: B,
     scratch: PayloadBuf,
+    echo: PayloadBuf,
+    echo_header: Option<Header>,
     id_counter: u16,
     pending: [Option<Pending>; PENDING_ACKS],
     max_hop_limit: Hops,
     nodeinfo: NodeInfo,
     neighbors: Neighbors,
+    telemetry: DeviceTelemetry,
     cad: CadTx,
+    boot_at: Instant,
 }
 
-impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTORY> {
+impl<C: Cipher, S: NodeStore, R: Rng, B: Battery + Default, const HISTORY: usize>
+    Node<C, S, R, B, HISTORY>
+{
     pub fn new(num: NodeNum, modem: Modem, cipher: C, store: S, rng: R) -> Self {
+        Self::with_battery(num, modem, cipher, store, rng, B::default())
+    }
+}
+
+impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, S, R, B, HISTORY> {
+    pub fn with_battery(
+        num: NodeNum,
+        modem: Modem,
+        cipher: C,
+        store: S,
+        rng: R,
+        battery: B,
+    ) -> Self {
         const {
             assert!(
                 HISTORY >= mesh_router::MIN_HISTORY,
@@ -193,13 +215,18 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             cipher,
             store,
             rng,
+            battery,
             scratch: PayloadBuf::new(),
+            echo: PayloadBuf::new(),
+            echo_header: None,
             id_counter: 0,
             pending: [None; PENDING_ACKS],
             max_hop_limit: Hops::DEFAULT,
             nodeinfo: NodeInfo::new(num),
             neighbors: Neighbors::new(),
+            telemetry: DeviceTelemetry::new(),
             cad: CadTx::new(),
+            boot_at: Instant::ZERO,
         }
     }
 
@@ -237,6 +264,10 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
 
     pub fn neighbors(&self) -> &Neighbors {
         &self.neighbors
+    }
+
+    pub fn set_telemetry_config(&mut self, now: Instant, cfg: TelemetryConfig) {
+        self.telemetry.set_config(now, cfg);
     }
 
     pub fn note_airtime(&mut self, now: Instant, len: usize) {
@@ -309,14 +340,17 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         for slot in self.pending.iter().flatten() {
             wake = min_instant(wake, Some(slot.next_at));
         }
-        min_instant(wake, self.nodeinfo.next_wake())
+        min_instant(
+            min_instant(wake, self.nodeinfo.next_wake()),
+            self.telemetry.next_wake(),
+        )
     }
 
     fn port_gates(&self, now: Instant, hops_used: Option<u8>) -> PortGates {
         PortGates {
             channel: PRIMARY_CHANNEL,
             channel_util_percent: self.router.channel_util_percent(now),
-            air_util_percent: 0,
+            air_util_percent: self.router.tx_util_percent(now),
             hop_limit: self.max_hop_limit.as_u8(),
             hops_used,
         }
@@ -380,6 +414,8 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             Frame::new(&header, self.scratch.as_slice()).map_err(|_| SendError::PayloadTooLong)?;
         let priority = if data.portnum == PortNum::ROUTING_APP {
             Priority::ACK
+        } else if data.portnum == PortNum::TELEMETRY_APP {
+            Priority::BACKGROUND
         } else if want_ack {
             Priority::RELIABLE
         } else {
@@ -415,12 +451,12 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn boot(&mut self, now: Instant) {
-        if let Some(tx) = self
-            .nodeinfo
-            .handle(now, PortEvent::Boot, self.port_gates(now, None))
-        {
+        self.boot_at = now;
+        let gates = self.port_gates(now, None);
+        if let Some(tx) = self.nodeinfo.handle(now, PortEvent::Boot, gates) {
             let _ = self.originate_nodeinfo(now, tx);
         }
+        let _ = self.telemetry.handle(now, PortEvent::Boot, gates);
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
@@ -431,6 +467,15 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             .handle(now, PortEvent::Tick, self.port_gates(now, None))
         {
             let _ = self.originate_nodeinfo(now, tx);
+        }
+        if let Some(tx) = self
+            .telemetry
+            .handle(now, PortEvent::Tick, self.port_gates(now, None))
+        {
+            let _ = self.originate_telemetry(now, tx);
+        }
+        if self.echo_header.is_some() {
+            return self.take_echo();
         }
         match self.due_retry(now) {
             Some(id) => self.local_routing(now, RoutingError::MaxRetransmit, id, self.num.get()),
@@ -512,6 +557,79 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                 snr,
             },
         );
+    }
+
+    fn originate_telemetry(&mut self, now: Instant, tx: PortTx) -> Result<PacketId, SendError> {
+        self.telemetry.set_metrics(self.sample_metrics(now));
+        let mut metrics = [0u8; PAYLOAD_CAP];
+        let n = self
+            .telemetry
+            .encode(&mut metrics)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let payload = metrics.get(..n).ok_or(SendError::PayloadTooLong)?;
+        let data = Data {
+            portnum: self.telemetry.portnum(),
+            payload,
+            want_response: tx.want_response,
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut encoded = [0u8; PAYLOAD_CAP];
+        let encoded_n = data
+            .encode(&mut encoded)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let echo_bytes = encoded.get(..encoded_n).ok_or(SendError::PayloadTooLong)?;
+        let msg = Outgoing {
+            dest: tx.dest,
+            hop_limit: self.max_hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data,
+        };
+        let id = self.send_inner(now, &msg, false)?;
+        self.telemetry.mark(now, tx.dest.is_broadcast());
+        let _ = self.echo.fill_from_slice(echo_bytes);
+        self.echo_header = Some(Header {
+            to: tx.dest,
+            from: self.num,
+            id: Some(id),
+            hop_limit: self.max_hop_limit,
+            hop_start: self.max_hop_limit,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: Some(self.num.relay_byte()),
+        });
+        Ok(id)
+    }
+
+    fn sample_metrics(&self, now: Instant) -> DeviceMetrics {
+        let reading = self.battery.sample();
+        DeviceMetrics {
+            battery_level: reading.metrics_level(),
+            voltage_mv: reading.millivolts,
+            channel_utilization_percent: self.router.channel_util_percent(now),
+            air_util_tx_percent: self.router.tx_util_percent(now),
+            uptime_seconds: uptime_seconds(self.boot_at, now),
+        }
+    }
+
+    fn take_echo(&mut self) -> Option<Effect<'_>> {
+        let header = self.echo_header.take()?;
+        Some(Effect::Received(ClassifiedRx {
+            addressing: Addressing::Broadcast,
+            meta: RxMeta {
+                duplicate: false,
+                relayed_by_us: false,
+                rssi_dbm: 0,
+                snr_quarter_db: 0,
+            },
+            header,
+            payload: self.echo.as_slice(),
+            decrypted: true,
+        }))
     }
 
     fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
@@ -859,6 +977,11 @@ fn should_stamp_traceroute(data: &Data<'_>, header: &Header, addressing: Address
         && header.hop_limit.as_u8() > 0
 }
 
+fn uptime_seconds(boot_at: Instant, now: Instant) -> u32 {
+    let ms = now.as_millis().saturating_sub(boot_at.as_millis());
+    u32::try_from(ms / 1_000).unwrap_or(u32::MAX)
+}
+
 fn hops_away(hop_start: Hops, hop_limit: Hops, has_bitfield: bool) -> Option<u8> {
     let start = hop_start.as_u8();
     let limit = hop_limit.as_u8();
@@ -922,14 +1045,15 @@ mod tests {
         }
     }
 
-    fn tick_clear_cad<'a, C, S, R, const H: usize>(
-        n: &'a mut Node<C, S, R, H>,
+    fn tick_clear_cad<'a, C, S, R, B, const H: usize>(
+        n: &'a mut Node<C, S, R, B, H>,
         now: Instant,
     ) -> Option<Effect<'a>>
     where
         C: Cipher,
         S: NodeStore,
         R: Rng,
+        B: Battery,
     {
         if !matches!(n.step(now, Event::Tick), Some(Effect::Cad) | None) {
             panic!("expected cad or none");
@@ -1460,7 +1584,7 @@ mod tests {
         }
     }
 
-    fn take_tx(n: &mut Node<NoopCipher, Slot, Seq>, now: Instant) -> Option<Frame> {
+    fn take_tx<B: Battery>(n: &mut Node<NoopCipher, Slot, Seq, B>, now: Instant) -> Option<Frame> {
         let effect = match n.step(now, Event::Tick) {
             Some(Effect::Cad) => n.step(now, Event::CadDone { busy: false }),
             other => other,
@@ -1758,6 +1882,164 @@ mod tests {
             }
         }
         None
+    }
+
+    #[derive(Clone, Copy)]
+    struct FixedBattery(BatteryReading);
+
+    impl Battery for FixedBattery {
+        fn sample(&self) -> BatteryReading {
+            self.0
+        }
+    }
+
+    #[test]
+    fn telemetry_interval_battery_firehose_and_decode() {
+        struct Case {
+            name: &'static str,
+            reading: BatteryReading,
+            cfg: TelemetryConfig,
+            want_tx: bool,
+            want: DeviceMetrics,
+        }
+        let cases = [
+            Case {
+                name: "usb_default_interval",
+                reading: BatteryReading::USB,
+                cfg: TelemetryConfig::FACTORY,
+                want_tx: true,
+                want: DeviceMetrics {
+                    battery_level: mesh_data::USB_BATTERY_LEVEL,
+                    voltage_mv: 0,
+                    channel_utilization_percent: 0,
+                    air_util_tx_percent: 0,
+                    uptime_seconds: 30,
+                },
+            },
+            Case {
+                name: "lipo_3700",
+                reading: BatteryReading {
+                    millivolts: 3700,
+                    usb_powered: false,
+                },
+                cfg: TelemetryConfig::FACTORY,
+                want_tx: true,
+                want: DeviceMetrics {
+                    battery_level: lipo_percent(3700),
+                    voltage_mv: 3700,
+                    channel_utilization_percent: 0,
+                    air_util_tx_percent: 0,
+                    uptime_seconds: 30,
+                },
+            },
+            Case {
+                name: "disabled",
+                reading: BatteryReading::USB,
+                cfg: TelemetryConfig {
+                    enabled: false,
+                    device_update_interval_secs: 0,
+                },
+                want_tx: false,
+                want: DeviceMetrics::EMPTY,
+            },
+        ];
+        for case in cases {
+            let num = NodeNum::new(2).expect("node");
+            let mut n: Node<NoopCipher, Slot, Seq, FixedBattery> = Node::with_battery(
+                num,
+                Modem::LONG_FAST,
+                NoopCipher,
+                Slot {
+                    rec: NodeRecord { num },
+                },
+                Seq(0xABCD_0000),
+                FixedBattery(case.reading),
+            );
+            n.set_telemetry_config(Instant::ZERO, case.cfg);
+            n.boot(Instant::ZERO);
+            if let Some(wake) = n.next_wake() {
+                let _ = take_tx(&mut n, wake);
+            }
+            let now = Instant::from_millis(TELEMETRY_START_DELAY_MS);
+            if !case.want_tx {
+                assert!(n.step(now, Event::Tick).is_none(), "{}", case.name);
+                continue;
+            }
+            match n.step(now, Event::Tick) {
+                Some(Effect::Received(rx)) => {
+                    assert_eq!(rx.addressing, Addressing::Broadcast, "{}", case.name);
+                    let data = Data::decode(rx.payload).expect(case.name);
+                    assert_eq!(data.portnum, PortNum::TELEMETRY_APP, "{}", case.name);
+                    assert_eq!(
+                        mesh_data::decode_device_metrics(data.payload).expect(case.name),
+                        case.want,
+                        "{}",
+                        case.name
+                    );
+                }
+                other => panic!("{}: {other:?}", case.name),
+            }
+            let wake = n.next_wake().expect(case.name);
+            let tx = take_tx(&mut n, wake).expect(case.name);
+            let data = Data::decode(tx.payload()).expect(case.name);
+            assert_eq!(data.portnum, PortNum::TELEMETRY_APP, "{}", case.name);
+            assert_eq!(
+                mesh_data::decode_device_metrics(data.payload).expect(case.name),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+
+        let mut n = node();
+        let mut buf = [0u8; 64];
+        let metrics = DeviceMetrics {
+            battery_level: 42,
+            voltage_mv: 3600,
+            channel_utilization_percent: 8,
+            air_util_tx_percent: 2,
+            uptime_seconds: 9,
+        };
+        let pn = mesh_data::encode_device_metrics(metrics, &mut buf).expect("enc");
+        let payload = buf.get(..pn).expect("pl");
+        let data = Data {
+            portnum: PortNum::TELEMETRY_APP,
+            payload,
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut encoded = [0u8; 128];
+        let dn = data.encode(&mut encoded).expect("data");
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: NodeNum::new(9).expect("from"),
+            id: PacketId::new(7),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let frame = Frame::new(&header, encoded.get(..dn).expect("bytes")).expect("frame");
+        match n.step(
+            Instant::ZERO,
+            Event::Received {
+                bytes: frame.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                let got = Data::decode(rx.payload).expect("rx");
+                assert_eq!(got.portnum, PortNum::TELEMETRY_APP);
+                assert_eq!(
+                    mesh_data::decode_device_metrics(got.payload).expect("metrics"),
+                    metrics
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn text_frame_hops(

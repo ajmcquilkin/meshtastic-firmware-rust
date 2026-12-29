@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic discrete-event multi-node virtual RF simulator.
 
+mod battery;
 mod client;
 mod clock;
 mod metrics;
@@ -16,6 +17,7 @@ use mesh_data::HeardSlot;
 use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxReport};
 use mesh_router::Modem;
 
+pub use battery::SimBattery;
 pub use client::{LoggedDelivery, LoggedDrop, LoggedTx, decode_text, parse_frame};
 pub use mesh_data::{Data, Owner, PortNum, RouteDiscovery, RoutingError};
 pub use mesh_node::{
@@ -54,7 +56,7 @@ use radio::Medium;
 
 const EVENT_CAP: u64 = 50_000;
 
-type SimNode = Node<ChannelCipher, SimStore, XorShift32>;
+type SimNode = Node<ChannelCipher, SimStore, XorShift32, battery::SimBattery>;
 
 pub struct Sim {
     seed: u32,

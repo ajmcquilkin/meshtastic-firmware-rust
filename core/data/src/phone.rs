@@ -714,8 +714,7 @@ fn device_config_from_pb(cfg: &pb::Config) -> Result<DeviceConfig, DecodeError> 
                     modem_preset,
                     hop_limit,
                 },
-                ext: crate::ConfigExt::FACTORY,
-                owner: crate::Owner::EMPTY,
+                ..crate::DeviceConfig::FACTORY
             };
             cfg.validate().map_err(map_persist)?;
             Ok(cfg)

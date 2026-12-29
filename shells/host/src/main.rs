@@ -101,13 +101,14 @@ async fn run_host(cfg: Config) -> Result<(), HostError> {
         .get()
         .wrapping_mul(0x9E37_79B9)
         .wrapping_add(now_seed());
-    let mut node: Node<ChannelCipher, HostStore, HostRng> = Node::new(
-        cfg.node_num,
-        mesh_router::Modem::LONG_FAST,
-        cipher,
-        HostStore::new(),
-        HostRng::new(seed),
-    );
+    let mut node: Node<ChannelCipher, HostStore, HostRng, mesh_host::battery::HostBattery> =
+        Node::new(
+            cfg.node_num,
+            mesh_router::Modem::LONG_FAST,
+            cipher,
+            HostStore::new(),
+            HostRng::new(seed),
+        );
     let clock = TokioClock::new();
     let mut client = StdioClient::new(cfg.hop_limit, cfg.send);
     run(&mut node, &mut radio, &clock, &mut client)
