@@ -10,6 +10,7 @@ mod radio;
 mod rng;
 mod scale;
 mod sweep;
+mod time;
 mod topology;
 
 use mesh_data::HeardSlot;
@@ -41,6 +42,7 @@ pub use sweep::{
     rate_steps, run_compare, run_loaded, seed_stats, sensitivity_of, sensitivity_ok, size_steps,
     sweep_banner, tx_limit,
 };
+pub use time::SimTime;
 pub use topology::{
     GeomEdge, GeomGraph, GeomSpec, connected_component, edge_count_at_radius, hop_distances,
     integer_sqrt, mean_degree_milli, radius_for_mean_degree, radius_matching_degree,
