@@ -148,6 +148,13 @@ stock_file = "src/mesh/MeshService.cpp"
 stock_line = 101
 kind = "relay-rules"
 
+[[scenarios]]
+name = "originator_implicit_ack_not_relay"
+stock_version = "2.7.26"
+stock_file = "src/mesh/ReliableRouter.cpp"
+stock_line = 43
+kind = "relay-rules"
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"
@@ -188,4 +195,19 @@ Stock keeps one TRANSMIT_DELAY_COMPLETED timer plus an optional late-window
 tx_after. Per-slot deadlines are equivalent for a CLIENT and avoid rerolling
 the front packet when a lower-priority frame is overheard. develop's
 allowShorten=false on enqueue-behind is the same idea.
+"""
+
+[[divergences]]
+name = "relay_retry_on_missing_echo"
+baseline = "2.7.26"
+baseline_file = "src/mesh/ReliableRouter.cpp"
+baseline_line = 43
+develop_file = "src/mesh/FloodingRouter.cpp"
+develop_line = 139
+rationale = """
+2.7.26 implicit-ACK retry is originator-only: ReliableRouter.cpp:18-27
+startRetransmission on want_ack, and :43-70 cancel when p->from == getNodeNum().
+FloodingRouter.cpp:139 perhapsCancelDupe only drops a queued relay; it does not
+retransmit after TX. Opt-in relay retry on missing neighbor echo (3 slot listen,
+4-8 slot single retry, hop_limit>0, polite 25% util) is off by default.
 """
