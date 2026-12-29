@@ -50,6 +50,8 @@ pub trait Rng {
 pub struct Priority(u8);
 
 impl Priority {
+    /// Stock 2.7.26 `mesh.proto` `MeshPacket.Priority.BACKGROUND`.
+    pub const BACKGROUND: Self = Self(10);
     pub const DEFAULT: Self = Self(64);
     pub const RELIABLE: Self = Self(70);
     pub const RESPONSE: Self = Self(80);
@@ -166,6 +168,8 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     queue: TxQueue,
     air: [AirSample; UTIL_BINS],
     air_head: usize,
+    tx: [AirSample; UTIL_BINS],
+    tx_head: usize,
     relay_retry: bool,
     echo: [Option<EchoWait>; TX_QUEUE],
 }
@@ -182,6 +186,8 @@ impl<const HISTORY: usize> Router<HISTORY> {
             queue: TxQueue::new(),
             air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
             air_head: 0,
+            tx: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
+            tx_head: 0,
             relay_retry: false,
             echo: [None; TX_QUEUE],
         }
@@ -328,6 +334,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
         if let Some(done) = self.queue.finish_on_air() {
             if count_air {
                 self.record_air(now, done.frame.len());
+                self.record_tx(now, done.frame.len());
             }
             self.schedule_echo(now, &done);
         }
@@ -415,17 +422,17 @@ impl<const HISTORY: usize> Router<HISTORY> {
         self.util_percent(now)
     }
 
+    pub fn tx_util_percent(&self, now: Instant) -> u8 {
+        let pct = self.tx_used_ms(now).saturating_mul(100) / UTIL_WINDOW_MS;
+        u8::try_from(pct.min(100)).unwrap_or(100)
+    }
+
     pub fn air_used_ms(&self, now: Instant) -> u64 {
-        let now_ms = now.as_millis();
-        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
-        let mut used: u64 = 0;
-        for sample in self.air.iter() {
-            if sample.ms == 0 || sample.at < start {
-                continue;
-            }
-            used = used.saturating_add(u64::from(sample.ms));
-        }
-        used
+        used_ms(&self.air, now)
+    }
+
+    pub fn tx_used_ms(&self, now: Instant) -> u64 {
+        used_ms(&self.tx, now)
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
@@ -628,23 +635,53 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     fn record_air(&mut self, now: Instant, len: usize) {
-        let ms = self.modem.airtime_ms(len);
-        if let Some(slot) = self.air.get_mut(self.air_head) {
-            *slot = AirSample {
-                at: now.as_millis(),
-                ms,
-            };
-        }
-        self.air_head = match self.air_head.checked_add(1) {
-            Some(h) if h < UTIL_BINS => h,
-            _ => 0,
-        };
+        push_air(
+            &mut self.air,
+            &mut self.air_head,
+            now,
+            self.modem.airtime_ms(len),
+        );
+    }
+
+    fn record_tx(&mut self, now: Instant, len: usize) {
+        push_air(
+            &mut self.tx,
+            &mut self.tx_head,
+            now,
+            self.modem.airtime_ms(len),
+        );
     }
 
     fn util_percent(&self, now: Instant) -> u8 {
         let pct = self.air_used_ms(now).saturating_mul(100) / UTIL_WINDOW_MS;
         u8::try_from(pct.min(100)).unwrap_or(100)
     }
+}
+
+fn used_ms(samples: &[AirSample; UTIL_BINS], now: Instant) -> u64 {
+    let now_ms = now.as_millis();
+    let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
+    let mut used: u64 = 0;
+    for sample in samples {
+        if sample.ms == 0 || sample.at < start {
+            continue;
+        }
+        used = used.saturating_add(u64::from(sample.ms));
+    }
+    used
+}
+
+fn push_air(samples: &mut [AirSample; UTIL_BINS], head: &mut usize, now: Instant, ms: u32) {
+    if let Some(slot) = samples.get_mut(*head) {
+        *slot = AirSample {
+            at: now.as_millis(),
+            ms,
+        };
+    }
+    *head = match head.checked_add(1) {
+        Some(h) if h < UTIL_BINS => h,
+        _ => 0,
+    };
 }
 
 impl<const HISTORY: usize> Default for Router<HISTORY> {
@@ -731,6 +768,7 @@ mod tests {
 
     #[test]
     fn priority_constants_match_upstream() {
+        assert_eq!(Priority::BACKGROUND.as_u8(), 10);
         assert_eq!(Priority::DEFAULT.as_u8(), 64);
         assert_eq!(Priority::RELIABLE.as_u8(), 70);
         assert_eq!(Priority::RESPONSE.as_u8(), 80);

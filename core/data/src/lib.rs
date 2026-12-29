@@ -12,6 +12,7 @@ mod meshrs;
 mod packet;
 mod phone;
 mod radio;
+mod telemetry;
 mod traceroute;
 
 pub use classify::{
@@ -20,7 +21,7 @@ pub use classify::{
 pub use config::{
     ConfigExt, ConfigFlash, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT,
     HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, ModemPreset, Owner, PERSIST_MAX, PersistError,
-    RamConfigStore, RegionCode, SavePlan, commit_config,
+    RamConfigStore, RegionCode, SavePlan, TelemetryConfig, commit_config,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
@@ -39,6 +40,9 @@ pub use phone::{
     encode_to_radio_want_config, encode_user, looks_like_mota, looks_like_phoneapi,
 };
 pub use radio::{CHANNEL_PSK, RadioPlan, djb2};
+pub use telemetry::{
+    DeviceMetrics, USB_BATTERY_LEVEL, decode_device_metrics, encode_device_metrics,
+};
 pub use traceroute::{ROUTE_SIZE, RouteDiscovery, UNKNOWN_HOP, UNKNOWN_SNR};
 
 use mesh_pb::meshtastic_ as pb;

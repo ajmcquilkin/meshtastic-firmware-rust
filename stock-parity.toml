@@ -211,6 +211,34 @@ stock_file = "src/mesh/Default.h"
 stock_line = 29
 kind = "relay-rules"
 
+[[scenarios]]
+name = "device_telemetry_interval_one_hour_client"
+stock_version = "2.7.26"
+stock_file = "src/mesh/Default.h"
+stock_line = 18
+kind = "relay-rules"
+
+[[scenarios]]
+name = "device_telemetry_channel_util_polite_25"
+stock_version = "2.7.26"
+stock_file = "src/airtime.cpp"
+stock_line = 123
+kind = "relay-rules"
+
+[[scenarios]]
+name = "device_telemetry_start_delay_30s"
+stock_version = "2.7.26"
+stock_file = "src/mesh/MeshModule.h"
+stock_line = 12
+kind = "relay-rules"
+
+[[scenarios]]
+name = "device_telemetry_background_priority"
+stock_version = "2.7.26"
+stock_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
+stock_line = 192
+kind = "relay-rules"
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"
@@ -306,4 +334,58 @@ rationale = """
 getHopsAway==0. Multi-hop last-hop uses NeighborInfo last_sent_by_id (next PR).
 We attribute a unique existing neighbor matching header.relay_node, matching
 develop lastTransmitter/resolveLastByte(requireDirectNeighbor).
+"""
+
+[[divergences]]
+name = "device_telemetry_factory_enabled"
+baseline = "2.7.26"
+baseline_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
+baseline_line = 33
+develop_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
+develop_line = 33
+rationale = """
+Stock moduleConfig.telemetry.device_telemetry_enabled is proto3 false
+(module_config.proto:1000, since 2.7.13). Factory persist enables mesh
+DeviceMetrics so a node without a phone still broadcasts; disable via
+TelemetryConfig.
+"""
+
+[[divergences]]
+name = "device_telemetry_air_util_tx_window"
+baseline = "2.7.26"
+baseline_file = "src/airtime.cpp"
+baseline_line = 114
+develop_file = "src/airtime.cpp"
+develop_line = 114
+rationale = """
+Stock utilizationTXPercent sums 60 one-minute buckets (1 hour). Router
+air samples are a 60 s window (UTIL_WINDOW_MS). air_util_tx uses TX-only
+samples in that window.
+"""
+
+[[divergences]]
+name = "device_telemetry_no_phone_only_interval"
+baseline = "2.7.26"
+baseline_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
+baseline_line = 37
+develop_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
+develop_line = 37
+rationale = """
+Stock runOnce sends DeviceMetrics to the phone every minute when the mesh
+interval has not elapsed, plus LocalStats every 15 minutes. We only
+originate mesh TELEMETRY_APP DeviceMetrics; the firehose sees that packet
+the same way as any other originated frame.
+"""
+
+[[divergences]]
+name = "device_telemetry_air_util_gate_us"
+baseline = "2.7.26"
+baseline_file = "src/airtime.cpp"
+baseline_line = 134
+develop_file = "src/airtime.cpp"
+develop_line = 134
+rationale = """
+Stock isTxAllowedAirUtil is always true when myRegion->dutyCycle is 100
+(US). We omit the periodic air-util gate (BroadcastPolicy::TELEMETRY
+periodic_air_util_percent = None). Polite 25% channel util still applies.
 """

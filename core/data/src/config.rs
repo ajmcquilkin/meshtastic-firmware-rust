@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const HEADER_LEN: usize = 12;
-const PAYLOAD: usize = 69;
+const PAYLOAD: usize = 74;
+const TELEMETRY_OFF: usize = 69;
 const SHORT_MAX: usize = 5;
 const LONG_MAX: usize = 24;
 const PUBKEY_MAX: usize = 32;
@@ -208,10 +209,24 @@ impl From<LoRaConfig> for LoRaPatch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub device_update_interval_secs: u32,
+}
+
+impl TelemetryConfig {
+    pub const FACTORY: Self = Self {
+        enabled: true,
+        device_update_interval_secs: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
     pub owner: Owner,
+    pub telemetry: TelemetryConfig,
 }
 
 impl DeviceConfig {
@@ -219,6 +234,7 @@ impl DeviceConfig {
         lora: LoRaConfig::FACTORY,
         ext: ConfigExt::FACTORY,
         owner: Owner::EMPTY,
+        telemetry: TelemetryConfig::FACTORY,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
@@ -273,6 +289,14 @@ impl DeviceConfig {
             8 + SHORT_MAX + LONG_MAX,
             &self.owner.public_key,
         )?;
+        if let Some(b) = payload.get_mut(TELEMETRY_OFF) {
+            *b = u8::from(self.telemetry.enabled);
+        }
+        copy_at(
+            &mut payload,
+            TELEMETRY_OFF.saturating_add(1),
+            &self.telemetry.device_update_interval_secs.to_le_bytes(),
+        )?;
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
         copy_at(dst, 4, &VERSION.to_le_bytes())?;
@@ -322,13 +346,22 @@ impl DeviceConfig {
             .ok_or(PersistError::Corrupt)?;
         owner.long_name.copy_from_slice(long);
         let key = payload
-            .get(8 + SHORT_MAX + LONG_MAX..PAYLOAD)
+            .get(8 + SHORT_MAX + LONG_MAX..TELEMETRY_OFF)
             .ok_or(PersistError::Corrupt)?;
         let dst = owner
             .public_key
             .get_mut(..key.len())
             .ok_or(PersistError::Corrupt)?;
         dst.copy_from_slice(key);
+        let telemetry = TelemetryConfig {
+            enabled: *payload.get(TELEMETRY_OFF).ok_or(PersistError::Corrupt)? != 0,
+            device_update_interval_secs: u32::from_le_bytes([
+                get(payload, TELEMETRY_OFF.saturating_add(1))?,
+                get(payload, TELEMETRY_OFF.saturating_add(2))?,
+                get(payload, TELEMETRY_OFF.saturating_add(3))?,
+                get(payload, TELEMETRY_OFF.saturating_add(4))?,
+            ]),
+        };
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
@@ -340,6 +373,7 @@ impl DeviceConfig {
                 firehose_mode: mode,
             },
             owner,
+            telemetry,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -514,6 +548,7 @@ mod tests {
                     firehose_mode: FirehoseMode::ADDRESSED,
                 },
                 owner: Owner::EMPTY,
+                telemetry: TelemetryConfig::FACTORY,
             }
         );
         DeviceConfig::FACTORY.validate().unwrap();
@@ -641,6 +676,7 @@ mod tests {
                         firehose_mode: case.mode.expect("mode"),
                     },
                     owner: Owner::EMPTY,
+                    telemetry: TelemetryConfig::FACTORY,
                 };
                 assert_eq!(cfg.validate(), Ok(()), "case: {}", case.name);
             } else {
@@ -751,6 +787,23 @@ mod tests {
         assert_eq!(got.owner.short_bytes(), b"ab");
         assert_eq!(got.owner.long_bytes(), b"Ada");
         assert_eq!(got.owner.public_key_bytes(), &[0xAB; 32]);
+    }
+
+    #[test]
+    fn persist_telemetry_round_trip() {
+        let cfg = DeviceConfig {
+            telemetry: TelemetryConfig {
+                enabled: false,
+                device_update_interval_secs: 900,
+            },
+            ..DeviceConfig::FACTORY
+        };
+        let mut buf = [0u8; PERSIST_MAX];
+        let n = cfg.encode_persist(&mut buf).unwrap();
+        assert_eq!(
+            DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
+            cfg
+        );
     }
 
     #[test]

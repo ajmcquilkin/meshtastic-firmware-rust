@@ -140,6 +140,18 @@ impl Broadcast {
             self.next = Some(now.saturating_add_millis(self.policy.interval_ms));
         }
     }
+
+    pub fn arm(&mut self, at: Instant) {
+        self.next = Some(at);
+    }
+
+    pub fn clear_next(&mut self) {
+        self.next = None;
+    }
+
+    pub fn set_interval_ms(&mut self, interval_ms: u64) {
+        self.policy.interval_ms = interval_ms;
+    }
 }
 
 #[cfg(test)]

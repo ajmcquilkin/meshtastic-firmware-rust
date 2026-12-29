@@ -2,6 +2,7 @@
 #![no_std]
 #![no_main]
 
+mod battery;
 mod board;
 mod client;
 mod clock;
@@ -23,6 +24,9 @@ use embassy_executor::Spawner;
 use embassy_net::{Config, StackResources};
 use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::rng::Rng;
+use embassy_nrf::saadc::{
+    ChannelConfig, Config as SaadcConfig, Gain, Reference, Resolution, Saadc,
+};
 use embassy_nrf::spim::{self, Spim};
 use embassy_nrf::wdt::{self, HaltConfig, SleepConfig, Watchdog};
 use embassy_nrf::{bind_interrupts, peripherals};
@@ -48,6 +52,7 @@ bind_interrupts!(struct Irqs {
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
     USBD => embassy_nrf::usb::InterruptHandler<peripherals::USBD>;
     CLOCK_POWER => embassy_nrf::usb::vbus_detect::InterruptHandler;
+    SAADC => embassy_nrf::saadc::InterruptHandler;
 });
 
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
@@ -157,7 +162,14 @@ async fn main(spawner: Spawner) {
         preamble_symbols: 8,
         cad_symbols: 4,
     };
-    let mut node: Node<ChannelCipher, BoardStore, HwRng> =
+    let mut saadc_cfg = SaadcConfig::default();
+    saadc_cfg.resolution = Resolution::_12BIT;
+    let mut ch = ChannelConfig::single_ended(p.P0_05);
+    ch.gain = Gain::GAIN1_5;
+    ch.reference = Reference::INTERNAL;
+    let saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch]);
+    device::spawn_or_reset(&spawner, spawner.spawn(battery::sample_task(saadc)));
+    let mut node: Node<ChannelCipher, BoardStore, HwRng, battery::SaadcBattery> =
         Node::new(self_num, modem, cipher, BoardStore::new(), hw_rng);
     let lora_spi = Spim::new(
         p.TWISPI1,
