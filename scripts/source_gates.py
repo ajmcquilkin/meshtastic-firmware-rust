@@ -590,6 +590,135 @@ def check_proto_isolation() -> int:
     return errors
 
 
+STOCK_PARITY = ROOT / "stock-parity.toml"
+SCENARIO_REQUIRED = ("name", "stock_version", "stock_file", "stock_line", "kind")
+DIVERGENCE_REQUIRED = (
+    "name",
+    "baseline",
+    "baseline_file",
+    "baseline_line",
+    "develop_file",
+    "develop_line",
+    "rationale",
+)
+
+
+def toml_tables(text: str, header: str) -> list[dict[str, str]]:
+    tables: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    in_multiline = False
+    ml_key = ""
+    ml_val: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if in_multiline:
+            if line.endswith('"""') or line == '"""':
+                ml_val.append(line[: -3] if line.endswith('"""') else line)
+                if current is not None:
+                    current[ml_key] = "\n".join(ml_val).strip()
+                in_multiline = False
+                continue
+            ml_val.append(line)
+            continue
+        if line == header:
+            current = {}
+            tables.append(current)
+            continue
+        if current is None or not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, rest = line.partition("=")
+        key = key.strip()
+        rest = rest.strip()
+        if rest.startswith('"""'):
+            rest = rest[3:]
+            if rest.endswith('"""') and len(rest) >= 3:
+                current[key] = rest[:-3].strip()
+            else:
+                in_multiline = True
+                ml_key = key
+                ml_val = [rest] if rest else []
+            continue
+        current[key] = rest.strip().strip('"')
+    return tables
+
+
+def check_stock_parity() -> int:
+    if not STOCK_PARITY.is_file():
+        fail("missing stock-parity.toml")
+        return 1
+    text = STOCK_PARITY.read_text(encoding="utf-8")
+    errors = 0
+    if 'baseline = "2.7.26"' not in text:
+        fail("stock-parity.toml must pin baseline = \"2.7.26\"")
+        errors += 1
+    scenarios = toml_tables(text, "[[scenarios]]")
+    if not scenarios:
+        fail("stock-parity.toml needs [[scenarios]]")
+        errors += 1
+    kinds = {s.get("kind") for s in scenarios}
+    if "router-timing" not in kinds or "relay-rules" not in kinds:
+        fail("stock-parity.toml needs router-timing and relay-rules scenarios")
+        errors += 1
+    for i, table in enumerate(scenarios):
+        missing = [k for k in SCENARIO_REQUIRED if not table.get(k)]
+        if missing:
+            fail(f"stock-parity.toml scenario {i}: missing {missing}")
+            errors += 1
+    for i, table in enumerate(toml_tables(text, "[[divergences]]")):
+        missing = [k for k in DIVERGENCE_REQUIRED if not table.get(k)]
+        if missing:
+            fail(f"stock-parity.toml divergence {i}: missing {missing}")
+            errors += 1
+        if table.get("baseline") != "2.7.26":
+            fail(f"stock-parity.toml divergence {i}: baseline must be 2.7.26")
+            errors += 1
+    return errors
+
+
+RAK_POLICY_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "shells/rak4631/src/lora.rs:cad_then_tx",
+        "shells/rak4631/src/lora.rs:cad_retry_loop",
+    }
+)
+RAK_POLICY_PATTERNS = (
+    (re.compile(r"\bcad_then_tx\b"), "cad_then_tx"),
+    (re.compile(r"\bfor round in 0\.\."), "cad_retry_loop"),
+    (re.compile(r"\bChannelBusy\b"), "ChannelBusy"),
+    (re.compile(r"\btx_after\b"), "tx_after"),
+    (re.compile(r"\bCLIENT_RELAY_OFFSET"), "CLIENT_RELAY_OFFSET"),
+    (re.compile(r"\bcw_from_snr\b"), "cw_from_snr"),
+    (re.compile(r"\bslot_time_ms\b"), "slot_time_ms"),
+)
+
+
+def check_rak_policy_allowlist() -> int:
+    src = ROOT / "shells" / "rak4631" / "src"
+    if not src.is_dir():
+        fail("missing shells/rak4631/src")
+        return 1
+    hits: set[str] = set()
+    errors = 0
+    for path in sorted(src.glob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        code, _ = scan_rust(path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(code.splitlines(), 1):
+            for regex, name in RAK_POLICY_PATTERNS:
+                if regex.search(line):
+                    key = f"{rel}:{name}"
+                    hits.add(key)
+                    if key not in RAK_POLICY_ALLOWLIST:
+                        fail(f"{rel}:{lineno}: {name} is mesh policy; move to core/ or allowlist")
+                        errors += 1
+    unused = sorted(RAK_POLICY_ALLOWLIST - hits)
+    if unused:
+        fail(f"rak policy allowlist must shrink; unused {unused}")
+        errors += 1
+    return errors
+
+
 GATES: tuple[Gate, ...] = (
     Gate(
         "core-dag",
@@ -650,6 +779,18 @@ GATES: tuple[Gate, ...] = (
         "Raw micropb `_has.set_*` is forbidden outside `core/pb/src/has.rs`",
         check_micropb_has,
         "check_micropb_has",
+    ),
+    Gate(
+        "stock-parity",
+        "Stock timing/relay parity is pinned to Meshtastic 2.7.26 in `stock-parity.toml`; develop/2.8 only as named divergences",
+        check_stock_parity,
+        "check_stock_parity",
+    ),
+    Gate(
+        "rak-policy-allowlist",
+        "Remaining protocol policy in `shells/rak4631` is a shrink-only allowlist",
+        check_rak_policy_allowlist,
+        "check_rak_policy_allowlist",
     ),
 )
 

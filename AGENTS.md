@@ -46,6 +46,8 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `transport-control` | Device control/config/commands are transport-agnostic; USB CDC and TCP `:4403` are thin adapters. Do not put command/config logic in `net.rs` / `usb.rs` | `scripts/source_gates.py` `check_transport_agnostic_control` |
 | `removed-surfaces` | Removed-surface tokens must not return in `shells/rak4631` Rust (scans `shells/rak4631/**/*.rs` only) | `scripts/source_gates.py` `check_removed_surfaces` |
 | `micropb-has` | Raw micropb `_has.set_*` is forbidden outside `core/pb/src/has.rs` | `scripts/source_gates.py` `check_micropb_has` |
+| `stock-parity` | Stock timing/relay parity is pinned to Meshtastic 2.7.26 in `stock-parity.toml`; develop/2.8 only as named divergences | `scripts/source_gates.py` `check_stock_parity` |
+| `rak-policy-allowlist` | Remaining protocol policy in `shells/rak4631` is a shrink-only allowlist | `scripts/source_gates.py` `check_rak_policy_allowlist` |
 | `lints-inheritance` | Every workspace crate declares `[lints]` | `scripts/verify.sh` |
 | `docs-sync` | AGENTS.md crate DAG and rule table match the check registry | `scripts/verify.sh` |
 | `deny-licenses` | License policy via cargo deny | `scripts/verify.sh`; `.github/workflows/ci.yml` |
