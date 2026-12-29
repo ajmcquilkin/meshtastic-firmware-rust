@@ -6,7 +6,7 @@ Excluded from the host workspace. Own `Cargo.lock` and `[lints]`.
 
 ## Hardware map
 
-WisBlock IO SPI to W5100S: SCK `P0.03`, MISO `P0.29`, MOSI `P0.30`, CS `P0.26`, RST `P0.21` (WB_IO3), INT `P0.10` (WB_IO6, NFC pad — crate sets `nfc-pins-as-gpio`). `P1.02` (WB_IO2) must be high for 3V3_S.
+WisBlock IO SPI to W5100S on **SPIM2** (not SPIM3 — nRF52840 erratum 198 corrupts SPIM3 TX): SCK `P0.03`, MISO `P0.29`, MOSI `P0.30`, CS `P0.26`, RST `P0.21` (WB_IO3), INT `P0.10` (WB_IO6, NFC pad — crate sets `nfc-pins-as-gpio`). `P1.02` (WB_IO2) must be high for 3V3_S.
 
 Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K).
 

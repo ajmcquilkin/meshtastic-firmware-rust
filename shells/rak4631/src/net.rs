@@ -33,7 +33,7 @@ pub type NetDevice = Device<'static>;
 
 pub type FlashMutex = Mutex<NoopRawMutex, BlockingAsync<Nvmc<'static>>>;
 
-static WIZNET_STATE: StaticCell<State<2, 2>> = StaticCell::new();
+static WIZNET_STATE: StaticCell<State<8, 8>> = StaticCell::new();
 static FLASH: StaticCell<FlashMutex> = StaticCell::new();
 
 #[embassy_executor::task]
@@ -71,7 +71,9 @@ pub async fn log_task(stack: Stack<'static>) -> ! {
         logbuf::log(b"log client");
         let _ = dump_logs(&mut sock).await;
         loop {
-            logbuf::PULSE.wait().await;
+            // Reap a dead client even if no new log line arrives (PULSE-only wait
+            // left :4404 without a listener after the first disconnect).
+            let _ = embassy_time::with_timeout(Duration::from_secs(1), logbuf::PULSE.wait()).await;
             if dump_logs(&mut sock).await.is_err() {
                 break;
             }
@@ -85,7 +87,7 @@ pub async fn http_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
     let mut tx_buf = [0u8; 2048];
     loop {
         let mut sock = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
-        sock.set_timeout(Some(Duration::from_secs(30)));
+        sock.set_timeout(Some(Duration::from_secs(120)));
         if sock.accept(80).await.is_err() {
             Timer::after(Duration::from_millis(100)).await;
             continue;
@@ -117,7 +119,7 @@ pub async fn http_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
             handle_ota(&mut sock, head, flash).await;
         } else if head.starts_with(b"POST /reboot") {
             let _ = write_http(&mut sock, b"200 OK", b"text/plain", b"reboot\n").await;
-            Timer::after(Duration::from_millis(50)).await;
+            finish_http(&mut sock).await;
             cortex_m::peripheral::SCB::sys_reset();
         } else if head.starts_with(b"GET / ")
             || head.starts_with(b"GET /HTTP")
@@ -127,6 +129,7 @@ pub async fn http_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
         } else {
             let _ = write_http(&mut sock, b"404 Not Found", b"text/plain", b"not found\n").await;
         }
+        finish_http(&mut sock).await;
     }
 }
 
@@ -252,6 +255,7 @@ async fn write_status(sock: &mut TcpSocket<'_>, stack: Stack<'static>) -> Result
 }
 
 async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static FlashMutex) {
+    sock.set_timeout(None);
     let Some(len) = content_length(first) else {
         let _ = write_http(
             sock,
@@ -361,8 +365,15 @@ async fn handle_ota(sock: &mut TcpSocket<'_>, first: &[u8], flash: &'static Flas
     }
     logbuf::log(b"ota marked");
     let _ = write_http(sock, b"200 OK", b"text/plain", b"updated; rebooting\n").await;
-    Timer::after(Duration::from_millis(100)).await;
+    finish_http(sock).await;
     cortex_m::peripheral::SCB::sys_reset();
+}
+
+async fn finish_http(sock: &mut TcpSocket<'_>) {
+    // Dropping TcpSocket aborts (RST) and can discard an unflushed response.
+    let _ = sock.flush().await;
+    sock.close();
+    let _ = sock.flush().await;
 }
 
 fn body_after(head: &[u8]) -> Option<&[u8]> {
