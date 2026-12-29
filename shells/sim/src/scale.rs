@@ -3,9 +3,43 @@ use mesh_node::SendError;
 use mesh_wire::{Destination, Hops, PacketId};
 
 use crate::metrics::Metrics;
-use crate::slotted::SlottedTxSpec;
+use crate::slotted::{SlottedTxSpec, mix_permille};
 use crate::topology::GeomSpec;
 use crate::{Instant, geometric_topology};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetrySpec {
+    pub enabled: bool,
+    pub stock_permille: u16,
+}
+
+impl RetrySpec {
+    pub const OFF: Self = Self {
+        enabled: false,
+        stock_permille: 0,
+    };
+
+    pub const ALL: Self = Self {
+        enabled: true,
+        stock_permille: 0,
+    };
+
+    pub const MIX_50: Self = Self {
+        enabled: true,
+        stock_permille: 500,
+    };
+
+    pub fn enabled_for(self, i: usize, seed: u32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        mix_permille(i, seed) >= u32::from(self.stock_permille.min(1000))
+    }
+
+    pub const fn tx_bound(self) -> u64 {
+        if self.enabled { 2 } else { 1 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScaleSpec {
@@ -15,6 +49,7 @@ pub struct ScaleSpec {
     pub until_ms: u64,
     pub event_cap: u64,
     pub slotted: SlottedTxSpec,
+    pub retry: RetrySpec,
 }
 
 impl ScaleSpec {
@@ -30,6 +65,15 @@ impl ScaleSpec {
             until_ms: Self::DEFAULT_UNTIL_MS,
             event_cap: Self::DEFAULT_EVENT_CAP,
             slotted: SlottedTxSpec::OFF,
+            retry: RetrySpec::OFF,
+        }
+    }
+
+    pub fn with_degree(self, mean_degree: u32) -> Self {
+        Self {
+            geom: GeomSpec::mesh(self.geom.n, self.geom.seed, mean_degree)
+                .with_loss_delay(self.geom.loss_percent, self.geom.delay_ms),
+            ..self
         }
     }
 
@@ -43,6 +87,10 @@ impl ScaleSpec {
     pub const fn with_slotted(self, slotted: SlottedTxSpec) -> Self {
         Self { slotted, ..self }
     }
+
+    pub const fn with_retry(self, retry: RetrySpec) -> Self {
+        Self { retry, ..self }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +102,7 @@ pub struct ScaleOutcome {
 pub fn run_scale(spec: ScaleSpec) -> Result<ScaleOutcome, SendError> {
     let mut sim = geometric_topology(spec.geom);
     sim.set_slotted(spec.slotted);
+    sim.set_retry(spec.retry);
     sim.set_event_cap(spec.event_cap);
     let flood_id = sim.send_text(
         spec.source,
@@ -98,6 +147,7 @@ mod tests {
                 until_ms: 60_000,
                 event_cap: 2_000_000,
                 slotted: SlottedTxSpec::OFF,
+                retry: RetrySpec::OFF,
             }
         );
         let graph = GeomGraph::generate(spec.geom);
@@ -124,6 +174,7 @@ mod tests {
             until_ms: 5_000,
             event_cap: 50_000,
             slotted: SlottedTxSpec::OFF,
+            retry: RetrySpec::OFF,
         };
         assert_eq!(GeomGraph::generate(spec.geom).edges.len(), 1);
         let a = run_scale(spec).expect("a");
@@ -133,5 +184,78 @@ mod tests {
         assert_eq!(a.metrics.component, 2);
         assert_eq!(a.metrics.delivery_denom, 1);
         assert!(!a.metrics.truncated);
+    }
+
+    #[test]
+    fn retry_enabled_for_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            spec: RetrySpec,
+            i: usize,
+            seed: u32,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "off",
+                spec: RetrySpec::OFF,
+                i: 0,
+                seed: 1,
+                want: false,
+            },
+            Case {
+                name: "all_on",
+                spec: RetrySpec::ALL,
+                i: 3,
+                seed: 7,
+                want: true,
+            },
+            Case {
+                name: "mix50_matches_unslotted_split",
+                spec: RetrySpec::MIX_50,
+                i: 0,
+                seed: 1,
+                want: mix_permille(0, 1) >= 500,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                case.spec.enabled_for(case.i, case.seed),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn retry_tx_bound_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            spec: RetrySpec,
+            want: u64,
+        }
+        let cases = [
+            Case {
+                name: "off",
+                spec: RetrySpec::OFF,
+                want: 1,
+            },
+            Case {
+                name: "all",
+                spec: RetrySpec::ALL,
+                want: 2,
+            },
+            Case {
+                name: "mix50",
+                spec: RetrySpec::MIX_50,
+                want: 2,
+            },
+        ];
+        for case in cases {
+            assert_eq!(case.spec.tx_bound(), case.want, "{}", case.name);
+        }
     }
 }

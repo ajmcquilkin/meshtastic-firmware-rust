@@ -77,6 +77,14 @@ impl SlottedTxSpec {
         ntp_error_us: NTP_ERROR_US,
     };
 
+    pub const MIX_50: Self = Self {
+        enabled: true,
+        unslotted_permille: 500,
+        ntp_permille: 0,
+        gps_error_us: GPS_PPS_ERROR_US,
+        ntp_error_us: NTP_ERROR_US,
+    };
+
     pub fn clock_for(self, i: usize, seed: u32) -> NodeClock {
         if !self.enabled {
             return NodeClock::Unslotted;
@@ -96,6 +104,10 @@ impl SlottedTxSpec {
             }
         }
     }
+}
+
+pub fn mix_permille(i: usize, seed: u32) -> u32 {
+    clock_mix(i, seed)
 }
 
 fn clock_mix(i: usize, seed: u32) -> u32 {
