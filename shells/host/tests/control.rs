@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::{
-    ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset,
+    ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset, Owner,
     RamConfigStore, RegionCode,
 };
 use mesh_shell_shared::contract::{
@@ -34,8 +34,8 @@ impl Device for HostDevice {
     fn lora_snr_quarter(&self) -> i8 {
         0
     }
-    fn queue_text(&mut self, text: &[u8]) -> Result<(), ControlError> {
-        if text.is_empty() {
+    fn queue_packet(&mut self, pkt: mesh_data::ClientPacket<'_>) -> Result<(), ControlError> {
+        if pkt.channel != 0 {
             return Err(ControlError::Invalid);
         }
         self.queued = self.queued.saturating_add(1);
@@ -58,6 +58,7 @@ fn armed() -> DeviceConfig {
             tx_enabled: true,
             region: RegionCode::EU_868,
             modem_preset: ModemPreset::SHORT_FAST,
+            hop_limit: mesh_data::HOP_LIMIT_DEFAULT,
         },
         ..DeviceConfig::FACTORY
     }
@@ -108,4 +109,19 @@ fn host_config_ext_set_get_persist_and_stock_does_not_own_it() {
     let rebooted = HostDevice::new(dev.store);
     assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
     assert_eq!(rebooted.config().lora.region, RegionCode::EU_868);
+}
+
+#[test]
+fn host_set_owner_persists_across_reboot() {
+    let mut dev = HostDevice::new(RamConfigStore::new());
+    let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
+    assert_eq!(
+        handle(&mut dev, Command::SetOwner(owner)),
+        Ok(Outcome::OwnerSet)
+    );
+    assert_eq!(dev.config().owner, owner);
+    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    assert_eq!(dev.config().owner, owner);
+    let rebooted = HostDevice::new(dev.store);
+    assert_eq!(rebooted.config().owner, owner);
 }

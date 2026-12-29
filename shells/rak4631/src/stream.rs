@@ -160,7 +160,10 @@ async fn apply_phone<P: Port>(
 ) -> Result<(), ()> {
     let cmd = to_command_bytes(payload).map_err(|_| ())?;
     let outcome = handle(dev, cmd).map_err(|_| ())?;
-    if matches!(outcome, Outcome::ConfigSet | Outcome::Reboot) {
+    if matches!(
+        outcome,
+        Outcome::ConfigSet | Outcome::OwnerSet | Outcome::Reboot
+    ) {
         persist::save(flash, &dev.config()).await.map_err(|_| ())?;
     }
     write_phone_outcome(port, dev, outcome).await?;

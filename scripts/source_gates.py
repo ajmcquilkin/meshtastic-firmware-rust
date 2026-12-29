@@ -385,6 +385,9 @@ REMOVED_SURFACES = (
     (re.compile(r"\bHttpKind\b"), "HttpKind"),
     (re.compile(r"HTTP/1\.0"), "HTTP/1.0"),
     (re.compile(r"accept\(80\)"), "accept(80)"),
+    (re.compile(r"rak4631-up"), "rak4631-up"),
+    (re.compile(r"\bSendText\b"), "SendText"),
+    (re.compile(r"\bqueue_text\b"), "queue_text"),
 )
 
 MESHTASTIC_PROTO_PREFIX = "third_party/meshtastic-protobufs/"

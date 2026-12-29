@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::{
-    ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset,
+    ConfigExt, ConfigKind, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset, Owner,
     RamConfigStore, RegionCode,
 };
 use mesh_shell_shared::contract::{
@@ -34,8 +34,8 @@ impl Device for SimDevice {
     fn lora_snr_quarter(&self) -> i8 {
         0
     }
-    fn queue_text(&mut self, text: &[u8]) -> Result<(), ControlError> {
-        if text.is_empty() {
+    fn queue_packet(&mut self, pkt: mesh_data::ClientPacket<'_>) -> Result<(), ControlError> {
+        if pkt.channel != 0 {
             return Err(ControlError::Invalid);
         }
         self.queued = self.queued.saturating_add(1);
@@ -58,6 +58,7 @@ fn armed() -> DeviceConfig {
             tx_enabled: true,
             region: RegionCode::US,
             modem_preset: ModemPreset::LONG_FAST,
+            hop_limit: mesh_data::HOP_LIMIT_DEFAULT,
         },
         ..DeviceConfig::FACTORY
     }
@@ -86,7 +87,18 @@ fn sim_config_set_get_validate_persist() {
     assert_eq!(
         handle(
             &mut SimDevice::new(RamConfigStore::new()),
-            Command::SendText(b"")
+            Command::SendPacket(mesh_data::ClientPacket {
+                to: u32::MAX,
+                channel: 1,
+                id: 0,
+                hop_limit: 3,
+                want_ack: false,
+                data: mesh_data::Data {
+                    portnum: mesh_data::PortNum::TEXT_MESSAGE_APP,
+                    payload: b"x",
+                    ..mesh_data::Data::default()
+                },
+            })
         ),
         Err(ControlError::Invalid)
     );
@@ -112,4 +124,19 @@ fn sim_config_ext_set_get_persist_and_stock_does_not_own_it() {
     let rebooted = SimDevice::new(dev.store);
     assert_eq!(rebooted.config().ext.firehose_mode, FirehoseMode::ALL);
     assert!(rebooted.config().lora.tx_enabled);
+}
+
+#[test]
+fn sim_set_owner_persists_across_reboot() {
+    let mut dev = SimDevice::new(RamConfigStore::new());
+    let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
+    assert_eq!(
+        handle(&mut dev, Command::SetOwner(owner)),
+        Ok(Outcome::OwnerSet)
+    );
+    assert_eq!(dev.config().owner, owner);
+    handle(&mut dev, Command::SetConfig(armed())).unwrap();
+    assert_eq!(dev.config().owner, owner);
+    let rebooted = SimDevice::new(dev.store);
+    assert_eq!(rebooted.config().owner, owner);
 }

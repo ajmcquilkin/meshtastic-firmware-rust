@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use mesh_data::{
-    ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, MESHRS_VERSION, MeshrsFromRadio,
-    MeshrsToRadio, PersistError, ToRadio, WANT_CONFIG_FRAMES, decode_meshrs_to_radio,
-    encode_from_radio, encode_from_radio_id, encode_meshrs_from_radio,
+    ClientPacket, ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, MESHRS_VERSION,
+    MeshrsFromRadio, MeshrsToRadio, Owner, PersistError, ToRadio, WANT_CONFIG_FRAMES,
+    decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id, encode_meshrs_from_radio,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,8 @@ pub enum ControlError {
 pub enum Command<'a> {
     SetConfig(DeviceConfig),
     GetConfig(ConfigKind),
-    SendText(&'a [u8]),
+    SendPacket(ClientPacket<'a>),
+    SetOwner(Owner),
     Reboot,
     WantConfig(u32),
     Heartbeat,
@@ -29,6 +30,7 @@ pub enum Outcome {
     ConfigSet,
     Config,
     Queued,
+    OwnerSet,
     Reboot,
     ConfigNonce(u32),
     Heartbeat,
@@ -54,7 +56,7 @@ pub trait Device {
     fn set_config(&mut self, cfg: DeviceConfig) -> Result<(), ControlError>;
     fn lora_rssi_dbm(&self) -> i16;
     fn lora_snr_quarter(&self) -> i8;
-    fn queue_text(&mut self, text: &[u8]) -> Result<(), ControlError>;
+    fn queue_packet(&mut self, pkt: ClientPacket<'_>) -> Result<(), ControlError>;
     fn snapshot_logs(&self, out: &mut [u8]) -> usize;
     fn node_num(&self) -> u32;
     fn ipv4(&self) -> Option<[u8; 4]>;
@@ -70,12 +72,19 @@ pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, Contr
             Ok(Outcome::ConfigSet)
         }
         Command::GetConfig(ConfigKind::Lora) => Ok(Outcome::Config),
-        Command::SendText(text) => {
-            if text.is_empty() {
+        Command::SendPacket(pkt) => {
+            if pkt.channel != 0 {
                 return Err(ControlError::Invalid);
             }
-            dev.queue_text(text)?;
+            dev.queue_packet(pkt)?;
             Ok(Outcome::Queued)
+        }
+        Command::SetOwner(owner) => {
+            let mut live = dev.config();
+            live.owner = owner;
+            live.validate().map_err(map_persist)?;
+            dev.set_config(live)?;
+            Ok(Outcome::OwnerSet)
         }
         Command::Reboot => Ok(Outcome::Reboot),
         Command::WantConfig(id) => Ok(Outcome::ConfigNonce(id)),
@@ -131,7 +140,8 @@ pub fn from_to_radio(msg: ToRadio<'_>) -> Result<Command<'_>, ControlError> {
     match msg {
         ToRadio::SetConfig(cfg) => Ok(Command::SetConfig(cfg)),
         ToRadio::GetConfig(kind) => Ok(Command::GetConfig(kind)),
-        ToRadio::SendText(text) => Ok(Command::SendText(text)),
+        ToRadio::Packet(pkt) => Ok(Command::SendPacket(pkt)),
+        ToRadio::SetOwner(owner) => Ok(Command::SetOwner(owner)),
         ToRadio::Reboot { seconds } if seconds >= 0 => Ok(Command::Reboot),
         ToRadio::Reboot { .. } => Err(ControlError::Invalid),
         ToRadio::WantConfig(id) => Ok(Command::WantConfig(id)),
@@ -149,7 +159,7 @@ pub fn encode_phone_outcome<D: Device>(
         Outcome::ConfigSet | Outcome::Config => {
             encode_from_radio(FromRadio::Config(dev.config()), out)
         }
-        Outcome::Queued | Outcome::Heartbeat | Outcome::Disconnect => Ok(0),
+        Outcome::Queued | Outcome::Heartbeat | Outcome::Disconnect | Outcome::OwnerSet => Ok(0),
         Outcome::Reboot => encode_from_radio(FromRadio::Rebooted, out),
         Outcome::ConfigNonce(id) => encode_from_radio(FromRadio::ConfigComplete(id), out),
     }
@@ -164,7 +174,10 @@ pub fn encode_want_config_frames<D: Device>(
     let msgs = [
         FromRadio::MyInfo { node_num: node },
         FromRadio::Metadata,
-        FromRadio::NodeInfo { node_num: node },
+        FromRadio::NodeInfo {
+            node_num: node,
+            owner: dev.config().owner,
+        },
         FromRadio::Config(dev.config()),
         FromRadio::ChannelPrimary,
         FromRadio::ConfigComplete(nonce),
@@ -214,8 +227,9 @@ mod tests {
         ConfigExt, ConfigStore, DecodedFromRadio, FirehoseMode, FrameDecoder, FrameKind,
         LoRaConfig, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore, RegionCode,
         WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
-        encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
-        encode_to_radio_set_config, encode_to_radio_text, encode_to_radio_want_config,
+        encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
+        encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_owner,
+        encode_to_radio_want_config,
     };
     use std::vec::Vec;
 
@@ -260,14 +274,14 @@ mod tests {
         fn lora_snr_quarter(&self) -> i8 {
             self.snr_q
         }
-        fn queue_text(&mut self, text: &[u8]) -> Result<(), ControlError> {
+        fn queue_packet(&mut self, pkt: ClientPacket<'_>) -> Result<(), ControlError> {
             if self.fail_long {
                 return Err(ControlError::PayloadTooLong);
             }
             if self.busy {
                 return Err(ControlError::Busy);
             }
-            self.queued.push(text.to_vec());
+            self.queued.push(pkt.data.payload.to_vec());
             Ok(())
         }
         fn snapshot_logs(&self, out: &mut [u8]) -> usize {
@@ -302,6 +316,7 @@ mod tests {
                 tx_enabled: true,
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: mesh_data::HOP_LIMIT_DEFAULT,
             },
             ..DeviceConfig::FACTORY
         }
@@ -353,7 +368,23 @@ mod tests {
             ip: Some([192, 168, 2, 5]),
             ..Fake::default()
         };
-        let payload = phone_cmd(|b| encode_to_radio_text(b"ping", b));
+        let payload = phone_cmd(|b| {
+            encode_to_radio_packet(
+                ClientPacket {
+                    to: u32::MAX,
+                    channel: 0,
+                    id: 0,
+                    hop_limit: 3,
+                    want_ack: false,
+                    data: mesh_data::Data {
+                        portnum: mesh_data::PortNum::TEXT_MESSAGE_APP,
+                        payload: b"ping",
+                        ..mesh_data::Data::default()
+                    },
+                },
+                b,
+            )
+        });
         assert_eq!(drive_phone(&mut fake, &payload), Ok(Outcome::Queued));
         let payload = phone_cmd(|b| encode_to_radio_reboot(1, b));
         assert_eq!(drive_phone(&mut fake, &payload), Ok(Outcome::Reboot));
@@ -379,18 +410,33 @@ mod tests {
             fail_long: true,
             ..Fake::default()
         };
+        let pkt = ClientPacket {
+            to: u32::MAX,
+            channel: 0,
+            id: 0,
+            hop_limit: 3,
+            want_ack: false,
+            data: mesh_data::Data {
+                portnum: mesh_data::PortNum::TEXT_MESSAGE_APP,
+                payload: b"x",
+                ..mesh_data::Data::default()
+            },
+        };
         assert_eq!(
-            handle(&mut fake, Command::SendText(b"x")),
+            handle(&mut fake, Command::SendPacket(pkt)),
             Err(ControlError::PayloadTooLong)
         );
         fake.fail_long = false;
         fake.busy = true;
         assert_eq!(
-            handle(&mut fake, Command::SendText(b"x")),
+            handle(&mut fake, Command::SendPacket(pkt)),
             Err(ControlError::Busy)
         );
         assert_eq!(
-            handle(&mut fake, Command::SendText(b"")),
+            handle(
+                &mut fake,
+                Command::SendPacket(ClientPacket { channel: 1, ..pkt })
+            ),
             Err(ControlError::Invalid)
         );
     }
@@ -512,6 +558,23 @@ mod tests {
             handle_meshrs(&mut Fake::default(), MeshrsCommand::Hello { version: 0 }),
             Err(ControlError::Invalid)
         );
+    }
+
+    #[test]
+    fn set_owner_persists_and_stock_config_keeps_it() {
+        let mut fake = Fake::default();
+        let owner = Owner::from_bytes(b"ab", b"Ada", &[0x42; 32]).unwrap();
+        let payload = phone_cmd(|b| encode_to_radio_set_owner(owner, b));
+        assert_eq!(drive_phone(&mut fake, &payload), Ok(Outcome::OwnerSet));
+        assert_eq!(fake.config().owner, owner);
+        handle(&mut fake, Command::SetConfig(armed())).unwrap();
+        assert_eq!(fake.config().owner, owner);
+        let store = fake.store;
+        let rebooted = Fake {
+            store,
+            ..Fake::default()
+        };
+        assert_eq!(rebooted.config().owner, owner);
     }
 
     #[test]

@@ -10,9 +10,10 @@ mod run;
 pub mod sx1262;
 pub mod udp_mesh;
 
+use mesh_data::Owner;
 use mesh_node::{ClassifiedRx, Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
-use mesh_wire::{Frame, PacketId};
+use mesh_wire::{Frame, Hops, PacketId};
 
 pub use mux::MuxRadio;
 pub use run::run;
@@ -56,6 +57,15 @@ pub trait ClientInterface {
     fn hear(&mut self, rx: ClassifiedRx<'_>) {
         let _ = rx;
     }
+    fn node_config(&self) -> Option<NodeSettings> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeSettings {
+    pub max_hop_limit: Hops,
+    pub owner: Owner,
 }
 
 #[cfg(test)]
@@ -92,12 +102,7 @@ mod tests {
     }
     impl ClientInterface for StubClient {
         async fn next_request(&mut self) -> Outgoing<'_> {
-            Outgoing {
-                dest: Destination::BROADCAST,
-                hop_limit: Hops::DEFAULT,
-                want_ack: false,
-                payload: b"",
-            }
+            Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"")
         }
         fn on_request_result(&mut self, result: Result<PacketId, SendError>) {
             self.last = Some(result);

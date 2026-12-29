@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use crate::config::{DeviceConfig, LoRaConfig, ModemPreset, PersistError, RegionCode};
-use crate::{DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
+use crate::config::{DeviceConfig, LoRaConfig, ModemPreset, Owner, PersistError, RegionCode};
+use crate::{Data, DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
 use mesh_pb::meshtastic_ as pb;
 use micropb::MessageDecode;
 
@@ -11,7 +11,6 @@ pub const HEADER_LEN: usize = 4;
 pub const MAX_TO_FROM_RADIO: usize = 512;
 
 const ADMIN_PORT: u32 = 6;
-const TEXT_PORT: u32 = 1;
 const CONFIG_LORA: u32 = 5;
 pub const HW_MODEL_RAK4631: u32 = 9;
 pub const CHANNEL_ROLE_PRIMARY: u32 = 1;
@@ -75,26 +74,64 @@ impl ConfigKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientPacket<'a> {
+    pub to: u32,
+    pub channel: u32,
+    pub id: u32,
+    pub hop_limit: u32,
+    pub want_ack: bool,
+    pub data: Data<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingError {
+    None,
+    MaxRetransmit,
+}
+
+impl RoutingError {
+    pub const NONE: Self = Self::None;
+    pub const MAX_RETRANSMIT: Self = Self::MaxRetransmit;
+
+    pub const fn from_u32(n: u32) -> Option<Self> {
+        match n {
+            0 => Some(Self::None),
+            5 => Some(Self::MaxRetransmit),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::MaxRetransmit => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToRadio<'a> {
     WantConfig(u32),
     Disconnect,
     Heartbeat { nonce: u32 },
-    SendText(&'a [u8]),
+    Packet(ClientPacket<'a>),
     SetConfig(DeviceConfig),
     GetConfig(ConfigKind),
+    SetOwner(Owner),
     Reboot { seconds: i32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromRadio<'a> {
     MyInfo { node_num: u32 },
-    NodeInfo { node_num: u32 },
+    NodeInfo { node_num: u32, owner: Owner },
     Metadata,
     Config(DeviceConfig),
     ChannelPrimary,
     LogRecord(&'a [u8]),
     ConfigComplete(u32),
     Rebooted,
+    Packet(ClientPacket<'a>),
 }
 
 pub fn decode_to_radio(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
@@ -116,11 +153,29 @@ fn decode_packet(src: &[u8], pkt: pb::MeshPacket) -> Result<ToRadio<'_>, DecodeE
         return Err(DecodeError::BadWireType);
     };
     let payload = borrow_bytes(src, data.payload.as_slice());
-    match data.portnum.0 {
-        TEXT_PORT => Ok(ToRadio::SendText(payload)),
-        ADMIN_PORT => decode_admin(payload),
-        _ => Err(DecodeError::BadWireType),
+    if data.portnum.0 == ADMIN_PORT
+        && let Ok(admin) = decode_admin(payload)
+    {
+        return Ok(admin);
     }
+    Ok(ToRadio::Packet(ClientPacket {
+        to: pkt.to,
+        channel: pkt.channel,
+        id: pkt.id,
+        hop_limit: pkt.hop_limit,
+        want_ack: pkt.want_ack,
+        data: Data {
+            portnum: PortNum::from_u32(data.portnum.0),
+            payload,
+            want_response: data.want_response,
+            dest: data.dest,
+            source: data.source,
+            request_id: data.request_id,
+            reply_id: data.reply_id,
+            emoji: data.emoji,
+            bitfield: data.bitfield,
+        },
+    }))
 }
 
 fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
@@ -137,8 +192,20 @@ fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
         Some(pb::AdminMessage_::PayloadVariant::SetConfig(cfg)) => {
             Ok(ToRadio::SetConfig(device_config_from_pb(&cfg)?))
         }
+        Some(pb::AdminMessage_::PayloadVariant::SetOwner(user)) => {
+            Ok(ToRadio::SetOwner(owner_from_user(&user)?))
+        }
         _ => Err(DecodeError::BadWireType),
     }
+}
+
+fn owner_from_user(user: &pb::User) -> Result<Owner, DecodeError> {
+    Owner::from_bytes(
+        user.short_name.as_bytes(),
+        user.long_name.as_bytes(),
+        user.public_key.as_slice(),
+    )
+    .map_err(map_persist)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +264,8 @@ pub fn encode_from_radio_id(
                 my_node_num: node_num,
             }))
         }
-        FromRadio::NodeInfo { node_num } => Some(pb::FromRadio_::PayloadVariant::NodeInfo(
-            node_info_to_pb(node_num)?,
+        FromRadio::NodeInfo { node_num, owner } => Some(pb::FromRadio_::PayloadVariant::NodeInfo(
+            node_info_to_pb(node_num, owner)?,
         )),
         FromRadio::Metadata => Some(pb::FromRadio_::PayloadVariant::Metadata(
             device_metadata_to_pb()?,
@@ -218,6 +285,9 @@ pub fn encode_from_radio_id(
             Some(pb::FromRadio_::PayloadVariant::ConfigCompleteId(nonce))
         }
         FromRadio::Rebooted => Some(pb::FromRadio_::PayloadVariant::Rebooted(true)),
+        FromRadio::Packet(pkt) => Some(pb::FromRadio_::PayloadVariant::Packet(
+            client_packet_to_pb(pkt)?,
+        )),
     };
     encode_pb(
         &pb::FromRadio {
@@ -244,8 +314,65 @@ pub fn encode_to_radio_heartbeat(nonce: u32, out: &mut [u8]) -> Result<usize, En
     encode_pb(&msg, out)
 }
 
-pub fn encode_to_radio_text(text: &[u8], out: &mut [u8]) -> Result<usize, EncodeError> {
-    encode_to_radio_decoded(PortNum::TEXT_MESSAGE_APP, text, out)
+pub fn encode_to_radio_packet(pkt: ClientPacket<'_>, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let msg = pb::ToRadio {
+        payload_variant: Some(pb::ToRadio_::PayloadVariant::Packet(client_packet_to_pb(
+            pkt,
+        )?)),
+    };
+    encode_pb(&msg, out)
+}
+
+pub fn encode_routing(err: RoutingError, out: &mut [u8]) -> Result<usize, EncodeError> {
+    encode_pb(
+        &pb::Routing {
+            variant: Some(pb::Routing_::Variant::ErrorReason(pb::Routing_::Error(
+                err.as_u32(),
+            ))),
+        },
+        out,
+    )
+}
+
+pub fn decode_routing(bytes: &[u8]) -> Result<RoutingError, DecodeError> {
+    if bytes.is_empty() {
+        return Ok(RoutingError::None);
+    }
+    let mut msg = pb::Routing::default();
+    msg.decode_from_bytes(bytes).map_err(map_decode)?;
+    match msg.variant {
+        Some(pb::Routing_::Variant::ErrorReason(e)) => {
+            RoutingError::from_u32(e.0).ok_or(DecodeError::BadWireType)
+        }
+        None => Ok(RoutingError::None),
+    }
+}
+
+fn client_packet_to_pb(pkt: ClientPacket<'_>) -> Result<pb::MeshPacket, EncodeError> {
+    if pkt.data.payload.len() > crate::MAX_PAYLOAD {
+        return Err(EncodeError::PayloadTooLong);
+    }
+    let data = pb::Data {
+        portnum: pb::PortNum(pkt.data.portnum.as_u32()),
+        payload: heapless::Vec::from_slice(pkt.data.payload)
+            .map_err(|_| EncodeError::PayloadTooLong)?,
+        want_response: pkt.data.want_response,
+        dest: pkt.data.dest,
+        source: pkt.data.source,
+        request_id: pkt.data.request_id,
+        reply_id: pkt.data.reply_id,
+        emoji: pkt.data.emoji,
+        bitfield: pkt.data.bitfield,
+    };
+    Ok(pb::MeshPacket {
+        to: pkt.to,
+        channel: pkt.channel,
+        id: pkt.id,
+        hop_limit: pkt.hop_limit,
+        want_ack: pkt.want_ack,
+        payload_variant: Some(pb::MeshPacket_::PayloadVariant::Decoded(data)),
+        ..pb::MeshPacket::default()
+    })
 }
 
 pub fn encode_to_radio_set_config(cfg: DeviceConfig, out: &mut [u8]) -> Result<usize, EncodeError> {
@@ -273,33 +400,64 @@ fn config_to_pb(cfg: DeviceConfig) -> pb::Config {
             use_preset: true,
             modem_preset: pb::Config_::LoRaConfig_::ModemPreset(cfg.lora.modem_preset.as_u32()),
             region: pb::Config_::LoRaConfig_::RegionCode(cfg.lora.region.as_u32()),
+            hop_limit: u32::from(cfg.lora.hop_limit),
         })),
     }
 }
 
-fn node_info_to_pb(node_num: u32) -> Result<pb::NodeInfo, EncodeError> {
+fn node_info_to_pb(node_num: u32, owner: Owner) -> Result<pb::NodeInfo, EncodeError> {
     let mut info = pb::NodeInfo {
         num: node_num,
-        user: user_to_pb(node_num)?,
+        user: user_to_pb(node_num, owner)?,
         ..pb::NodeInfo::default()
     };
     info._has.set_user();
     Ok(info)
 }
 
-fn user_to_pb(node_num: u32) -> Result<pb::User, EncodeError> {
+pub fn encode_user(node_num: u32, owner: Owner, out: &mut [u8]) -> Result<usize, EncodeError> {
+    encode_pb(&user_to_pb(node_num, owner)?, out)
+}
+
+pub fn decode_user_public_key(bytes: &[u8]) -> Result<[u8; 32], DecodeError> {
+    let mut msg = pb::User::default();
+    msg.decode_from_bytes(bytes).map_err(map_decode)?;
+    if msg.public_key.len() != 32 {
+        return Err(DecodeError::BadWireType);
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(msg.public_key.as_slice());
+    Ok(key)
+}
+
+fn user_to_pb(node_num: u32, owner: Owner) -> Result<pb::User, EncodeError> {
     let mut id = heapless::String::<16>::new();
     id.push('!').map_err(|_| EncodeError::PayloadTooLong)?;
     push_hex_u32(&mut id, node_num)?;
-    let mut short_name = heapless::String::<5>::new();
-    push_hex_u16(&mut short_name, (node_num & 0xffff) as u16)?;
-    let long_name =
-        heapless::String::try_from("RAK4631").map_err(|_| EncodeError::PayloadTooLong)?;
+    let short_name = if owner.short_len == 0 {
+        let mut s = heapless::String::<5>::new();
+        push_hex_u16(&mut s, (node_num & 0xffff) as u16)?;
+        s
+    } else {
+        let s =
+            core::str::from_utf8(owner.short_bytes()).map_err(|_| EncodeError::PayloadTooLong)?;
+        heapless::String::try_from(s).map_err(|_| EncodeError::PayloadTooLong)?
+    };
+    let long_name = if owner.long_len == 0 {
+        heapless::String::try_from("RAK4631").map_err(|_| EncodeError::PayloadTooLong)?
+    } else {
+        let s =
+            core::str::from_utf8(owner.long_bytes()).map_err(|_| EncodeError::PayloadTooLong)?;
+        heapless::String::try_from(s).map_err(|_| EncodeError::PayloadTooLong)?
+    };
+    let public_key = heapless::Vec::from_slice(owner.public_key_bytes())
+        .map_err(|_| EncodeError::PayloadTooLong)?;
     Ok(pb::User {
         id,
         long_name,
         short_name,
         hw_model: pb::HardwareModel(HW_MODEL_RAK4631),
+        public_key,
     })
 }
 
@@ -364,13 +522,23 @@ fn device_config_from_pb(cfg: &pb::Config) -> Result<DeviceConfig, DecodeError> 
                 .ok()
                 .and_then(ModemPreset::from_u8)
                 .ok_or(DecodeError::BadWireType)?;
+            let hop_limit = if lora.hop_limit == 0 {
+                crate::HOP_LIMIT_DEFAULT
+            } else {
+                u8::try_from(lora.hop_limit).map_err(|_| DecodeError::BadWireType)?
+            };
+            if hop_limit == 0 || hop_limit > crate::HOP_LIMIT_MAX {
+                return Err(DecodeError::BadWireType);
+            }
             let cfg = DeviceConfig {
                 lora: LoRaConfig {
                     tx_enabled: lora.tx_enabled,
                     region,
                     modem_preset,
+                    hop_limit,
                 },
                 ext: crate::ConfigExt::FACTORY,
+                owner: crate::Owner::EMPTY,
             };
             cfg.validate().map_err(map_persist)?;
             Ok(cfg)
@@ -389,6 +557,15 @@ fn map_persist(err: PersistError) -> DecodeError {
 pub fn encode_to_radio_reboot(seconds: i32, out: &mut [u8]) -> Result<usize, EncodeError> {
     let admin = pb::AdminMessage {
         payload_variant: Some(pb::AdminMessage_::PayloadVariant::RebootSeconds(seconds)),
+    };
+    encode_admin_packet(&admin, out)
+}
+
+pub fn encode_to_radio_set_owner(owner: Owner, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let admin = pb::AdminMessage {
+        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetOwner(user_to_pb(
+            0, owner,
+        )?)),
     };
     encode_admin_packet(&admin, out)
 }
@@ -627,9 +804,10 @@ mod tests {
         let n = match msg {
             ToRadio::WantConfig(id) => encode_to_radio_want_config(id, &mut buf).unwrap(),
             ToRadio::Heartbeat { nonce } => encode_to_radio_heartbeat(nonce, &mut buf).unwrap(),
-            ToRadio::SendText(t) => encode_to_radio_text(t, &mut buf).unwrap(),
+            ToRadio::Packet(pkt) => encode_to_radio_packet(pkt, &mut buf).unwrap(),
             ToRadio::SetConfig(cfg) => encode_to_radio_set_config(cfg, &mut buf).unwrap(),
             ToRadio::GetConfig(kind) => encode_to_radio_get_config(kind, &mut buf).unwrap(),
+            ToRadio::SetOwner(owner) => encode_to_radio_set_owner(owner, &mut buf).unwrap(),
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
             ToRadio::Disconnect => panic!("disconnect encode not used in tests"),
         };
@@ -649,12 +827,24 @@ mod tests {
 
     #[test]
     fn text_and_admin_round_trip() {
-        round_trip_to(ToRadio::SendText(b"hi"));
+        round_trip_to(ToRadio::Packet(ClientPacket {
+            to: 0,
+            channel: 0,
+            id: 0,
+            hop_limit: 0,
+            want_ack: false,
+            data: Data {
+                portnum: PortNum::TEXT_MESSAGE_APP,
+                payload: b"hi",
+                ..Data::default()
+            },
+        }));
         let on = DeviceConfig {
             lora: LoRaConfig {
                 tx_enabled: true,
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: crate::HOP_LIMIT_DEFAULT,
             },
             ..DeviceConfig::FACTORY
         };
@@ -662,6 +852,8 @@ mod tests {
         round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY));
         round_trip_to(ToRadio::GetConfig(ConfigKind::Lora));
         round_trip_to(ToRadio::Reboot { seconds: 1 });
+        let owner = Owner::from_bytes(b"ab", b"Ada", &[0x11; 32]).unwrap();
+        round_trip_to(ToRadio::SetOwner(owner));
     }
 
     #[test]
@@ -743,6 +935,7 @@ mod tests {
                 tx_enabled: true,
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
+                hop_limit: crate::HOP_LIMIT_DEFAULT,
             },
             ..DeviceConfig::FACTORY
         };
@@ -755,6 +948,7 @@ mod tests {
                     assert!(lora.tx_enabled);
                     assert_eq!(lora.region.0, 1);
                     assert_eq!(lora.modem_preset.0, 0);
+                    assert_eq!(lora.hop_limit, u32::from(crate::HOP_LIMIT_DEFAULT));
                 }
                 other => panic!("{other:?}"),
             },
@@ -818,7 +1012,15 @@ mod tests {
                 node_num: node
             }
         );
-        let n = encode_from_radio_id(2, FromRadio::NodeInfo { node_num: node }, &mut buf).unwrap();
+        let n = encode_from_radio_id(
+            2,
+            FromRadio::NodeInfo {
+                node_num: node,
+                owner: Owner::EMPTY,
+            },
+            &mut buf,
+        )
+        .unwrap();
         let mut fr = pb::FromRadio::default();
         fr.decode_from_bytes(buf.get(..n).unwrap()).unwrap();
         match fr.payload_variant {
@@ -852,5 +1054,43 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn packet_fields_and_routing_round_trip() {
+        let pkt = ClientPacket {
+            to: 0xAABB_CCDD,
+            channel: 0,
+            id: 0x1111_2222,
+            hop_limit: 7,
+            want_ack: true,
+            data: Data {
+                portnum: PortNum::TEXT_MESSAGE_APP,
+                payload: b"raw",
+                request_id: 9,
+                bitfield: Some(2),
+                ..Data::default()
+            },
+        };
+        round_trip_to(ToRadio::Packet(pkt));
+        let mut buf = [0u8; 16];
+        let n = encode_routing(RoutingError::None, &mut buf).unwrap();
+        assert_eq!(
+            decode_routing(buf.get(..n).unwrap()).unwrap(),
+            RoutingError::None
+        );
+        assert_eq!(decode_routing(&[]).unwrap(), RoutingError::None);
+        let n = encode_routing(RoutingError::MaxRetransmit, &mut buf).unwrap();
+        assert_eq!(
+            decode_routing(buf.get(..n).unwrap()).unwrap(),
+            RoutingError::MaxRetransmit
+        );
+        let owner = Owner::from_bytes(b"zz", b"Zed", &[0x22; 32]).unwrap();
+        let mut user = [0u8; 128];
+        let n = encode_user(0x1234_5678, owner, &mut user).unwrap();
+        assert_eq!(
+            decode_user_public_key(user.get(..n).unwrap()).unwrap(),
+            [0x22; 32]
+        );
     }
 }

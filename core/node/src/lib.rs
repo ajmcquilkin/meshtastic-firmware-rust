@@ -6,12 +6,18 @@
 mod cipher;
 mod store;
 
-use mesh_data::{Addressing, Data, HeardIds, HeardSlot, PortNum, RxMeta};
+use mesh_data::{
+    Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RoutingError, RxMeta, encode_routing,
+    encode_user,
+};
 use mesh_router::{DEFAULT_HISTORY, Router};
 
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
-pub use mesh_router::{Instant, Modem, Priority, QueueFull, Receipt, Rng, Snr, TxClass};
+pub use mesh_router::{
+    AIRTIME_LIMIT_PERCENT, Instant, Modem, Priority, QueueFull, Receipt, Rng, Snr, TX_QUEUE,
+    TxClass,
+};
 pub use mesh_wire::{
     ChannelHash, Destination, Frame, HEADER_LEN, Header, Hops, MAX_FRAME, MAX_PAYLOAD, NodeNum,
     PacketId, RelayByte, WireError,
@@ -88,7 +94,27 @@ pub struct Outgoing<'a> {
     pub dest: Destination,
     pub hop_limit: Hops,
     pub want_ack: bool,
-    pub payload: &'a [u8],
+    pub channel: u8,
+    pub id: Option<PacketId>,
+    pub data: Data<'a>,
+}
+
+impl<'a> Outgoing<'a> {
+    pub fn text(dest: Destination, hop_limit: Hops, payload: &'a [u8]) -> Self {
+        Self {
+            dest,
+            hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data: Data {
+                portnum: PortNum::TEXT_MESSAGE_APP,
+                payload,
+                bitfield: Some(0),
+                ..Data::default()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +123,20 @@ pub enum SendError {
     PayloadTooLong,
     Dest,
     Crypto,
+    Airtime,
+}
+
+pub const ACK_RETRIES: u8 = 3;
+pub const PENDING_ACKS: usize = 4;
+pub const NODEINFO_INTERVAL_MS: u64 = 10_800_000;
+const RETRY_BASE_MS: u64 = 2_000;
+
+#[derive(Clone, Copy)]
+struct Pending {
+    id: PacketId,
+    frame: Frame,
+    retries_left: u8,
+    next_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +162,10 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     rng: R,
     scratch: PayloadBuf,
     id_counter: u16,
+    pending: [Option<Pending>; PENDING_ACKS],
+    max_hop_limit: Hops,
+    owner: Owner,
+    next_nodeinfo: Option<Instant>,
 }
 
 impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTORY> {
@@ -141,6 +185,10 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             rng,
             scratch: PayloadBuf::new(),
             id_counter: 0,
+            pending: [None; PENDING_ACKS],
+            max_hop_limit: Hops::DEFAULT,
+            owner: Owner::EMPTY,
+            next_nodeinfo: None,
         }
     }
 
@@ -160,13 +208,29 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         &mut self.store
     }
 
+    pub fn set_max_hop_limit(&mut self, hops: Hops) {
+        self.max_hop_limit = hops;
+    }
+
+    pub fn set_owner(&mut self, owner: Owner) {
+        self.owner = owner;
+    }
+
+    pub fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    pub fn note_airtime(&mut self, now: Instant, len: usize) {
+        self.router.channel_was_used(now, len, &mut self.rng);
+    }
+
     pub fn step(&mut self, now: Instant, event: Event<'_>) -> Option<Effect<'_>> {
         match event {
             Event::Received { bytes, signal } => self.on_received(now, bytes, signal),
-            Event::Tick => self.flush_tx(now),
+            Event::Tick => self.pump_tx(now),
             Event::TransmitDone => {
                 self.router.transmit_done(now, &mut self.rng);
-                self.flush_tx(now)
+                self.pump_tx(now)
             }
             Event::ChannelBusy => {
                 self.router.channel_busy(now, &mut self.rng);
@@ -176,24 +240,40 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn send(&mut self, now: Instant, msg: &Outgoing<'_>) -> Result<PacketId, SendError> {
+        self.send_inner(now, msg, true)
+    }
+
+    pub fn next_wake(&self) -> Option<Instant> {
+        let mut wake = self.router.next_wake();
+        for slot in self.pending.iter().flatten() {
+            wake = min_instant(wake, Some(slot.next_at));
+        }
+        min_instant(wake, self.next_nodeinfo)
+    }
+
+    fn send_inner(
+        &mut self,
+        now: Instant,
+        msg: &Outgoing<'_>,
+        limit_airtime: bool,
+    ) -> Result<PacketId, SendError> {
         if msg.dest.is_no_lora() {
             return Err(SendError::Dest);
         }
-        if msg.payload.len() > mesh_data::MAX_PAYLOAD {
+        if msg.channel != 0 {
+            return Err(SendError::Crypto);
+        }
+        if msg.data.payload.len() > mesh_data::MAX_PAYLOAD {
             return Err(SendError::PayloadTooLong);
         }
-        let bitfield = if msg.want_ack { 2 } else { 0 };
-        let data = Data {
-            portnum: PortNum::TEXT_MESSAGE_APP,
-            payload: msg.payload,
-            want_response: false,
-            dest: 0,
-            source: 0,
-            request_id: 0,
-            reply_id: 0,
-            emoji: 0,
-            bitfield: Some(bitfield),
-        };
+        if limit_airtime && self.router.channel_util_percent(now) >= AIRTIME_LIMIT_PERCENT {
+            return Err(SendError::Airtime);
+        }
+        let hop_limit = cap_hops(msg.hop_limit, self.max_hop_limit);
+        let mut data = msg.data;
+        if msg.want_ack && data.bitfield.is_none() {
+            data.bitfield = Some(2);
+        }
         let mut encoded = [0u8; PAYLOAD_CAP];
         let n = data
             .encode(&mut encoded)
@@ -203,14 +283,17 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             .fill_from_slice(bytes)
             .map_err(|_| SendError::PayloadTooLong)?;
 
-        let id = self.next_packet_id();
-        let want_ack = msg.want_ack && !msg.dest.is_broadcast();
+        let id = match msg.id {
+            Some(id) => id,
+            None => self.next_packet_id(),
+        };
+        let want_ack = msg.want_ack;
         let mut header = Header {
             to: msg.dest,
             from: self.num,
             id: Some(id),
-            hop_limit: msg.hop_limit,
-            hop_start: msg.hop_limit,
+            hop_limit,
+            hop_start: hop_limit,
             want_ack,
             via_mqtt: false,
             channel: ChannelHash::new(0),
@@ -224,20 +307,203 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         header.channel = channel;
         let frame =
             Frame::new(&header, self.scratch.as_slice()).map_err(|_| SendError::PayloadTooLong)?;
+        let priority = if data.portnum == PortNum::ROUTING_APP {
+            Priority::ACK
+        } else if want_ack {
+            Priority::RELIABLE
+        } else {
+            Priority::DEFAULT
+        };
         self.router
-            .originate(now, frame, Priority::DEFAULT, &mut self.rng)
+            .originate(now, frame, priority, &mut self.rng)
             .map_err(|_| SendError::QueueFull)?;
+        if want_ack {
+            self.track_retry(now, id, frame)?;
+        }
         Ok(id)
     }
 
-    pub fn next_wake(&self) -> Option<Instant> {
-        self.router.next_wake()
+    fn track_retry(&mut self, now: Instant, id: PacketId, frame: Frame) -> Result<(), SendError> {
+        let slot = self
+            .pending
+            .iter_mut()
+            .find(|s| s.is_none())
+            .ok_or(SendError::QueueFull)?;
+        *slot = Some(Pending {
+            id,
+            frame,
+            retries_left: ACK_RETRIES,
+            next_at: retry_deadline(
+                now,
+                self.modem,
+                frame.len(),
+                frame.header().map(|h| h.hop_limit).unwrap_or(Hops::DEFAULT),
+            ),
+        });
+        Ok(())
+    }
+
+    pub fn boot(&mut self, now: Instant) {
+        let _ = self.originate_nodeinfo(now);
+    }
+
+    fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
+        if self.next_nodeinfo.is_some_and(|at| now >= at) {
+            let _ = self.originate_nodeinfo(now);
+        }
+        match self.due_retry(now) {
+            Some(id) => self.local_routing(now, RoutingError::MaxRetransmit, id, self.num.get()),
+            None => self.flush_tx(now),
+        }
+    }
+
+    fn due_retry(&mut self, now: Instant) -> Option<PacketId> {
+        let mut nak_id = None;
+        for slot in self.pending.iter_mut() {
+            let Some(pending) = slot else {
+                continue;
+            };
+            if now < pending.next_at {
+                continue;
+            }
+            if pending.retries_left == 0 {
+                nak_id = Some(pending.id);
+                *slot = None;
+                break;
+            }
+            pending.retries_left = pending.retries_left.saturating_sub(1);
+            pending.next_at = retry_deadline(
+                now,
+                self.modem,
+                pending.frame.len(),
+                pending
+                    .frame
+                    .header()
+                    .map(|h| h.hop_limit)
+                    .unwrap_or(Hops::DEFAULT),
+            );
+            let frame = pending.frame;
+            let _ = self
+                .router
+                .originate(now, frame, Priority::RELIABLE, &mut self.rng);
+        }
+        nak_id
+    }
+
+    fn originate_nodeinfo(&mut self, now: Instant) -> Result<PacketId, SendError> {
+        let mut user = [0u8; PAYLOAD_CAP];
+        let n = encode_user(self.num.get(), self.owner, &mut user)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let payload = user.get(..n).ok_or(SendError::PayloadTooLong)?;
+        let msg = Outgoing {
+            dest: Destination::BROADCAST,
+            hop_limit: self.max_hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data: Data {
+                portnum: PortNum::NODEINFO_APP,
+                payload,
+                bitfield: Some(0),
+                ..Data::default()
+            },
+        };
+        let id = self.send_inner(now, &msg, false)?;
+        self.next_nodeinfo = Some(now.saturating_add_millis(NODEINFO_INTERVAL_MS));
+        Ok(id)
+    }
+
+    fn local_routing(
+        &mut self,
+        _now: Instant,
+        err: RoutingError,
+        request_id: PacketId,
+        from: u32,
+    ) -> Option<Effect<'_>> {
+        let mut payload = [0u8; 16];
+        let n = encode_routing(err, &mut payload).ok()?;
+        let bytes = payload.get(..n)?;
+        let data = Data {
+            portnum: PortNum::ROUTING_APP,
+            payload: bytes,
+            request_id: request_id.get(),
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut encoded = [0u8; PAYLOAD_CAP];
+        let n = data.encode(&mut encoded).ok()?;
+        self.scratch.fill_from_slice(encoded.get(..n)?).ok()?;
+        let header = Header {
+            to: Destination::from(self.num),
+            from: NodeNum::new(from).unwrap_or(self.num),
+            id: Some(self.next_packet_id()),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        Some(Effect::Received(ClassifiedRx {
+            addressing: Addressing::ToUs,
+            meta: RxMeta {
+                duplicate: false,
+                relayed_by_us: false,
+                rssi_dbm: 0,
+                snr_quarter_db: 0,
+            },
+            header,
+            payload: self.scratch.as_slice(),
+            decrypted: true,
+        }))
+    }
+
+    fn originate_ack(&mut self, now: Instant, to: NodeNum, request_id: PacketId, hop_limit: Hops) {
+        let mut payload = [0u8; 16];
+        let Ok(n) = encode_routing(RoutingError::None, &mut payload) else {
+            return;
+        };
+        let Some(bytes) = payload.get(..n) else {
+            return;
+        };
+        let msg = Outgoing {
+            dest: Destination::from(to),
+            hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data: Data {
+                portnum: PortNum::ROUTING_APP,
+                payload: bytes,
+                request_id: request_id.get(),
+                bitfield: Some(0),
+                ..Data::default()
+            },
+        };
+        let _ = self.send_inner(now, &msg, false);
+    }
+
+    fn clear_pending(&mut self, id: PacketId) -> bool {
+        for slot in self.pending.iter_mut() {
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
     }
 
     fn on_received(&mut self, now: Instant, bytes: &[u8], signal: Signal) -> Option<Effect<'_>> {
         let frame = Frame::parse(bytes).ok()?;
         let header = frame.header().ok()?;
         if header.from == self.num {
+            if header.hop_start.as_u8() > header.hop_limit.as_u8()
+                && let Some(id) = header.id
+                && self.clear_pending(id)
+            {
+                return self.local_routing(now, RoutingError::None, id, header.from.get());
+            }
             return None;
         }
         let relayed_by_us = header.relay_node == Some(self.num.relay_byte());
@@ -291,6 +557,28 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                 } else {
                     Addressing::Overheard
                 };
+                if data.portnum == PortNum::ROUTING_APP
+                    && addressing == Addressing::ToUs
+                    && let Some(id) = PacketId::new(data.request_id)
+                {
+                    let _ = self.clear_pending(id);
+                }
+                let unknown = sender.is_none();
+                let want_ack = header.want_ack && addressing == Addressing::ToUs;
+                if want_ack || unknown {
+                    let mut saved = [0u8; PAYLOAD_CAP];
+                    let n = self.scratch.len();
+                    let dst = saved.get_mut(..n)?;
+                    dst.copy_from_slice(self.scratch.as_slice());
+                    if want_ack && let Some(id) = header.id {
+                        self.originate_ack(now, header.from, id, header.hop_start);
+                    }
+                    if unknown {
+                        self.store.record_mut(header.from);
+                        let _ = self.originate_nodeinfo(now);
+                    }
+                    let _ = self.scratch.fill_from_slice(saved.get(..n).unwrap_or(&[]));
+                }
                 Some(Effect::Received(ClassifiedRx {
                     addressing,
                     meta: RxMeta {
@@ -334,8 +622,30 @@ fn data_is_valid(bytes: &[u8]) -> bool {
 fn tx_class_for(data: &Data<'_>) -> TxClass {
     match data.portnum {
         PortNum::TextMessageApp | PortNum::TextMessageCompressedApp => TxClass::text(),
+        PortNum::RoutingApp => TxClass::once(Priority::ACK),
         _ => TxClass::once(Priority::DEFAULT),
     }
+}
+
+fn cap_hops(requested: Hops, max: Hops) -> Hops {
+    if requested.as_u8() > max.as_u8() {
+        max
+    } else {
+        requested
+    }
+}
+
+fn min_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+    }
+}
+
+fn retry_deadline(now: Instant, modem: Modem, len: usize, hop: Hops) -> Instant {
+    let air = u64::from(modem.airtime_ms(len));
+    let hops = u64::from(hop.as_u8().saturating_add(1));
+    now.saturating_add_millis(RETRY_BASE_MS.saturating_add(air.saturating_mul(hops)))
 }
 
 #[cfg(test)]
@@ -428,19 +738,9 @@ mod tests {
         let mut n = node();
         let now = Instant::from_millis(1);
         let big = [0u8; mesh_data::MAX_PAYLOAD + 1];
-        let oversize = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: &big,
-        };
+        let oversize = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, &big);
         assert_eq!(n.send(now, &oversize), Err(SendError::PayloadTooLong));
-        let no_lora = Outgoing {
-            dest: Destination::BROADCAST_NO_LORA,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"hi",
-        };
+        let no_lora = Outgoing::text(Destination::BROADCAST_NO_LORA, Hops::DEFAULT, b"hi");
         assert_eq!(n.send(now, &no_lora), Err(SendError::Dest));
     }
 
@@ -448,12 +748,7 @@ mod tests {
     fn send_mixes_ten_bit_counter_with_rng() {
         let mut n = node();
         let now = Instant::from_millis(0);
-        let msg = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"hi",
-        };
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi");
         let a = n.send(now, &msg).expect("id a");
         let b = n.send(now, &msg).expect("id b");
         assert_ne!(a, b);
@@ -475,12 +770,7 @@ mod tests {
             },
             Seq(0),
         );
-        let msg = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"",
-        };
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"");
         let id = n.send(Instant::ZERO, &msg).expect("id");
         assert_ne!(id.get(), 0);
         assert_eq!(id, PacketId::ONE);
@@ -499,12 +789,7 @@ mod tests {
             },
             Seq(0x1111_0000),
         );
-        let msg = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"hello",
-        };
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hello");
         let id = n.send(Instant::ZERO, &msg).expect("id");
         let wake = n.next_wake().expect("wake");
         match n.step(wake, Event::Tick) {
@@ -543,12 +828,7 @@ mod tests {
             },
             Seq(0x3333_0000),
         );
-        let msg = Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: Hops::DEFAULT,
-            want_ack: false,
-            payload: b"hi",
-        };
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"hi");
         a.send(Instant::ZERO, &msg).expect("send");
         let wake = a.next_wake().expect("wake");
         let mut bytes = [0u8; MAX_FRAME];
@@ -723,6 +1003,352 @@ mod tests {
             },
         ) {
             Some(Effect::Received(rx)) => assert!(rx.meta.duplicate),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn take_tx(n: &mut Node<NoopCipher, Slot, Seq>, now: Instant) -> Option<Frame> {
+        match n.step(now, Event::Tick) {
+            Some(Effect::Transmit(frame)) => {
+                let frame = *frame;
+                let _ = n.step(now, Event::TransmitDone);
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    fn want_ack_text(dest: Destination, hop: Hops, id: Option<PacketId>) -> Outgoing<'static> {
+        Outgoing {
+            dest,
+            hop_limit: hop,
+            want_ack: true,
+            channel: 0,
+            id,
+            data: Data {
+                portnum: PortNum::TEXT_MESSAGE_APP,
+                payload: b"ack-me",
+                bitfield: Some(2),
+                ..Data::default()
+            },
+        }
+    }
+
+    #[test]
+    fn send_stamps_from_generates_id_and_caps_hops() {
+        let mut n = node();
+        n.set_max_hop_limit(Hops::new(2).expect("max"));
+        let now = Instant::ZERO;
+        let given = PacketId::new(0x1111_0001).expect("id");
+        let msg = Outgoing {
+            dest: Destination::BROADCAST,
+            hop_limit: Hops::MAX,
+            want_ack: false,
+            channel: 0,
+            id: Some(given),
+            data: Data {
+                portnum: PortNum::TEXT_MESSAGE_APP,
+                payload: b"raw",
+                bitfield: Some(0),
+                ..Data::default()
+            },
+        };
+        assert_eq!(n.send(now, &msg).expect("id"), given);
+        let wake = n.next_wake().expect("wake");
+        let frame = take_tx(&mut n, wake).expect("tx");
+        let h = frame.header().expect("hdr");
+        assert_eq!(h.from, n.num());
+        assert_eq!(h.id, Some(given));
+        assert_eq!(h.hop_limit.as_u8(), 2);
+        assert_eq!(h.hop_start.as_u8(), 2);
+
+        let assigned = n
+            .send(
+                Instant::from_millis(10),
+                &Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"x"),
+            )
+            .expect("assigned");
+        assert_ne!(assigned, given);
+        let wake = n.next_wake().expect("wake");
+        let frame = take_tx(&mut n, wake).expect("tx");
+        assert_eq!(frame.header().expect("hdr").from, n.num());
+        assert_eq!(frame.header().expect("hdr").id, Some(assigned));
+    }
+
+    #[test]
+    fn send_rejects_airtime_and_queue_full() {
+        let mut n = node();
+        let now = Instant::ZERO;
+        n.note_airtime(now, 10_000);
+        assert_eq!(
+            n.send(
+                now,
+                &Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"x")
+            ),
+            Err(SendError::Airtime)
+        );
+
+        let mut n = node();
+        let msg = Outgoing::text(Destination::BROADCAST, Hops::DEFAULT, b"q");
+        for _ in 0..TX_QUEUE {
+            n.send(now, &msg).expect("queued");
+        }
+        assert_eq!(n.send(now, &msg), Err(SendError::QueueFull));
+    }
+
+    fn ack_frame(from: u32, to: NodeNum, id: u32, want_ack: bool) -> Frame {
+        let header = Header {
+            to: Destination::from(to),
+            from: NodeNum::new(from).expect("from"),
+            id: PacketId::new(id),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let data = Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"hi",
+            bitfield: Some(2),
+            ..Data::default()
+        };
+        let mut buf = [0u8; 64];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    #[test]
+    fn want_ack_to_us_originates_routing_ack() {
+        let mut n = node();
+        let peer = NodeNum::new(9).expect("peer");
+        n.store_mut().record_mut(peer);
+        let now = Instant::ZERO;
+        let frame = ack_frame(peer.get(), n.num(), 0x55, true);
+        match n.step(
+            now,
+            Event::Received {
+                bytes: frame.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => assert_eq!(rx.addressing, Addressing::ToUs),
+            other => panic!("{other:?}"),
+        }
+        let wake = n.next_wake().expect("wake");
+        let tx = take_tx(&mut n, wake).expect("ack tx");
+        let h = tx.header().expect("hdr");
+        assert_eq!(h.to, Destination::from(peer));
+        assert_eq!(h.from, n.num());
+        assert!(!h.want_ack);
+        let data = Data::decode(tx.payload()).expect("data");
+        assert_eq!(data.portnum, PortNum::ROUTING_APP);
+        assert_eq!(data.request_id, 0x55);
+        assert_eq!(
+            mesh_data::decode_routing(data.payload).expect("err"),
+            RoutingError::None
+        );
+    }
+
+    #[test]
+    fn want_ack_retries_then_reports_max_retransmit() {
+        let mut n = node();
+        let dest = Destination::from(NodeNum::new(9).expect("peer"));
+        let now = Instant::ZERO;
+        let id = n
+            .send(now, &want_ack_text(dest, Hops::DEFAULT, None))
+            .expect("send");
+        let mut txs = 0u8;
+        let mut nak = false;
+        for _ in 0..16 {
+            let Some(wake) = n.next_wake() else {
+                break;
+            };
+            match n.step(wake, Event::Tick) {
+                Some(Effect::Transmit(frame)) => {
+                    assert_eq!(frame.header().expect("hdr").id, Some(id));
+                    txs = txs.saturating_add(1);
+                    let _ = n.step(wake, Event::TransmitDone);
+                }
+                Some(Effect::Received(rx)) => {
+                    let data = Data::decode(rx.payload).expect("data");
+                    assert_eq!(data.portnum, PortNum::ROUTING_APP);
+                    assert_eq!(data.request_id, id.get());
+                    assert_eq!(
+                        mesh_data::decode_routing(data.payload).expect("err"),
+                        RoutingError::MaxRetransmit
+                    );
+                    nak = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        assert_eq!(txs, ACK_RETRIES.saturating_add(1));
+        assert!(nak);
+    }
+
+    #[test]
+    fn implicit_broadcast_ack_clears_retries() {
+        let mut n = node();
+        let now = Instant::ZERO;
+        let id = n
+            .send(
+                now,
+                &want_ack_text(Destination::BROADCAST, Hops::DEFAULT, None),
+            )
+            .expect("send");
+        let wake = n.next_wake().expect("wake");
+        let orig = take_tx(&mut n, wake).expect("orig");
+        let mut header = orig.header().expect("hdr");
+        header.hop_limit = Hops::new(header.hop_limit.as_u8().saturating_sub(1)).expect("hop");
+        header.relay_node = NodeNum::new(9).map(|p| p.relay_byte());
+        let relayed = Frame::new(&header, orig.payload()).expect("relay");
+        match n.step(
+            Instant::from_millis(50),
+            Event::Received {
+                bytes: relayed.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                let data = Data::decode(rx.payload).expect("data");
+                assert_eq!(data.portnum, PortNum::ROUTING_APP);
+                assert_eq!(data.request_id, id.get());
+                assert_eq!(
+                    mesh_data::decode_routing(data.payload).expect("err"),
+                    RoutingError::None
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let later = Instant::from_millis(60_000);
+        match n.step(later, Event::Tick) {
+            Some(Effect::Transmit(frame)) => {
+                panic!("retried after implicit ack {}", frame.len())
+            }
+            Some(Effect::Received(_)) => panic!("nak after implicit ack"),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn nodeinfo_boot_periodic_and_unknown_without_client() {
+        let mut n = node();
+        let owner = Owner::from_bytes(b"ab", b"Ada", &[0x42; 32]).expect("owner");
+        n.set_owner(owner);
+        n.boot(Instant::ZERO);
+        let wake = n.next_wake().expect("wake");
+        let tx = take_tx(&mut n, wake).expect("boot");
+        let data = Data::decode(tx.payload()).expect("data");
+        assert_eq!(data.portnum, PortNum::NODEINFO_APP);
+        assert_eq!(
+            mesh_data::decode_user_public_key(data.payload).expect("key"),
+            [0x42; 32]
+        );
+
+        let periodic = Instant::from_millis(NODEINFO_INTERVAL_MS);
+        let _ = n.step(periodic, Event::Tick);
+        let wake = n.next_wake().expect("wake");
+        let tx = take_tx(&mut n, wake).expect("periodic");
+        let data = Data::decode(tx.payload()).expect("data");
+        assert_eq!(data.portnum, PortNum::NODEINFO_APP);
+
+        let mut n = node();
+        n.set_owner(owner);
+        let frame = text_frame(9, Destination::BROADCAST, 99, None);
+        match n.step(
+            Instant::ZERO,
+            Event::Received {
+                bytes: frame.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => assert_eq!(rx.addressing, Addressing::Broadcast),
+            other => panic!("{other:?}"),
+        }
+        let mut found = false;
+        for _ in 0..8 {
+            let Some(wake) = n.next_wake() else {
+                break;
+            };
+            let Some(tx) = take_tx(&mut n, wake) else {
+                break;
+            };
+            if Data::decode(tx.payload())
+                .ok()
+                .is_some_and(|d| d.portnum == PortNum::NODEINFO_APP)
+            {
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
+    }
+
+    #[test]
+    fn sealed_routing_ack_uses_channel_key() {
+        let num = NodeNum::new(2).expect("node");
+        let peer = NodeNum::new(9).expect("peer");
+        let cipher = ChannelCipher::psk("LongFast", &[1]).expect("psk");
+        let mut n: Node<ChannelCipher, Slot, Seq> = Node::new(
+            num,
+            Modem::LONG_FAST,
+            cipher,
+            Slot {
+                rec: NodeRecord { num: peer },
+            },
+            Seq(0x4444_0000),
+        );
+        let header = Header {
+            to: Destination::from(num),
+            from: peer,
+            id: PacketId::new(0x77),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: true,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        };
+        let data = Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"hi",
+            bitfield: Some(2),
+            ..Data::default()
+        };
+        let mut plain = [0u8; 64];
+        let nplain = data.encode(&mut plain).expect("data");
+        let mut sealed = PayloadBuf::new();
+        sealed
+            .fill_from_slice(plain.get(..nplain).expect("pl"))
+            .expect("fill");
+        let mut tx_cipher = ChannelCipher::psk("LongFast", &[1]).expect("psk");
+        let ch = tx_cipher
+            .seal(KeySlot::Channel(0), &header, None, 0, &mut sealed)
+            .expect("seal");
+        let mut hdr = header;
+        hdr.channel = ch;
+        let frame = Frame::new(&hdr, sealed.as_slice()).expect("frame");
+        match n.step(
+            Instant::ZERO,
+            Event::Received {
+                bytes: frame.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => assert!(rx.decrypted),
+            other => panic!("{other:?}"),
+        }
+        let wake = n.next_wake().expect("wake");
+        match n.step(wake, Event::Tick) {
+            Some(Effect::Transmit(ack)) => {
+                assert_ne!(ack.payload(), b"hi");
+                assert!(Data::decode(ack.payload()).is_err());
+            }
             other => panic!("{other:?}"),
         }
     }

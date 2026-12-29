@@ -50,12 +50,7 @@ impl ClientInterface for StdioClient {
         if self.payload.len() > mesh_data::MAX_PAYLOAD {
             self.payload.truncate(mesh_data::MAX_PAYLOAD);
         }
-        Outgoing {
-            dest: Destination::BROADCAST,
-            hop_limit: self.hop_limit,
-            want_ack: false,
-            payload: &self.payload,
-        }
+        Outgoing::text(Destination::BROADCAST, self.hop_limit, &self.payload)
     }
 
     fn on_request_result(&mut self, result: Result<PacketId, SendError>) {
@@ -109,6 +104,7 @@ fn send_err_name(err: SendError) -> &'static str {
         SendError::PayloadTooLong => "PayloadTooLong",
         SendError::Dest => "Dest",
         SendError::Crypto => "Crypto",
+        SendError::Airtime => "Airtime",
     }
 }
 

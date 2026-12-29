@@ -5,6 +5,11 @@ fn n(v: u32) -> NodeNum {
     NodeNum::new(v).unwrap_or(NodeNum::ONE)
 }
 
+fn text_for(sim: &mesh_sim::Sim, num: NodeNum) -> impl Iterator<Item = &mesh_sim::LoggedDelivery> {
+    sim.deliveries_for(num)
+        .filter(|d| decode_text(&d.plaintext).is_some())
+}
+
 #[test]
 fn two_node_direct_encrypted_longfast_text() {
     let mut sim = Sim::new(0x4D45_5348);
@@ -22,7 +27,7 @@ fn two_node_direct_encrypted_longfast_text() {
     )
     .expect("send");
     sim.run_until(Instant::from_millis(5_000));
-    let got: Vec<_> = sim.deliveries_for(b).collect();
+    let got: Vec<_> = text_for(&sim, b).collect();
     assert_eq!(got.len(), 1);
     assert_eq!(decode_text(&got[0].plaintext), Some(b"hello".as_slice()));
     let data = Data::decode(&got[0].plaintext).expect("data");
@@ -53,7 +58,7 @@ fn three_node_chain_decrements_hop_limit_and_sets_relay_node() {
     .expect("send");
     sim.run_until(Instant::from_millis(20_000));
 
-    let got: Vec<_> = sim.deliveries_for(c).collect();
+    let got: Vec<_> = text_for(&sim, c).collect();
     assert_eq!(got.len(), 1);
     assert_eq!(decode_text(&got[0].plaintext), Some(b"ping".as_slice()));
     assert_eq!(got[0].header.from, a);
@@ -82,25 +87,23 @@ fn four_node_diamond_suppresses_duplicates_and_bounds_tx() {
     sim.link(ia, ic, Snr::from_db(4), 0, 0);
     sim.link(ib, id, Snr::from_db(-6), 0, 0);
     sim.link(ic, id, Snr::from_db(-6), 0, 0);
-    sim.send_text(
-        ia,
-        Instant::ZERO,
-        Destination::BROADCAST,
-        Hops::DEFAULT,
-        b"storm",
-    )
-    .expect("send");
+    let pkt = sim
+        .send_text(
+            ia,
+            Instant::ZERO,
+            Destination::BROADCAST,
+            Hops::DEFAULT,
+            b"storm",
+        )
+        .expect("send");
     sim.run_until(Instant::from_millis(30_000));
 
-    let got: Vec<_> = sim.deliveries_for(d).collect();
+    let got: Vec<_> = text_for(&sim, d).collect();
     assert_eq!(got.len(), 1);
     assert_eq!(decode_text(&got[0].plaintext), Some(b"storm".as_slice()));
-    assert!(
-        sim.tx_count() <= 8,
-        "broadcast storm: {} txs",
-        sim.tx_count()
-    );
-    assert!(sim.tx_count() >= 2, "expected origin plus relays");
+    let text_tx = sim.txs.iter().filter(|t| t.header.id == Some(pkt)).count();
+    assert!(text_tx <= 8, "broadcast storm: {text_tx} text txs");
+    assert!(text_tx >= 2, "expected origin plus relays");
 }
 
 #[test]
@@ -123,9 +126,15 @@ fn hop_limit_zero_does_not_relay() {
     )
     .expect("send");
     sim.run_until(Instant::from_millis(5_000));
-    assert_eq!(sim.deliveries_for(b).count(), 1);
-    assert_eq!(sim.deliveries_for(c).count(), 0);
-    assert_eq!(sim.txs.iter().filter(|t| t.sender == b).count(), 0);
+    assert_eq!(text_for(&sim, b).count(), 1);
+    assert_eq!(text_for(&sim, c).count(), 0);
+    assert_eq!(
+        sim.txs
+            .iter()
+            .filter(|t| t.sender == b && t.header.from == a)
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -198,7 +207,7 @@ fn hidden_node_cannot_hear_across_the_gap() {
     )
     .expect("c");
     sim.run_until(Instant::from_millis(10_000));
-    assert_eq!(sim.deliveries_for(c).count(), 0);
-    assert_eq!(sim.deliveries_for(a).count(), 0);
-    assert!(sim.deliveries_for(b).count() <= 2);
+    assert_eq!(text_for(&sim, c).count(), 0);
+    assert_eq!(text_for(&sim, a).count(), 0);
+    assert!(text_for(&sim, b).count() <= 2);
 }

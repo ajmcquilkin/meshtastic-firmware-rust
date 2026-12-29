@@ -81,22 +81,6 @@ pub fn log_u32(prefix: &[u8], n: u32) {
     }
 }
 
-pub fn log_rx(from: u32, text: &[u8]) {
-    let mut line = [0u8; 280];
-    let mut pos = 0;
-    pos = copy_at(&mut line, pos, b"rx from=");
-    pos = write_u32_at(&mut line, pos, from);
-    pos = copy_at(&mut line, pos, b" text=");
-    let take = core::cmp::min(text.len(), 200);
-    if let Some(t) = text.get(..take) {
-        pos = copy_at(&mut line, pos, t);
-    }
-    pos = copy_at(&mut line, pos, b"\n");
-    if let Some(slice) = line.get(..pos) {
-        try_log(slice);
-    }
-}
-
 pub fn log_ip(prefix: &[u8], oct: [u8; 4]) {
     let mut line = [0u8; 64];
     let mut pos = 0;

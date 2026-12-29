@@ -122,13 +122,30 @@ fn main() {
         .configure(".meshtastic.User.id", Config::new().max_bytes(16))
         .configure(".meshtastic.User.long_name", Config::new().max_bytes(24))
         .configure(".meshtastic.User.short_name", Config::new().max_bytes(5))
+        .configure(".meshtastic.User.public_key", Config::new().max_bytes(32))
         .configure_many(
             &[
                 ".meshtastic.User.macaddr",
                 ".meshtastic.User.is_licensed",
                 ".meshtastic.User.role",
-                ".meshtastic.User.public_key",
                 ".meshtastic.User.is_unmessagable",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
+            ".meshtastic.Routing",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.Routing.Error",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Routing.route_request",
+                ".meshtastic.Routing.route_reply",
+                ".meshtastic.Routing.ack_proof",
+                ".meshtastic.RouteDiscovery",
             ],
             Config::new().skip(true),
         )
@@ -290,7 +307,6 @@ fn main() {
                 ".meshtastic.Config.LoRaConfig.spread_factor",
                 ".meshtastic.Config.LoRaConfig.coding_rate",
                 ".meshtastic.Config.LoRaConfig.frequency_offset",
-                ".meshtastic.Config.LoRaConfig.hop_limit",
                 ".meshtastic.Config.LoRaConfig.tx_power",
                 ".meshtastic.Config.LoRaConfig.channel_num",
                 ".meshtastic.Config.LoRaConfig.override_duty_cycle",
@@ -346,7 +362,6 @@ fn main() {
                 ".meshtastic.AdminMessage.restore_preferences",
                 ".meshtastic.AdminMessage.remove_backup_preferences",
                 ".meshtastic.AdminMessage.send_input_event",
-                ".meshtastic.AdminMessage.set_owner",
                 ".meshtastic.AdminMessage.set_channel",
                 ".meshtastic.AdminMessage.set_module_config",
                 ".meshtastic.AdminMessage.set_canned_message_module_messages",
