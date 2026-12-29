@@ -244,8 +244,12 @@ impl Sim {
                 plaintext: Vec<u8>,
                 node: NodeNum,
             },
+            Cad {
+                busy: bool,
+            },
             None,
         }
+        let cad_busy = self.radio.cad_busy(i, now);
         let (pending, heard) = {
             let Some(node) = self.nodes.get_mut(i) else {
                 return;
@@ -253,6 +257,7 @@ impl Sim {
             let sender = node.num();
             let modem = node.modem();
             match node.step(now, event) {
+                Some(Effect::Cad) => (Pending::Cad { busy: cad_busy }, None),
                 Some(Effect::Transmit(frame)) => (
                     Pending::Tx {
                         bytes: frame.as_bytes().to_vec(),
@@ -281,16 +286,16 @@ impl Sim {
             self.heard.push(slot);
         }
         match pending {
+            Pending::Cad { busy } => {
+                self.apply(i, now, Event::CadDone { busy });
+                return;
+            }
             Pending::Tx {
                 bytes,
                 air,
                 header,
                 sender,
             } => {
-                if self.radio.cad_busy(i, now) {
-                    self.apply(i, now, Event::TxReport(TxReport::lora_only(Leg::Busy)));
-                    return;
-                }
                 if let Some(header) = header {
                     self.txs.push(LoggedTx {
                         at: now,

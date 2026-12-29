@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod cad;
 mod history;
 mod modem;
 mod queue;
@@ -16,6 +17,7 @@ use mesh_wire::{Frame, NodeNum};
 use history::{History, OpaqueSeen};
 use queue::{TxQueue, TxSlot};
 
+pub use cad::{CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, CadAction, CadTx};
 pub use modem::{
     CLIENT_RELAY_OFFSET_SLOTS, CW_MAX, CW_MIN, SNR_MAP_MAX_DB, SNR_MAP_MIN_DB, UTIL_BINS,
     UTIL_WINDOW_MS, cw_from_snr, cw_from_util_percent, map_i32, pow2_cw,
@@ -310,6 +312,10 @@ impl<const HISTORY: usize> Router<HISTORY> {
 
     pub fn transmit_failed(&mut self) {
         let _ = self.queue.finish_on_air();
+    }
+
+    pub fn clear_on_air(&mut self) {
+        let _ = self.queue.release_on_air();
     }
 
     pub fn channel_busy(&mut self, now: Instant, rng: &mut impl Rng) {

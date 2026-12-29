@@ -87,6 +87,13 @@ impl<L: Radio, U: Radio> Radio for MuxRadio<L, U> {
         Ok(TxReport { lora, udp })
     }
 
+    async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+        match self.lora.detect_cad().await {
+            Ok(busy) => Ok(busy),
+            Err(e) => Err(MuxError::Lora(e)),
+        }
+    }
+
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
         loop {
             let mut tmp = [0u8; mesh_wire::MAX_FRAME];
@@ -223,6 +230,10 @@ mod tests {
             }
             self.sent.push(*frame);
             Ok(self.report(Leg::Sent))
+        }
+
+        async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+            Ok(self.cad_busy)
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
