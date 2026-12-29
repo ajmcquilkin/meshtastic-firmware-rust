@@ -5,7 +5,7 @@ use core::cell::RefCell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
-use mesh_data::{DeviceConfig, PERSIST_MAX};
+use mesh_data::{DeviceConfig, PERSIST_MAX, SavePlan};
 use mesh_shell_shared::control::ControlError;
 
 use crate::net::FlashMutex;
@@ -41,21 +41,31 @@ pub async fn load(flash: &FlashMutex) -> DeviceConfig {
 
 pub async fn save(flash: &FlashMutex, cfg: &DeviceConfig) -> Result<(), ControlError> {
     cfg.validate().map_err(|_| ControlError::Invalid)?;
-    let mut blob = [0u8; PERSIST_MAX];
-    let n = cfg
-        .encode_persist(&mut blob)
-        .map_err(|_| ControlError::Invalid)?;
-    let padded = n.checked_add(3).ok_or(ControlError::Invalid)? & !3usize;
-    if padded > PERSIST_MAX || padded == 0 {
-        return Err(ControlError::Invalid);
+    let mut current = [0u8; PERSIST_MAX];
+    {
+        let mut nvm = flash.lock().await;
+        let _ = nvm.read(FLASH_START, &mut current).await;
     }
-    let mut nvm = flash.lock().await;
-    nvm.erase(FLASH_START, FLASH_END)
-        .await
-        .map_err(|_| ControlError::Busy)?;
-    let slice = blob.get(..padded).ok_or(ControlError::Invalid)?;
-    nvm.write(FLASH_START, slice)
-        .await
-        .map_err(|_| ControlError::Busy)?;
-    Ok(())
+    match SavePlan::compare(&current, cfg).map_err(|_| ControlError::Invalid)? {
+        SavePlan::Unchanged => Ok(()),
+        SavePlan::EraseWrite => {
+            let mut blob = [0u8; PERSIST_MAX];
+            let n = cfg
+                .encode_persist(&mut blob)
+                .map_err(|_| ControlError::Invalid)?;
+            let padded = n.checked_add(3).ok_or(ControlError::Invalid)? & !3usize;
+            if padded > PERSIST_MAX || padded == 0 {
+                return Err(ControlError::Invalid);
+            }
+            let mut nvm = flash.lock().await;
+            nvm.erase(FLASH_START, FLASH_END)
+                .await
+                .map_err(|_| ControlError::Busy)?;
+            let slice = blob.get(..padded).ok_or(ControlError::Invalid)?;
+            nvm.write(FLASH_START, slice)
+                .await
+                .map_err(|_| ControlError::Busy)?;
+            Ok(())
+        }
+    }
 }
