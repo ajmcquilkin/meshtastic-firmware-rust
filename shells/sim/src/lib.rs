@@ -8,7 +8,7 @@ mod radio;
 mod rng;
 
 use mesh_data::HeardSlot;
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Rng, Signal};
+use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Rng, Signal, TxReport};
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
@@ -156,7 +156,11 @@ impl Sim {
             match ev.kind {
                 Kind::Wake(i) => self.apply(i, ev.at, Event::Tick),
                 Kind::TxDone { sender, bytes } => {
-                    self.apply(sender, ev.at, Event::TransmitDone);
+                    self.apply(
+                        sender,
+                        ev.at,
+                        Event::TxReport(TxReport::lora_only(Leg::Sent)),
+                    );
                     self.spread(sender, ev.at, &bytes);
                 }
                 Kind::Rx { node, bytes, snr } => self.apply(
@@ -284,7 +288,7 @@ impl Sim {
                 sender,
             } => {
                 if self.radio.cad_busy(i, now) {
-                    self.apply(i, now, Event::ChannelBusy);
+                    self.apply(i, now, Event::TxReport(TxReport::lora_only(Leg::Busy)));
                     return;
                 }
                 if let Some(header) = header {

@@ -3,7 +3,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use mesh_data::{MAX_MESH_PACKET, MeshPacket};
-use mesh_node::{Event, NodeNum, Signal};
+use mesh_node::{Event, Leg, NodeNum, Signal, TxReport};
 use mesh_router::Snr;
 use mesh_shell_shared::{Radio, decode_udp_mesh, encode_udp_mesh};
 use mesh_wire::Frame;
@@ -72,13 +72,13 @@ pub fn is_self_echo(local: SocketAddr, self_num: NodeNum, from: SocketAddr, byte
 impl Radio for UdpVirtualRadio {
     type Error = io::Error;
 
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
         let mut buf = [0u8; MAX_MESH_PACKET];
         let Some(n) = encode_udp_mesh(frame, &mut buf) else {
-            return Ok(());
+            return Ok(TxReport::udp_only(Leg::Failed));
         };
         let Some(pkt) = buf.get(..n) else {
-            return Ok(());
+            return Ok(TxReport::udp_only(Leg::Failed));
         };
         for peer in &self.peers {
             self.sock.send_to(pkt, peer.addr).await?;
@@ -86,7 +86,7 @@ impl Radio for UdpVirtualRadio {
         for group in &self.groups {
             self.sock.send_to(pkt, *group).await?;
         }
-        Ok(())
+        Ok(TxReport::udp_only(Leg::Sent))
     }
 
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

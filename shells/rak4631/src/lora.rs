@@ -8,7 +8,7 @@ use embassy_nrf::spim::Spim;
 use embassy_nrf::{Peri, peripherals};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use mesh_data::RadioPlan;
-use mesh_node::{Event, Signal};
+use mesh_node::{Event, Leg, Signal, TxReport};
 use mesh_shell_shared::Radio;
 use mesh_shell_shared::sx1262::{
     self, IRQ_ALL, IRQ_CAD_MASK, IRQ_RX_MASK, IRQ_TX_MASK, OP_CLR_IRQ, OP_GET_IRQ,
@@ -253,15 +253,14 @@ impl Sx1262Radio {
         }
     }
 
-    async fn cad_then_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
+    async fn cad_then_tx(&mut self, frame: &Frame) -> Leg {
         logbuf::log(b"lora tx");
         if let Ok(header) = frame.header()
             && let Some(id) = header.id
         {
             logbuf::log_u32(b"lora tx id=", id.get());
         }
-        // Last two rounds skip CAD: MuxRadio treats LoRa Err + UDP Ok as success,
-        // so a single CAD miss would never retry at the router.
+        let mut saw_tx_fail = false;
         for round in 0..6u8 {
             if self.idle_for_tx().await.is_err() {
                 logbuf::log(b"lora tx dio stuck");
@@ -285,11 +284,12 @@ impl Sx1262Radio {
             if self.emit_tx(frame).await.is_ok() {
                 logbuf::log(b"lora tx ok");
                 let _ = self.enter_rx().await;
-                return Ok(());
+                return Leg::Sent;
             }
+            saw_tx_fail = true;
         }
         let _ = self.enter_rx().await;
-        Err(RadioError)
+        if saw_tx_fail { Leg::Failed } else { Leg::Busy }
     }
 
     async fn take_rx(&mut self) -> Result<bool, RadioError> {
@@ -331,14 +331,11 @@ impl Sx1262Radio {
 impl Radio for Sx1262Radio {
     type Error = RadioError;
 
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
-        if !tx_armed() {
-            return Ok(());
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
+        if !tx_armed() || !self.ready {
+            return Ok(TxReport::lora_only(Leg::Inhibited));
         }
-        if !self.ready {
-            return Ok(());
-        }
-        self.cad_then_tx(frame).await
+        Ok(TxReport::lora_only(self.cad_then_tx(frame).await))
     }
 
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

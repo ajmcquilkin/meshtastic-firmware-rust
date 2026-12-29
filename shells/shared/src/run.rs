@@ -3,7 +3,7 @@ use core::future::{Future, pending, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 
-use mesh_node::{Cipher, Effect, Event, Node, NodeStore, Rng};
+use mesh_node::{Cipher, Effect, Event, Leg, Node, NodeStore, Rng, TxReport};
 use mesh_wire::Frame;
 
 use crate::{ClientInterface, Clock, Radio};
@@ -73,8 +73,8 @@ async fn drain_pending<Rad: Radio>(
     for _ in 0..burst {
         let frame = pending_tx?;
         match radio.start_transmit(&frame).await {
-            Ok(()) => pending_tx = on_done(),
-            Err(_) => {
+            Ok(report) if report.merge() == Leg::Sent => pending_tx = on_done(),
+            Ok(_) | Err(_) => {
                 on_busy();
                 return None;
             }
@@ -100,14 +100,16 @@ where
 {
     for _ in 0..TX_BURST {
         let frame = pending_tx?;
-        match radio.start_transmit(&frame).await {
-            Ok(()) => {
-                pending_tx = take_tx(node.step(clock.now(), Event::TransmitDone), client);
-            }
-            Err(_) => {
-                let _ = node.step(clock.now(), Event::ChannelBusy);
-                return None;
-            }
+        let report = match radio.start_transmit(&frame).await {
+            Ok(report) => report,
+            Err(_) => TxReport {
+                lora: Leg::Failed,
+                udp: Leg::Failed,
+            },
+        };
+        pending_tx = take_tx(node.step(clock.now(), Event::TxReport(report)), client);
+        if report.merge() != Leg::Sent {
+            return pending_tx;
         }
     }
     pending_tx
@@ -171,8 +173,8 @@ mod tests {
     use core::cell::Cell;
     use core::future::pending;
     use mesh_node::{
-        Delivery, Instant, Modem, Node, NodeNum, NoopCipher, Outgoing, PacketId, RamNodeStore,
-        SendError, Signal, Snr,
+        Delivery, Instant, Leg, Modem, Node, NodeNum, NoopCipher, Outgoing, PacketId, RamNodeStore,
+        SendError, Signal, Snr, TxReport,
     };
     use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops};
     use std::future::Future;
@@ -236,9 +238,9 @@ mod tests {
     impl Radio for TestRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
             self.sent.push(*frame);
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -285,8 +287,8 @@ mod tests {
     impl Radio for RxRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
-            Ok(())
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -332,9 +334,9 @@ mod tests {
     impl Radio for ReadyTimerAndRx {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
             self.tx = self.tx.saturating_add(1);
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -590,9 +592,9 @@ mod tests {
     impl Radio for CancelRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
             self.sent.set(self.sent.get().saturating_add(1));
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

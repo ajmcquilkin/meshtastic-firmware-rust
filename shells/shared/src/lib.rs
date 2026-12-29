@@ -15,6 +15,7 @@ use mesh_node::{ClassifiedRx, Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, Hops, PacketId};
 
+pub use mesh_router::{Leg, TxReport};
 pub use mux::MuxRadio;
 pub use run::run;
 pub use udp_mesh::{decode_udp_mesh, encode_udp_mesh};
@@ -22,12 +23,12 @@ pub use udp_mesh::{decode_udp_mesh, encode_udp_mesh};
 pub trait Radio {
     type Error;
 
-    /// Runs CAD, then TX. A busy CAD becomes [`Event::ChannelBusy`].
+    /// TX one frame. CAD busy is [`Leg::Busy`], not a transport error.
     #[expect(
         async_fn_in_trait,
         reason = "Embassy's executor is not Send. Host and Embassy share one async fn signature."
     )]
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error>;
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error>;
 
     /// Cancel-safe: dropping the future must not lose a later datagram.
     #[expect(
@@ -79,12 +80,12 @@ mod tests {
     impl Radio for StubRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
-            Ok(())
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
+            Ok(TxReport::lora_only(mesh_router::Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
-            Ok(Event::TransmitDone)
+            Ok(Event::Tick)
         }
     }
 

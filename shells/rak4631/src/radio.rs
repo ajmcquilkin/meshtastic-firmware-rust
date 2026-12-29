@@ -2,7 +2,7 @@
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, IpEndpoint, Ipv4Address};
 use mesh_data::{MAX_MESH_PACKET, MeshPacket};
-use mesh_node::{Event, NodeNum, Signal};
+use mesh_node::{Event, Leg, NodeNum, Signal, TxReport};
 use mesh_router::Snr;
 use mesh_shell_shared::{Radio, decode_udp_mesh, encode_udp_mesh};
 use mesh_wire::Frame;
@@ -39,13 +39,13 @@ pub struct RadioError;
 impl Radio for UdpMeshRadio {
     type Error = RadioError;
 
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
         let mut buf = [0u8; MAX_MESH_PACKET];
         let Some(n) = encode_udp_mesh(frame, &mut buf) else {
-            return Ok(());
+            return Ok(TxReport::udp_only(Leg::Failed));
         };
         let Some(pkt) = buf.get(..n) else {
-            return Ok(());
+            return Ok(TxReport::udp_only(Leg::Failed));
         };
         let dests = [
             IpEndpoint::new(IpAddress::Ipv4(MESH_GROUP), MESH_PORT),
@@ -59,9 +59,9 @@ impl Radio for UdpMeshRadio {
         }
         if !sent {
             logbuf::log(b"mesh tx fail");
-            return Err(RadioError);
+            return Ok(TxReport::udp_only(Leg::Failed));
         }
-        Ok(())
+        Ok(TxReport::udp_only(Leg::Sent))
     }
 
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

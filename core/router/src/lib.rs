@@ -7,6 +7,7 @@ mod history;
 mod modem;
 mod queue;
 mod time;
+mod tx;
 
 use core::num::NonZeroU8;
 
@@ -20,6 +21,7 @@ pub use modem::{
     UTIL_WINDOW_MS, cw_from_snr, cw_from_util_percent, map_i32, pow2_cw,
 };
 pub use time::{Instant, Snr};
+pub use tx::{Leg, TxReport};
 
 /// Floor for `Router` history. Below this, `Router::new` fails to compile.
 pub const MIN_HISTORY: usize = 100;
@@ -293,9 +295,19 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn transmit_done(&mut self, now: Instant, rng: &mut impl Rng) {
-        if let Some(done) = self.queue.finish_on_air() {
+        self.transmit_complete(now, true, rng);
+    }
+
+    pub fn transmit_complete(&mut self, now: Instant, count_air: bool, rng: &mut impl Rng) {
+        if let Some(done) = self.queue.finish_on_air()
+            && count_air
+        {
             self.channel_was_used(now, done.frame.len(), rng);
         }
+    }
+
+    pub fn transmit_failed(&mut self) {
+        let _ = self.queue.finish_on_air();
     }
 
     pub fn channel_busy(&mut self, now: Instant, rng: &mut impl Rng) {
