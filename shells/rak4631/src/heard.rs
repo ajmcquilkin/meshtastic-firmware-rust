@@ -9,27 +9,27 @@ use mesh_data::{FirehoseMode, HeardSlot, OfflineFifo};
 
 static FIFO: Mutex<CriticalSectionRawMutex, RefCell<OfflineFifo>> =
     Mutex::new(RefCell::new(OfflineFifo::new()));
-pub static NOTE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub(crate) static NOTE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-pub fn push(slot: HeardSlot) {
+pub(crate) fn push(slot: HeardSlot) {
     FIFO.lock(|f| f.borrow_mut().push(slot));
     NOTE.signal(());
 }
 
-pub fn drops() -> u32 {
+pub(crate) fn drops() -> u32 {
     FIFO.lock(|f| f.borrow().drops())
 }
 
-pub fn pending() -> bool {
+pub(crate) fn pending() -> bool {
     FIFO.lock(|f| !f.borrow().is_empty())
 }
 
-pub fn poke() {
+pub(crate) fn poke() {
     if pending() {
         NOTE.signal(());
     }
 }
 
-pub fn next(mode: FirehoseMode, meshrs: bool) -> Option<(HeardSlot, bool, bool)> {
+pub(crate) fn next(mode: FirehoseMode, meshrs: bool) -> Option<(HeardSlot, bool, bool)> {
     FIFO.lock(|f| f.borrow_mut().take_next(mode, meshrs))
 }

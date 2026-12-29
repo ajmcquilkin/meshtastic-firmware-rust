@@ -20,7 +20,7 @@ use crate::net::FlashMutex;
 use crate::ota_apply::apply_ota;
 use crate::persist;
 
-pub trait Port {
+pub(crate) trait Port {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), ()>;
     fn prepare_ota(&mut self) {}
@@ -59,7 +59,7 @@ impl<P: Port> ImageSource for Prefixed<'_, P> {
     }
 }
 
-pub async fn serve<P: Port>(
+pub(crate) async fn serve<P: Port>(
     port: &mut P,
     flash: &'static FlashMutex,
     ipv4: Option<[u8; 4]>,

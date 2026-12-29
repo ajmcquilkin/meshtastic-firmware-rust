@@ -4,7 +4,7 @@ use std::collections::BinaryHeap;
 
 use mesh_node::Instant;
 
-pub enum Kind {
+pub(crate) enum Kind {
     Wake(usize),
     TxDone {
         sender: usize,
@@ -18,7 +18,7 @@ pub enum Kind {
 }
 
 /// Total order is `(at, seq)` only. Kind and node are not in `Ord`; same-ms events follow push order.
-pub struct HeapEvent {
+pub(crate) struct HeapEvent {
     pub at: Instant,
     pub seq: u64,
     pub kind: Kind,
@@ -44,20 +44,20 @@ impl Ord for HeapEvent {
     }
 }
 
-pub struct EventClock {
+pub(crate) struct EventClock {
     heap: BinaryHeap<HeapEvent>,
     seq: u64,
 }
 
 impl EventClock {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             heap: BinaryHeap::new(),
             seq: 0,
         }
     }
 
-    pub fn push(&mut self, at: Instant, kind: Kind) {
+    pub(crate) fn push(&mut self, at: Instant, kind: Kind) {
         self.seq = self.seq.saturating_add(1);
         self.heap.push(HeapEvent {
             at,
@@ -66,7 +66,7 @@ impl EventClock {
         });
     }
 
-    pub fn pop(&mut self) -> Option<HeapEvent> {
+    pub(crate) fn pop(&mut self) -> Option<HeapEvent> {
         self.heap.pop()
     }
 }

@@ -21,6 +21,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unreachable_pub = "deny"
+missing_docs = "deny"
 
 [workspace.lints.clippy]
 allow_attributes = "deny"

@@ -354,6 +354,21 @@ def core_crate_graph() -> dict[str, list[str]]:
     return graph
 
 
+# Intended core DAG, then shells/: wire/pb (leaves), crypto/data/router,
+# modules, node. Exact workspace path-deps; extra or missing edges fail CI.
+CORE_ALLOWED_WORKSPACE_DEPS: dict[str, frozenset[str]] = {
+    "mesh-wire": frozenset(),
+    "mesh-pb": frozenset(),
+    "mesh-crypto": frozenset({"mesh-wire"}),
+    "mesh-data": frozenset({"mesh-pb"}),
+    "mesh-router": frozenset({"mesh-wire"}),
+    "mesh-modules": frozenset({"mesh-data", "mesh-router", "mesh-wire"}),
+    "mesh-node": frozenset(
+        {"mesh-crypto", "mesh-data", "mesh-modules", "mesh-router", "mesh-wire"}
+    ),
+}
+
+
 def check_dag() -> int:
     meta = cargo_metadata()
     root = Path(meta["workspace_root"]).resolve()
@@ -373,6 +388,22 @@ def check_dag() -> int:
         return 1
 
     errors = 0
+    found = {pkg["name"] for pkg in core_pkgs}
+    extra_allow = sorted(set(CORE_ALLOWED_WORKSPACE_DEPS) - found)
+    missing_allow = sorted(found - set(CORE_ALLOWED_WORKSPACE_DEPS))
+    if extra_allow:
+        fail(
+            "CORE_ALLOWED_WORKSPACE_DEPS names crates not under core/: "
+            + ", ".join(extra_allow)
+        )
+        errors += 1
+    if missing_allow:
+        fail(
+            "core crate missing from CORE_ALLOWED_WORKSPACE_DEPS: "
+            + ", ".join(missing_allow)
+        )
+        errors += 1
+
     for pkg in core_pkgs:
         name = pkg["name"]
         manifest_dir = Path(pkg["manifest_path"]).resolve().parent
@@ -421,33 +452,20 @@ def check_dag() -> int:
                 )
                 errors += 1
 
-        if name == "mesh-router":
-            banned = {"mesh-data", "mesh-crypto"} & set(workspace_deps)
-            if banned:
-                fail(f"mesh-router must never depend on {sorted(banned)} (no plaintext)")
-                errors += 1
-        if name == "mesh-wire" and workspace_deps:
-            fail(f"{name} must have no workspace deps, found {workspace_deps}")
+        allowed = CORE_ALLOWED_WORKSPACE_DEPS.get(name)
+        if allowed is None:
+            continue
+        have = set(workspace_deps)
+        extra = sorted(have - allowed)
+        missing = sorted(allowed - have)
+        if extra:
+            fail(
+                f"{name}: workspace dep {extra} is not in the allowed DAG "
+                f"{sorted(allowed)}"
+            )
             errors += 1
-        if name == "mesh-data":
-            extra = set(workspace_deps) - {"mesh-pb"}
-            if extra:
-                fail(f"mesh-data may depend only on mesh-pb, found {sorted(extra)}")
-                errors += 1
-        if name == "mesh-pb" and workspace_deps:
-            fail(f"{name} must have no workspace deps, found {workspace_deps}")
-            errors += 1
-        if name == "mesh-modules":
-            allowed = {"mesh-data", "mesh-router", "mesh-wire"}
-            extra = set(workspace_deps) - allowed
-            if extra:
-                fail(
-                    f"mesh-modules may depend only on mesh-data, mesh-router, mesh-wire, "
-                    f"found {sorted(extra)}"
-                )
-                errors += 1
-        if name == "mesh-node" and "mesh-modules" not in workspace_deps:
-            fail("mesh-node must depend on mesh-modules")
+        if missing:
+            fail(f"{name}: missing required workspace dep {missing}")
             errors += 1
     return errors
 
@@ -1109,7 +1127,7 @@ def check_rak_policy_allowlist() -> int:
 GATES: tuple[Gate, ...] = (
     Gate(
         "core-dag",
-        "`core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`; `mesh-modules` may depend only on `mesh-data` / `mesh-router` / `mesh-wire`",
+        "`core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. Allowed DAG is exact: `wire`/`pb` have no workspace deps; `crypto`/`router` -> `wire`; `data` -> `pb`; `modules` -> `data`/`router`/`wire`; `node` -> `crypto`/`data`/`modules`/`router`/`wire`; then `shells/`",
         check_dag,
         "check_dag",
     ),

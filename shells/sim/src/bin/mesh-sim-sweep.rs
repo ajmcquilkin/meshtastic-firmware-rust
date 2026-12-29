@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Sweep CLI for `mesh-sim` scale/break/compare runs.
 use std::env;
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};

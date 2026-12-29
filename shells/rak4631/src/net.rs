@@ -24,29 +24,29 @@ use crate::logbuf;
 use crate::radio::{MESH_GROUP, MESH_GROUP_SCOPED, MESH_PORT};
 use crate::stream::{self, Port};
 
-pub const PHONE_TCP_PORT: u16 = 4403;
+pub(crate) const PHONE_TCP_PORT: u16 = 4403;
 
 type EthSpi = ExclusiveDevice<Spim<'static>, Output<'static>, Delay>;
-pub type WiznetRunner = Runner<'static, W5100S, EthSpi, Input<'static>, Output<'static>>;
-pub type NetDevice = Device<'static>;
+pub(crate) type WiznetRunner = Runner<'static, W5100S, EthSpi, Input<'static>, Output<'static>>;
+pub(crate) type NetDevice = Device<'static>;
 
-pub type FlashMutex = Mutex<NoopRawMutex, BlockingAsync<Nvmc<'static>>>;
+pub(crate) type FlashMutex = Mutex<NoopRawMutex, BlockingAsync<Nvmc<'static>>>;
 
 static WIZNET_STATE: StaticCell<State<2, 2>> = StaticCell::new();
 static FLASH: StaticCell<FlashMutex> = StaticCell::new();
 
 #[embassy_executor::task]
-pub async fn ethernet_task(runner: WiznetRunner) -> ! {
+pub(crate) async fn ethernet_task(runner: WiznetRunner) -> ! {
     runner.run().await
 }
 
 #[embassy_executor::task]
-pub async fn net_task(mut runner: embassy_net::Runner<'static, NetDevice>) -> ! {
+pub(crate) async fn net_task(mut runner: embassy_net::Runner<'static, NetDevice>) -> ! {
     runner.run().await
 }
 
 #[embassy_executor::task]
-pub async fn wdt_task(mut wdt: WatchdogHandle, mut led: Output<'static>) -> ! {
+pub(crate) async fn wdt_task(mut wdt: WatchdogHandle, mut led: Output<'static>) -> ! {
     loop {
         wdt.pet();
         led.set_high();
@@ -75,7 +75,7 @@ impl Port for TcpPort<'_, '_> {
 }
 
 #[embassy_executor::task]
-pub async fn phone_4403_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
+pub(crate) async fn phone_4403_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 2048];
     loop {
@@ -92,7 +92,7 @@ pub async fn phone_4403_task(stack: Stack<'static>, flash: &'static FlashMutex) 
     }
 }
 
-pub async fn bring_up_wiznet(
+pub(crate) async fn bring_up_wiznet(
     spim: Spim<'static>,
     cs: Peri<'static, P0_26>,
     rst: Peri<'static, P0_21>,
@@ -120,11 +120,13 @@ pub async fn bring_up_wiznet(
     }
 }
 
-pub fn init_flash(nvmc: Peri<'static, embassy_nrf::peripherals::NVMC>) -> &'static FlashMutex {
+pub(crate) fn init_flash(
+    nvmc: Peri<'static, embassy_nrf::peripherals::NVMC>,
+) -> &'static FlashMutex {
     FLASH.init(Mutex::new(BlockingAsync::new(Nvmc::new(nvmc))))
 }
 
-pub async fn confirm_boot(flash: &'static FlashMutex) -> bool {
+pub(crate) async fn confirm_boot(flash: &'static FlashMutex) -> bool {
     let config = FirmwareUpdaterConfig::from_linkerfile(flash, flash);
     let mut magic = [0u8; 4];
     let mut updater = FirmwareUpdater::new(config, &mut magic);
@@ -137,12 +139,12 @@ pub async fn confirm_boot(flash: &'static FlashMutex) -> bool {
     }
 }
 
-pub async fn join_mesh(stack: Stack<'static>) {
+pub(crate) async fn join_mesh(stack: Stack<'static>) {
     let _ = stack.join_multicast_group(MESH_GROUP);
     let _ = stack.join_multicast_group(MESH_GROUP_SCOPED);
 }
 
-pub fn mesh_socket(
+pub(crate) fn mesh_socket(
     stack: Stack<'static>,
     rx_meta: &'static mut [embassy_net::udp::PacketMetadata],
     rx_buf: &'static mut [u8],
@@ -154,11 +156,11 @@ pub fn mesh_socket(
     Some(sock)
 }
 
-pub fn enable_io_power(pin: Peri<'static, P1_02>) -> Output<'static> {
+pub(crate) fn enable_io_power(pin: Peri<'static, P1_02>) -> Output<'static> {
     Output::new(pin, Level::High, OutputDrive::Standard)
 }
 
-pub async fn wait_ipv4(stack: Stack<'static>) -> [u8; 4] {
+pub(crate) async fn wait_ipv4(stack: Stack<'static>) -> [u8; 4] {
     stack.wait_config_up().await;
     loop {
         if let Some(cfg) = stack.config_v4() {

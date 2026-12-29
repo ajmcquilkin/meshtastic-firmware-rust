@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_sim::{Destination, Hops, Instant, PacketId, random_topology};
 
 fn run_seed(seed: u32) -> (mesh_sim::Sim, PacketId) {

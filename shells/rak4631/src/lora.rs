@@ -25,22 +25,22 @@ use crate::persist;
 static LAST_RSSI: AtomicI16 = AtomicI16::new(0);
 static LAST_SNR_Q: AtomicI8 = AtomicI8::new(0);
 
-pub fn tx_armed() -> bool {
+pub(crate) fn tx_armed() -> bool {
     persist::tx_enabled()
 }
 
-pub fn last_rssi_dbm() -> i16 {
+pub(crate) fn last_rssi_dbm() -> i16 {
     LAST_RSSI.load(Ordering::Relaxed)
 }
 
-pub fn last_snr_quarter() -> i8 {
+pub(crate) fn last_snr_quarter() -> i8 {
     LAST_SNR_Q.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct RadioError;
+pub(crate) struct RadioError;
 
-pub struct Sx1262Radio {
+pub(crate) struct Sx1262Radio {
     spi: Spim<'static>,
     cs: Output<'static>,
     reset: Output<'static>,
@@ -54,7 +54,7 @@ pub struct Sx1262Radio {
 }
 
 impl Sx1262Radio {
-    pub fn new(
+    pub(crate) fn new(
         spi: Spim<'static>,
         cs: Peri<'static, peripherals::P1_10>,
         reset: Peri<'static, peripherals::P1_06>,
@@ -76,7 +76,7 @@ impl Sx1262Radio {
         }
     }
 
-    pub async fn init(&mut self, plan: &RadioPlan) -> Result<(), RadioError> {
+    pub(crate) async fn init(&mut self, plan: &RadioPlan) -> Result<(), RadioError> {
         Timer::after(Duration::from_millis(10)).await;
         self.reset.set_low();
         Timer::after(Duration::from_millis(2)).await;
@@ -359,7 +359,7 @@ impl Radio for Sx1262Radio {
     }
 }
 
-pub fn spi1_config() -> embassy_nrf::spim::Config {
+pub(crate) fn spi1_config() -> embassy_nrf::spim::Config {
     let mut cfg = embassy_nrf::spim::Config::default();
     cfg.frequency = embassy_nrf::spim::Frequency::M2;
     cfg

@@ -9,10 +9,10 @@ use mesh_wire::{Destination, Hops};
 use crate::logbuf;
 use crate::persist;
 
-pub const PACKET_MAX: usize = mesh_data::MAX_PAYLOAD;
+pub(crate) const PACKET_MAX: usize = mesh_data::MAX_PAYLOAD;
 
 #[derive(Clone, Copy)]
-pub struct PacketOut {
+pub(crate) struct PacketOut {
     dest: Destination,
     hop_limit: Hops,
     want_ack: bool,
@@ -26,7 +26,7 @@ pub struct PacketOut {
 }
 
 impl PacketOut {
-    pub fn from_client(pkt: ClientPacket<'_>, max_hops: Hops) -> Option<Self> {
+    pub(crate) fn from_client(pkt: ClientPacket<'_>, max_hops: Hops) -> Option<Self> {
         if pkt.data.payload.len() > PACKET_MAX {
             return None;
         }
@@ -61,14 +61,14 @@ impl PacketOut {
     }
 }
 
-pub static SEND: Channel<CriticalSectionRawMutex, PacketOut, 2> = Channel::new();
+pub(crate) static SEND: Channel<CriticalSectionRawMutex, PacketOut, 2> = Channel::new();
 
-pub struct ChannelClient {
+pub(crate) struct ChannelClient {
     current: PacketOut,
 }
 
 impl ChannelClient {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             current: PacketOut {
                 dest: Destination::BROADCAST,

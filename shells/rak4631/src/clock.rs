@@ -3,7 +3,7 @@ use embassy_time::{Duration, Instant as EmbassyInstant, Timer};
 use mesh_node::Instant;
 use mesh_shell_shared::Clock;
 
-pub struct EmbassyClock;
+pub(crate) struct EmbassyClock;
 
 impl Clock for EmbassyClock {
     fn now(&self) -> Instant {

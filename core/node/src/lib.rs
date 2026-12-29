@@ -3,7 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod cipher;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod store;
 
 use mesh_data::{
@@ -40,11 +42,13 @@ pub use mesh_wire::{
 pub use store::{NodeRecord, NodeStore, RamNodeStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Signal {
     pub snr: Snr,
     pub rssi_dbm: i16,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Signal {
     pub const fn from_snr(snr: Snr) -> Self {
         Self { snr, rssi_dbm: 0 }
@@ -52,12 +56,14 @@ impl Signal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Delivery<'a> {
     pub header: Header,
     pub plaintext: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct ClassifiedRx<'a> {
     pub addressing: Addressing,
     pub meta: RxMeta,
@@ -66,6 +72,7 @@ pub struct ClassifiedRx<'a> {
     pub decrypted: bool,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<'a> ClassifiedRx<'a> {
     pub fn stock_delivery(&self) -> Option<Delivery<'a>> {
         if self.meta.duplicate || !self.decrypted {
@@ -105,6 +112,7 @@ impl<'a> ClassifiedRx<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Outgoing<'a> {
     pub dest: Destination,
     pub hop_limit: Hops,
@@ -114,6 +122,7 @@ pub struct Outgoing<'a> {
     pub data: Data<'a>,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<'a> Outgoing<'a> {
     pub fn text(dest: Destination, hop_limit: Hops, payload: &'a [u8]) -> Self {
         Self {
@@ -133,6 +142,7 @@ impl<'a> Outgoing<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum SendError {
     QueueFull,
     PayloadTooLong,
@@ -141,7 +151,9 @@ pub enum SendError {
     Airtime,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const ACK_RETRIES: u8 = 3;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const PENDING_ACKS: usize = 4;
 const RETRY_BASE_MS: u64 = 2_000;
 
@@ -154,6 +166,7 @@ struct Pending {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum Event<'a> {
     Received { bytes: &'a [u8], signal: Signal },
     TxReport(TxReport),
@@ -163,12 +176,14 @@ pub enum Event<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum Effect<'a> {
     Transmit(&'a Frame),
     Cad,
     Received(ClassifiedRx<'a>),
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Node<C, S, R, B = NoopBattery, const HISTORY: usize = DEFAULT_HISTORY> {
     num: NodeNum,
     modem: Modem,
@@ -191,6 +206,7 @@ pub struct Node<C, S, R, B = NoopBattery, const HISTORY: usize = DEFAULT_HISTORY
     boot_at: Instant,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<C: Cipher, S: NodeStore, R: Rng, B: Battery + Default, const HISTORY: usize>
     Node<C, S, R, B, HISTORY>
 {
@@ -199,6 +215,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery + Default, const HISTORY: usize
     }
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, S, R, B, HISTORY> {
     pub fn with_battery(
         num: NodeNum,

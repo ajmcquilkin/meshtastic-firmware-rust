@@ -3,15 +3,25 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod battery;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod broadcast;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod neighborinfo;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod neighbors;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod nodeinfo;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod port;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod position;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod table;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod telemetry;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod time;
 
 pub use battery::{Battery, BatteryReading, NoopBattery, lipo_percent};

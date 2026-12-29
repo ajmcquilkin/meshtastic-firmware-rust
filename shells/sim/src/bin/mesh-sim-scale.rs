@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Scale-harness CLI for `mesh-sim`.
 use std::io::{self, Write};
 
 use mesh_sim::{Metrics, ScaleSpec, run_scale};

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_sim::{
     AggMetrics, LoadSpec, ScaleSpec, SweepConfig, floods_in_window, run_compare, run_loaded,
     run_scale,

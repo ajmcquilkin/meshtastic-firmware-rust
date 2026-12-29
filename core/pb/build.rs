@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! micropb-gen driver for stock Meshtastic and `meshrs.v1` protos.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;

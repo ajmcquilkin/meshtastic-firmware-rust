@@ -46,7 +46,7 @@ fn map_fw_err(err: FirmwareUpdaterError) -> OtaError {
     }
 }
 
-pub async fn apply_ota<S: ImageSource>(
+pub(crate) async fn apply_ota<S: ImageSource>(
     src: &mut S,
     flash: &'static FlashMutex,
     header: &Header,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! embassy-boot nRF52840 dual-slot loader.
 #![no_std]
 #![no_main]
 

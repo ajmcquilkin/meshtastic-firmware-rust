@@ -4,55 +4,55 @@ use mesh_wire::Frame;
 use crate::{Instant, Priority, Snr, TX_QUEUE};
 
 #[derive(Clone, Copy)]
-pub struct TxSlot {
-    pub frame: Frame,
-    pub from: u32,
-    pub id: u32,
-    pub hop_limit: u8,
-    pub priority: Priority,
-    pub cancel_after: u8,
-    pub heard: u8,
-    pub is_relay: bool,
-    pub never_cancel: bool,
-    pub snr: Snr,
-    pub seq: u16,
-    pub on_air: bool,
-    pub tx_after: Instant,
+pub(crate) struct TxSlot {
+    pub(crate) frame: Frame,
+    pub(crate) from: u32,
+    pub(crate) id: u32,
+    pub(crate) hop_limit: u8,
+    pub(crate) priority: Priority,
+    pub(crate) cancel_after: u8,
+    pub(crate) heard: u8,
+    pub(crate) is_relay: bool,
+    pub(crate) never_cancel: bool,
+    pub(crate) snr: Snr,
+    pub(crate) seq: u16,
+    pub(crate) on_air: bool,
+    pub(crate) tx_after: Instant,
 }
 
-pub struct TxQueue {
+pub(crate) struct TxQueue {
     slots: [Option<TxSlot>; TX_QUEUE],
     next_seq: u16,
 }
 
 impl TxQueue {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             slots: [None; TX_QUEUE],
             next_seq: 0,
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
     }
 
-    pub fn contains(&self, from: u32, id: u32) -> bool {
+    pub(crate) fn contains(&self, from: u32, id: u32) -> bool {
         self.slots
             .iter()
             .flatten()
             .any(|s| s.from == from && s.id == id)
     }
 
-    pub fn on_air(&self) -> bool {
+    pub(crate) fn on_air(&self) -> bool {
         self.slots.iter().flatten().any(|s| s.on_air)
     }
 
-    pub fn push(&mut self, mut slot: TxSlot) -> Result<(), ()> {
+    pub(crate) fn push(&mut self, mut slot: TxSlot) -> Result<(), ()> {
         let dest = self.slots.iter_mut().find(|s| s.is_none()).ok_or(())?;
         slot.seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -60,12 +60,12 @@ impl TxQueue {
         Ok(())
     }
 
-    pub fn best_waiting(&self) -> Option<&TxSlot> {
+    pub(crate) fn best_waiting(&self) -> Option<&TxSlot> {
         self.best_waiting_index()
             .and_then(|i| self.slots.get(i).and_then(|s| s.as_ref()))
     }
 
-    pub fn take_due(&mut self, now: Instant) -> Option<&Frame> {
+    pub(crate) fn take_due(&mut self, now: Instant) -> Option<&Frame> {
         if self.on_air() {
             return None;
         }
@@ -78,7 +78,7 @@ impl TxQueue {
         Some(&slot.frame)
     }
 
-    pub fn finish_on_air(&mut self) -> Option<TxSlot> {
+    pub(crate) fn finish_on_air(&mut self) -> Option<TxSlot> {
         let idx = self
             .slots
             .iter()
@@ -86,7 +86,7 @@ impl TxQueue {
         self.slots.get_mut(idx).and_then(Option::take)
     }
 
-    pub fn release_on_air(&mut self) -> Option<&mut TxSlot> {
+    pub(crate) fn release_on_air(&mut self) -> Option<&mut TxSlot> {
         let idx = self
             .slots
             .iter()
@@ -96,12 +96,12 @@ impl TxQueue {
         Some(slot)
     }
 
-    pub fn best_waiting_mut(&mut self) -> Option<&mut TxSlot> {
+    pub(crate) fn best_waiting_mut(&mut self) -> Option<&mut TxSlot> {
         let idx = self.best_waiting_index()?;
         self.slots.get_mut(idx).and_then(|s| s.as_mut())
     }
 
-    pub fn note_dupe(&mut self, from: u32, id: u32) -> bool {
+    pub(crate) fn note_dupe(&mut self, from: u32, id: u32) -> bool {
         let mut remove = None;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let Some(s) = slot else {
@@ -127,7 +127,13 @@ impl TxQueue {
         false
     }
 
-    pub fn replace_if_higher_hops(&mut self, from: u32, id: u32, frame: Frame, hop: u8) -> bool {
+    pub(crate) fn replace_if_higher_hops(
+        &mut self,
+        from: u32,
+        id: u32,
+        frame: Frame,
+        hop: u8,
+    ) -> bool {
         for slot in self.slots.iter_mut() {
             let Some(s) = slot else {
                 continue;

@@ -3,11 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod cad;
 mod history;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod modem;
 mod queue;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod time;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod tx;
 
 use core::num::NonZeroU8;
@@ -29,16 +33,21 @@ pub use tx::{Leg, TxReport};
 pub const MIN_HISTORY: usize = 100;
 /// nRF52840 packet-history size.
 pub const DEFAULT_HISTORY: usize = 240;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const TX_QUEUE: usize = 16;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const AIRTIME_LIMIT_PERCENT: u8 = 40;
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub trait Rng {
     fn next_u32(&mut self) -> u32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Priority(u8);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Priority {
     /// Stock 2.7.26 `mesh.proto` `MeshPacket.Priority.BACKGROUND`.
     pub const BACKGROUND: Self = Self(10);
@@ -58,11 +67,13 @@ impl Priority {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct TxClass {
     pub priority: Priority,
     pub cancel_after: NonZeroU8,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl TxClass {
     pub fn text() -> Self {
         Self {
@@ -80,6 +91,7 @@ impl TxClass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Modem {
     pub spreading_factor: u8,
     pub bandwidth_hz: u32,
@@ -88,6 +100,7 @@ pub struct Modem {
     pub cad_symbols: u16,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Modem {
     /// LongFast SX126x. Slot time is 44 ms (`cad_symbols = 4`).
     pub const LONG_FAST: Self = Self {
@@ -126,6 +139,7 @@ impl Modem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum Receipt {
     Ignored,
     Heard,
@@ -133,6 +147,7 @@ pub enum Receipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct QueueFull;
 
 #[derive(Clone, Copy)]
@@ -141,6 +156,7 @@ struct AirSample {
     ms: u32,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     self_num: NodeNum,
     modem: Modem,
@@ -152,6 +168,7 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     tx_head: usize,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<const HISTORY: usize> Router<HISTORY> {
     pub const fn new(self_num: NodeNum, modem: Modem) -> Self {
         const {

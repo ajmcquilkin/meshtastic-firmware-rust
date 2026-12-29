@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_sim::{
     ChannelHash, Data, Destination, Frame, Header, Hops, Instant, NodeNum, PacketId, PortNum,
     RelayByte, Sim, Snr, decode_text,

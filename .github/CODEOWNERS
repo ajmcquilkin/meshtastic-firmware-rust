@@ -1,0 +1,3 @@
+# Public API snapshots. GitHub CODEOWNERS only enforces review when a
+# repository ruleset requires code owner review; that is not enabled here.
+/api-snapshots/ @ajmcquilkin

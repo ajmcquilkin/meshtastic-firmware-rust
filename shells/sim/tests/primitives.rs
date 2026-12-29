@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_data::{ClientPacket, Data, Owner, PortNum, decode_routing, decode_user_public_key};
 use mesh_shell_shared::control::{Command, from_to_radio};
 use mesh_sim::{

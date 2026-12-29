@@ -26,8 +26,8 @@ pub const PERSIST_MAX: usize = 144;
 pub const NTP_SERVER_MAX: usize = 32;
 pub const HOP_LIMIT_DEFAULT: u8 = 3;
 pub const HOP_LIMIT_MAX: u8 = 7;
-pub const REGION_MAX: u8 = 37;
-pub const PRESET_MAX: u8 = 16;
+pub(crate) const REGION_MAX: u8 = 37;
+pub(crate) const PRESET_MAX: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionCode(u8);

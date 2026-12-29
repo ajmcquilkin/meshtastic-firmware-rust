@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_sim::{GeomSpec, Hops, Metrics, PacketId, ScaleOutcome, ScaleSpec, run_scale};
 
 fn pair_spec() -> ScaleSpec {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_data::decode_routing;
 use mesh_sim::{
     ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, Outgoing,

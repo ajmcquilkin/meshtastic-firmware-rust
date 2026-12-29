@@ -9,11 +9,11 @@ use mesh_wire::Frame;
 
 use crate::logbuf;
 
-pub const MESH_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 0, 69);
-pub const MESH_GROUP_SCOPED: Ipv4Address = Ipv4Address::new(239, 0, 0, 69);
-pub const MESH_PORT: u16 = 4403;
+pub(crate) const MESH_GROUP: Ipv4Address = Ipv4Address::new(224, 0, 0, 69);
+pub(crate) const MESH_GROUP_SCOPED: Ipv4Address = Ipv4Address::new(239, 0, 0, 69);
+pub(crate) const MESH_PORT: u16 = 4403;
 
-pub struct UdpMeshRadio {
+pub(crate) struct UdpMeshRadio {
     sock: UdpSocket<'static>,
     self_num: NodeNum,
     rx: [u8; MAX_MESH_PACKET],
@@ -22,7 +22,7 @@ pub struct UdpMeshRadio {
 }
 
 impl UdpMeshRadio {
-    pub fn new(sock: UdpSocket<'static>, self_num: NodeNum) -> Self {
+    pub(crate) fn new(sock: UdpSocket<'static>, self_num: NodeNum) -> Self {
         Self {
             sock,
             self_num,
@@ -34,7 +34,7 @@ impl UdpMeshRadio {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct RadioError;
+pub(crate) struct RadioError;
 
 impl Radio for UdpMeshRadio {
     type Error = RadioError;
@@ -95,6 +95,6 @@ impl Radio for UdpMeshRadio {
     }
 }
 
-pub fn empty_meta() -> [PacketMetadata; 4] {
+pub(crate) fn empty_meta() -> [PacketMetadata; 4] {
     [PacketMetadata::EMPTY; 4]
 }

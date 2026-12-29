@@ -1,0 +1,2 @@
+# crate<TAB>signature<TAB>reason — generated mesh-pb types in other crates' public APIs.
+# Empty means none are allowed; add a line to document an existing leak.

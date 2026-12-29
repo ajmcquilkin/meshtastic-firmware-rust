@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! nRF52840 RAK4631 Embassy firmware: Ethernet radio, USB/TCP PhoneAPI, MOTA.
 #![no_std]
 #![no_main]
 

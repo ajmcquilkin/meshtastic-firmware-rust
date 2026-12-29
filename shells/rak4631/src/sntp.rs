@@ -28,7 +28,7 @@ static RX_BUF: StaticCell<[u8; 128]> = StaticCell::new();
 static TX_BUF: StaticCell<[u8; 128]> = StaticCell::new();
 
 #[embassy_executor::task]
-pub async fn task(stack: Stack<'static>) -> ! {
+pub(crate) async fn task(stack: Stack<'static>) -> ! {
     let mut sock = UdpSocket::new(
         stack,
         RX_META.init([PacketMetadata::EMPTY; 2]),

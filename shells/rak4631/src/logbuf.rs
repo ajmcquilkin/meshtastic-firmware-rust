@@ -6,7 +6,7 @@ use embassy_time::Instant;
 
 const CAP: usize = 2048;
 
-pub struct Ring {
+pub(crate) struct Ring {
     buf: [u8; CAP],
     start: usize,
     len: usize,
@@ -35,7 +35,7 @@ impl Ring {
         }
     }
 
-    pub fn snapshot(&self, out: &mut [u8]) -> usize {
+    pub(crate) fn snapshot(&self, out: &mut [u8]) -> usize {
         let n = core::cmp::min(out.len(), self.len);
         let skip = self.len.saturating_sub(n);
         for i in 0..n {
@@ -48,14 +48,14 @@ impl Ring {
     }
 }
 
-pub static RING: Mutex<CriticalSectionRawMutex, Ring> = Mutex::new(Ring::new());
-pub static PULSE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+pub(crate) static RING: Mutex<CriticalSectionRawMutex, Ring> = Mutex::new(Ring::new());
+pub(crate) static PULSE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-pub fn log(msg: &[u8]) {
+pub(crate) fn log(msg: &[u8]) {
     try_log(msg);
 }
 
-pub fn log_i16(prefix: &[u8], n: i16) {
+pub(crate) fn log_i16(prefix: &[u8], n: i16) {
     let mut line = [0u8; 48];
     let mut pos = 0;
     pos = copy_at(&mut line, pos, prefix);
@@ -71,7 +71,7 @@ pub fn log_i16(prefix: &[u8], n: i16) {
     }
 }
 
-pub fn log_u32(prefix: &[u8], n: u32) {
+pub(crate) fn log_u32(prefix: &[u8], n: u32) {
     let mut line = [0u8; 48];
     let mut pos = 0;
     pos = copy_at(&mut line, pos, prefix);
@@ -82,7 +82,7 @@ pub fn log_u32(prefix: &[u8], n: u32) {
     }
 }
 
-pub fn log_ip(prefix: &[u8], oct: [u8; 4]) {
+pub(crate) fn log_ip(prefix: &[u8], oct: [u8; 4]) {
     let mut line = [0u8; 64];
     let mut pos = 0;
     pos = copy_at(&mut line, pos, prefix);

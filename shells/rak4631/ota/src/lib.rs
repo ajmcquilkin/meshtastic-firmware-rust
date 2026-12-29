@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! MOTA image receive, CRC, and Ed25519 header parse.
 
 #![no_std]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod crc;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod header;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod session;
 
 pub use crc::crc32;
@@ -13,6 +17,7 @@ pub use session::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum OtaError {
     Empty,
     Oversize,
@@ -27,6 +32,7 @@ pub enum OtaError {
     Busy,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl OtaError {
     pub fn as_str(self) -> &'static str {
         match self {

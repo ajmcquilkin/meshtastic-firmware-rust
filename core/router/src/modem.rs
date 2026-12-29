@@ -32,7 +32,7 @@ pub const fn pow2_cw(cw: i32) -> u32 {
     1u32 << exp
 }
 
-pub fn random_below(rng: &mut impl crate::Rng, max_exclusive: u32) -> u32 {
+pub(crate) fn random_below(rng: &mut impl crate::Rng, max_exclusive: u32) -> u32 {
     if max_exclusive == 0 {
         0
     } else {

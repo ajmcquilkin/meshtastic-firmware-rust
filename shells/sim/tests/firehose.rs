@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_data::{
     Addressing, Data, FirehoseMode, FrameDecoder, FrameKind, OfflineFifo, PortNum, START1, START2,
     START2_MESHR, encode_frame, encode_frame_kind, encode_meshrs_from_radio, encode_meshrs_heard,

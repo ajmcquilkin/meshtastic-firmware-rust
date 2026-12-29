@@ -21,10 +21,10 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<Option<Sample>>> =
     Mutex::new(RefCell::new(None));
 
 #[derive(Clone, Copy)]
-pub struct RakTime;
+pub(crate) struct RakTime;
 
 impl RakTime {
-    pub fn discipline(unix: UnixMillis, stratum: u8) {
+    pub(crate) fn discipline(unix: UnixMillis, stratum: u8) {
         STATE.lock(|c| {
             *c.borrow_mut() = Some(Sample {
                 unix,
@@ -34,14 +34,14 @@ impl RakTime {
         });
     }
 
-    pub fn last_sync_age_ms(&self) -> Option<u64> {
+    pub(crate) fn last_sync_age_ms(&self) -> Option<u64> {
         STATE.lock(|c| {
             let sample = *c.borrow();
             sample.map(|s| Instant::now().as_millis().saturating_sub(s.mono_ms))
         })
     }
 
-    pub fn stratum(&self) -> Option<u8> {
+    pub(crate) fn stratum(&self) -> Option<u8> {
         match self.now_unix()?.1 {
             TimeQuality::Ntp { stratum } => Some(stratum),
             _ => None,

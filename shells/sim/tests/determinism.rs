@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_sim::{
     Destination, EventLogHash, GeomSpec, Hops, Instant, NodeNum, Sim, Snr, geometric_topology,
     random_topology,

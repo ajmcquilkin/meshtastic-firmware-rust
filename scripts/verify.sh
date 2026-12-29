@@ -88,6 +88,10 @@ export CARGO_BUILD_WARNINGS=deny
 python3 scripts/source_gates.py
 # check: docs-sync: AGENTS.md crate DAG and rule table match the check registry
 python3 scripts/sync_docs.py --check
+# check: public-api: Committed rustdoc public-API snapshots match `cargo doc`; regenerate with `python3 scripts/public_api.py --write`
+python3 scripts/public_api.py --check
+# check: unreachable-pub: `pub` items are crate-private unless they are part of the exported surface
+# check: missing-docs: public items have docs or `#[expect(missing_docs, reason = "...")]`
 
 PROD_CLIPPY=(
   -F unsafe_code

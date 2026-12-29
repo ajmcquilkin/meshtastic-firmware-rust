@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_node::NodeNum;
 
-pub fn node_num() -> NodeNum {
+pub(crate) fn node_num() -> NodeNum {
     let n = ficr_deviceid0();
     if let Some(num) = NodeNum::new(n) {
         return num;
@@ -12,7 +12,7 @@ pub fn node_num() -> NodeNum {
     NodeNum::ONE
 }
 
-pub fn mac_addr() -> [u8; 6] {
+pub(crate) fn mac_addr() -> [u8; 6] {
     let id = ficr_deviceid0().to_le_bytes();
     [
         0x02,

@@ -11,35 +11,35 @@ use mesh_shell_shared::control::ControlError;
 
 use crate::net::FlashMutex;
 
-pub const FLASH_START: u32 = 0x000F_2000;
-pub const FLASH_END: u32 = 0x000F_3000;
+pub(crate) const FLASH_START: u32 = 0x000F_2000;
+pub(crate) const FLASH_END: u32 = 0x000F_3000;
 
 static LIVE: Mutex<CriticalSectionRawMutex, RefCell<DeviceConfig>> =
     Mutex::new(RefCell::new(DeviceConfig::FACTORY));
 static CLIENT_TIME: Mutex<CriticalSectionRawMutex, RefCell<ClientTime>> =
     Mutex::new(RefCell::new(ClientTime::MISSING));
 
-pub fn live() -> DeviceConfig {
+pub(crate) fn live() -> DeviceConfig {
     LIVE.lock(|c| *c.borrow())
 }
 
-pub fn apply_live(cfg: DeviceConfig) {
+pub(crate) fn apply_live(cfg: DeviceConfig) {
     LIVE.lock(|c| *c.borrow_mut() = cfg);
 }
 
-pub fn client_time() -> ClientTime {
+pub(crate) fn client_time() -> ClientTime {
     CLIENT_TIME.lock(|c| *c.borrow())
 }
 
-pub fn apply_client_time(time: ClientTime) {
+pub(crate) fn apply_client_time(time: ClientTime) {
     CLIENT_TIME.lock(|c| *c.borrow_mut() = time);
 }
 
-pub fn tx_enabled() -> bool {
+pub(crate) fn tx_enabled() -> bool {
     live().lora.tx_enabled
 }
 
-pub async fn load(flash: &FlashMutex) -> DeviceConfig {
+pub(crate) async fn load(flash: &FlashMutex) -> DeviceConfig {
     let mut buf = [0u8; PERSIST_MAX];
     {
         let mut nvm = flash.lock().await;
@@ -50,7 +50,7 @@ pub async fn load(flash: &FlashMutex) -> DeviceConfig {
     DeviceConfig::decode_persist(&buf).unwrap_or(DeviceConfig::FACTORY)
 }
 
-pub async fn save(flash: &FlashMutex, cfg: &DeviceConfig) -> Result<(), ControlError> {
+pub(crate) async fn save(flash: &FlashMutex, cfg: &DeviceConfig) -> Result<(), ControlError> {
     cfg.validate().map_err(|_| ControlError::Invalid)?;
     let mut current = [0u8; PERSIST_MAX];
     {

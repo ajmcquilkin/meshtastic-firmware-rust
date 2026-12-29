@@ -24,7 +24,7 @@ const LORA_REGION: u32 = 7;
 const LORA_HOP_LIMIT: u32 = 8;
 const LORA_TX_ENABLED: u32 = 9;
 pub const HW_MODEL_RAK4631: u32 = 9;
-pub const CHANNEL_ROLE_PRIMARY: u32 = 1;
+pub(crate) const CHANNEL_ROLE_PRIMARY: u32 = 1;
 pub const WANT_CONFIG_FRAMES: usize = 5;
 const FIRMWARE_VERSION: &str = "0.0.0-rust";
 

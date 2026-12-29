@@ -2,12 +2,12 @@
 use embassy_nrf::rng::Rng as NrfRng;
 use mesh_router::Rng;
 
-pub struct HwRng {
+pub(crate) struct HwRng {
     inner: NrfRng<'static, embassy_nrf::mode::Async>,
 }
 
 impl HwRng {
-    pub fn new(inner: NrfRng<'static, embassy_nrf::mode::Async>) -> Self {
+    pub(crate) fn new(inner: NrfRng<'static, embassy_nrf::mode::Async>) -> Self {
         Self { inner }
     }
 }

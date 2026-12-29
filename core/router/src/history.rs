@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rec {
-    pub from: u32,
-    pub id: u32,
-    pub hop: u8,
-    pub next_hop: u8,
+pub(crate) struct Rec {
+    pub(crate) from: u32,
+    pub(crate) id: u32,
+    pub(crate) hop: u8,
+    pub(crate) next_hop: u8,
 }
 
-pub struct History<const N: usize> {
+pub(crate) struct History<const N: usize> {
     recs: [Rec; N],
     head: usize,
 }
 
 impl<const N: usize> History<N> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             recs: [Rec {
                 from: 0,
@@ -25,14 +25,14 @@ impl<const N: usize> History<N> {
         }
     }
 
-    pub fn find(&self, from: u32, id: u32) -> Option<Rec> {
+    pub(crate) fn find(&self, from: u32, id: u32) -> Option<Rec> {
         self.recs
             .iter()
             .copied()
             .find(|r| r.from == from && r.id == id)
     }
 
-    pub fn record(&mut self, from: u32, id: u32, hop: u8, next_hop: u8) {
+    pub(crate) fn record(&mut self, from: u32, id: u32, hop: u8, next_hop: u8) {
         if let Some(existing) = self.recs.iter_mut().find(|r| r.from == from && r.id == id) {
             if hop > existing.hop {
                 existing.hop = hop;

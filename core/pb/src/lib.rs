@@ -18,6 +18,8 @@
     reason = "micropb-gen compute_size binds unused val_ref on some oneof arms"
 )]
 #![allow(clippy::all, reason = "micropb-gen output is not hand-written")]
+#![allow(missing_docs, reason = "micropb-gen output is the crate body")]
+#![allow(unreachable_pub, reason = "micropb-gen emits pub items")]
 
 include!(concat!(env!("OUT_DIR"), "/meshtastic.rs"));
 

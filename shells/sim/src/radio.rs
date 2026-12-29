@@ -24,14 +24,14 @@ pub enum DropReason {
     Loss,
 }
 
-pub struct RxOffer {
+pub(crate) struct RxOffer {
     pub peer: usize,
     pub snr: Snr,
     pub delay_ms: u64,
     pub drop: Option<DropReason>,
 }
 
-pub struct Medium {
+pub(crate) struct Medium {
     links: Vec<Vec<Link>>,
     air: Vec<Air>,
     loss_rng: XorShift32,
@@ -39,7 +39,7 @@ pub struct Medium {
 }
 
 impl Medium {
-    pub fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         Self {
             links: Vec::new(),
             air: Vec::new(),
@@ -48,11 +48,11 @@ impl Medium {
         }
     }
 
-    pub fn add_node(&mut self) {
+    pub(crate) fn add_node(&mut self) {
         self.links.push(Vec::new());
     }
 
-    pub fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
+    pub(crate) fn link(&mut self, a: usize, b: usize, snr: Snr, loss_percent: u8, delay_ms: u64) {
         if a == b {
             return;
         }
@@ -74,23 +74,23 @@ impl Medium {
         }
     }
 
-    pub fn neighbors(&self, a: usize) -> &[Link] {
+    pub(crate) fn neighbors(&self, a: usize) -> &[Link] {
         self.links.get(a).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    pub fn are_neighbors(&self, a: usize, b: usize) -> bool {
+    pub(crate) fn are_neighbors(&self, a: usize, b: usize) -> bool {
         self.neighbors(a).iter().any(|l| l.peer == b)
     }
 
-    pub fn prune(&mut self, now: Instant) {
+    pub(crate) fn prune(&mut self, now: Instant) {
         self.air.retain(|air| air.end > now);
     }
 
-    pub fn air_len(&self) -> usize {
+    pub(crate) fn air_len(&self) -> usize {
         self.air.len()
     }
 
-    pub fn cad_busy(&self, node: usize, now: Instant) -> bool {
+    pub(crate) fn cad_busy(&self, node: usize, now: Instant) -> bool {
         self.air.iter().any(|air| {
             air.sender != node
                 && now >= air.start
@@ -99,12 +99,12 @@ impl Medium {
         })
     }
 
-    pub fn begin_tx(&mut self, sender: usize, start: Instant, end: Instant) {
+    pub(crate) fn begin_tx(&mut self, sender: usize, start: Instant, end: Instant) {
         self.prune(start);
         self.air.push(Air { sender, start, end });
     }
 
-    pub fn spread(&mut self, sender: usize, start: Instant, end: Instant) -> Vec<RxOffer> {
+    pub(crate) fn spread(&mut self, sender: usize, start: Instant, end: Instant) -> Vec<RxOffer> {
         let Some(links) = self.links.get(sender).cloned() else {
             return Vec::new();
         };

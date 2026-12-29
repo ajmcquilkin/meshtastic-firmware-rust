@@ -16,7 +16,7 @@ const USB_MV: u32 = 4_300;
 static MILLIVOLTS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SaadcBattery;
+pub(crate) struct SaadcBattery;
 
 impl Battery for SaadcBattery {
     fn sample(&self) -> BatteryReading {
@@ -29,7 +29,7 @@ impl Battery for SaadcBattery {
 }
 
 #[embassy_executor::task]
-pub async fn sample_task(mut saadc: Saadc<'static, 1>) {
+pub(crate) async fn sample_task(mut saadc: Saadc<'static, 1>) {
     saadc.calibrate().await;
     loop {
         let mut buf = [0i16; 1];

@@ -11,6 +11,7 @@ Stock Meshtastic PhoneAPI stays on `0x94 0xC3` (2-byte big-endian length) and mu
 ## Layout
 
 - `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. `scripts/verify.sh` discovers crates via `core/*/Cargo.toml` (no hardcoded package list).
+- `api-snapshots/` is the committed rustdoc public surface of every workspace crate. `python3 scripts/public_api.py --check` fails if it drifts; regenerate with `python3 scripts/public_api.py --write`. `.github/CODEOWNERS` assigns those files to `@ajmcquilkin`.
 - Crate DAG (workspace deps from `cargo metadata`):
 <!-- BEGIN GENERATED: crate-dag -->
 `wire->[]`, `pb->[]`, `data->[pb]`, `crypto->[wire]`, `router->[wire]`, `modules->[data,router,wire]`, `node->[crypto,data,modules,router,wire]`.
@@ -37,7 +38,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 <!-- BEGIN GENERATED: rule-table -->
 | Id | Rule | Enforced by |
 |---|---|---|
-| `core-dag` | `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` and `mesh-pb` have no workspace deps; `mesh-data` may depend only on `mesh-pb`; `mesh-modules` may depend only on `mesh-data` / `mesh-router` / `mesh-wire` | `scripts/source_gates.py` `check_dag` |
+| `core-dag` | `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*`. Allowed DAG is exact: `wire`/`pb` have no workspace deps; `crypto`/`router` -> `wire`; `data` -> `pb`; `modules` -> `data`/`router`/`wire`; `node` -> `crypto`/`data`/`modules`/`router`/`wire`; then `shells/` | `scripts/source_gates.py` `check_dag` |
 | `core-async` | Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` `check_async` |
 | `core-alloc` | No `extern crate alloc` in `core/` | `scripts/source_gates.py` `check_extern_alloc` |
 | `crate-expect` | No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` `check_crate_expect` |
@@ -52,6 +53,9 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `referenced-names` | Backticked paths, crates, and Rust identifiers in `AGENTS.md`, `REVIEW.md`, `README.md`, `.cursor/rules/*.mdc`, and `.cursor/skills/**/SKILL.md` must exist | `scripts/source_gates.py` `check_referenced_names` |
 | `lints-inheritance` | Every workspace crate declares `[lints]` | `scripts/verify.sh` |
 | `docs-sync` | AGENTS.md crate DAG and rule table match the check registry | `scripts/verify.sh` |
+| `public-api` | Committed rustdoc public-API snapshots match `cargo doc`; regenerate with `python3 scripts/public_api.py --write` | `scripts/verify.sh` |
+| `unreachable-pub` | `pub` items are crate-private unless they are part of the exported surface | `scripts/verify.sh` |
+| `missing-docs` | public items have docs or `#[expect(missing_docs, reason = "...")]` | `scripts/verify.sh` |
 | `deny-licenses` | License policy via cargo deny | `scripts/verify.sh`; `.github/workflows/ci.yml` |
 | `fmt` | Formatted; `cargo fmt --all --check` | `scripts/verify.sh` |
 | `clippy-prod` | No `unsafe`, `panic!`, `todo!`, `unimplemented!`, `unwrap`, `expect`, slice indexing, or `#[allow]` in production | `scripts/verify.sh` |

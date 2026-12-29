@@ -52,7 +52,7 @@ pub(crate) struct LogEvent {
 }
 
 impl LogEvent {
-    pub fn new(at: Instant, seq: u64, node: usize, kind: u8) -> Self {
+    pub(crate) fn new(at: Instant, seq: u64, node: usize, kind: u8) -> Self {
         Self {
             at,
             seq,
@@ -70,15 +70,15 @@ pub(crate) struct EventLog {
 }
 
 impl EventLog {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { hash: FNV_OFFSET }
     }
 
-    pub fn finish(&self) -> EventLogHash {
+    pub(crate) fn finish(&self) -> EventLogHash {
         EventLogHash(self.hash)
     }
 
-    pub fn event(&mut self, rec: LogEvent) {
+    pub(crate) fn event(&mut self, rec: LogEvent) {
         self.write_u64(rec.at.as_millis());
         self.write_u64(rec.seq);
         self.write_u32(u32::try_from(rec.node).unwrap_or(u32::MAX));
@@ -88,7 +88,7 @@ impl EventLog {
         self.write_u32(rec.extra);
     }
 
-    pub fn payload(&mut self, bytes: &[u8]) {
+    pub(crate) fn payload(&mut self, bytes: &[u8]) {
         self.write_u16(u16::try_from(bytes.len()).unwrap_or(u16::MAX));
         self.write_bytes(bytes);
     }

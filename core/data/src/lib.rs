@@ -6,15 +6,25 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod classify;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod config;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod meshrs;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod neighborinfo;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod packet;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod phone;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod position;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod radio;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod telemetry;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod traceroute;
 
 pub use classify::{
@@ -63,6 +73,7 @@ pub const MAX_PAYLOAD: usize = 237;
 
 /// `meshtastic.PortNum`. Unknown values decode as [`PortNum::Unknown`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum PortNum {
     #[default]
     UnknownApp,
@@ -78,6 +89,7 @@ pub enum PortNum {
     Unknown(u32),
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl PortNum {
     pub const UNKNOWN_APP: Self = Self::UnknownApp;
     pub const TEXT_MESSAGE_APP: Self = Self::TextMessageApp;
@@ -125,6 +137,7 @@ impl PortNum {
 
 /// `meshtastic.Data`. `payload` is borrowed from the decode buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Data<'a> {
     pub portnum: PortNum,
     pub payload: &'a [u8],
@@ -137,6 +150,7 @@ pub struct Data<'a> {
     pub bitfield: Option<u32>,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl<'a> Data<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
         let mut msg = pb::Data::default();
@@ -192,6 +206,7 @@ impl Default for Data<'_> {
 
 /// Decode failure for truncated, overlong, or illegal protobuf input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum DecodeError {
     Truncated,
     OverlongVarint,
@@ -202,6 +217,7 @@ pub enum DecodeError {
 
 /// Encode failure when the output buffer is short or `payload` exceeds [`MAX_PAYLOAD`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum EncodeError {
     BufferFull,
     PayloadTooLong,

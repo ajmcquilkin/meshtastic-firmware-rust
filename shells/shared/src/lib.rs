@@ -3,12 +3,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod contract;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod control;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod mux;
 mod run;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod sntp;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod sx1262;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub mod udp_mesh;
 
 use mesh_data::{NeighborInfoConfig, Owner, SavedPosition, TelemetryConfig};
@@ -21,6 +27,7 @@ pub use mux::MuxRadio;
 pub use run::run;
 pub use udp_mesh::{decode_udp_mesh, encode_udp_mesh};
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub trait Radio {
     type Error;
 
@@ -48,6 +55,7 @@ pub trait Radio {
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error>;
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub trait Clock {
     fn now(&self) -> Instant;
     #[expect(
@@ -57,6 +65,7 @@ pub trait Clock {
     async fn sleep_until(&self, at: Instant);
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub trait ClientInterface {
     #[expect(
         async_fn_in_trait,
@@ -74,6 +83,7 @@ pub trait ClientInterface {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct NodeSettings {
     pub max_hop_limit: Hops,
     pub owner: Owner,

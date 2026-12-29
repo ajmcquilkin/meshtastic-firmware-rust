@@ -63,7 +63,7 @@ impl Port for CdcPort<'_, '_> {
 }
 
 #[embassy_executor::task]
-pub async fn usb_task(usbd: Peri<'static, USBD>, flash: &'static FlashMutex) {
+pub(crate) async fn usb_task(usbd: Peri<'static, USBD>, flash: &'static FlashMutex) {
     let driver = Driver::new(usbd, crate::Irqs, HardwareVbusDetect::new(crate::Irqs));
     let mut config = Config::new(0x1209, 0x4631);
     config.manufacturer = Some("meshtastic-rust");

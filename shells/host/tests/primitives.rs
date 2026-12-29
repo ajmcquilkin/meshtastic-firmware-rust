@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests.
 use mesh_data::{
     ClientPacket, Data, Owner, PortNum, RoutingError, decode_routing, decode_user_public_key,
     encode_to_radio_packet,

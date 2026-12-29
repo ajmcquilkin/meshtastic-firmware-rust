@@ -7,7 +7,9 @@ use core::num::{NonZeroU8, NonZeroU32};
 
 /// On-air header is 16 bytes. Total frame is at most 255 bytes.
 pub const HEADER_LEN: usize = 16;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const MAX_FRAME: usize = 255;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub const MAX_PAYLOAD: usize = MAX_FRAME - HEADER_LEN;
 
 /// Bits 0..2 of the flags byte.
@@ -23,6 +25,7 @@ const HOP_START_SHIFT: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeNum(NonZeroU32);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl NodeNum {
     pub const ONE: Self = Self(NonZeroU32::MIN);
 
@@ -51,6 +54,7 @@ impl NodeNum {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Destination(u32);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Destination {
     pub const BROADCAST: Self = Self(u32::MAX);
     /// Never transmitted or relayed on LoRa.
@@ -83,6 +87,7 @@ impl From<NodeNum> for Destination {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PacketId(NonZeroU32);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl PacketId {
     pub const ONE: Self = Self(NonZeroU32::MIN);
 
@@ -113,6 +118,7 @@ impl PacketId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hops(u8);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Hops {
     pub const DEFAULT: Self = Self(3);
     pub const ZERO: Self = Self(0);
@@ -136,6 +142,7 @@ impl Hops {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RelayByte(NonZeroU8);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl RelayByte {
     pub const FF: Self = Self(match NonZeroU8::new(0xFF) {
         Some(n) => n,
@@ -177,6 +184,7 @@ impl RelayByte {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChannelHash(u8);
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl ChannelHash {
     pub const fn new(v: u8) -> Self {
         Self(v)
@@ -188,6 +196,7 @@ impl ChannelHash {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub enum WireError {
     /// `from` is 0 or `u32::MAX`.
     Sender,
@@ -200,18 +209,29 @@ pub enum WireError {
 /// Parsed 16-byte LoRa header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub to: Destination,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub from: NodeNum,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub id: Option<PacketId>,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub hop_limit: Hops,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub hop_start: Hops,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub want_ack: bool,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub via_mqtt: bool,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub channel: ChannelHash,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub next_hop: Option<RelayByte>,
+    #[expect(missing_docs, reason = "MES-25: public names are the contract")]
     pub relay_node: Option<RelayByte>,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Header {
     /// Clears `next_hop` and `relay_node` when `hop_start` is 0.
     pub const fn normalized(mut self) -> Result<Self, WireError> {
@@ -241,6 +261,7 @@ pub struct Frame {
     len: u8,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Frame {
     pub fn parse(raw: &[u8]) -> Result<Self, WireError> {
         if raw.len() > MAX_FRAME {

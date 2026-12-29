@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic discrete-event multi-node virtual RF simulator.
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod battery;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod client;
 mod clock;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod digest;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod metrics;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod node_store;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod radio;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod rng;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod scale;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod sweep;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod time;
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 mod topology;
 
 use mesh_data::HeardSlot;
@@ -61,6 +72,7 @@ const EVENT_CAP: u64 = 50_000;
 
 type SimNode = Node<ChannelCipher, SimStore, XorShift32, battery::SimBattery>;
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub struct Sim {
     nodes: Vec<SimNode>,
     radio: Medium,
@@ -75,6 +87,7 @@ pub struct Sim {
     log: EventLog,
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 impl Sim {
     pub fn new(seed: u32) -> Self {
         Self {
@@ -559,14 +572,17 @@ fn frame_id_hop(bytes: &[u8]) -> (u32, u8) {
     }
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub fn relay_byte(num: NodeNum) -> RelayByte {
     num.relay_byte()
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub fn geometric_topology(spec: GeomSpec) -> Sim {
     Sim::from_geom(&GeomGraph::generate(spec))
 }
 
+#[expect(missing_docs, reason = "MES-25: public names are the contract")]
 pub fn random_topology(seed: u32, n: usize) -> Sim {
     geometric_topology(GeomSpec::legacy(seed, n))
 }

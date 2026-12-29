@@ -10,12 +10,12 @@ use crate::logbuf;
 use crate::lora;
 use crate::persist;
 
-pub struct BoardDevice {
+pub(crate) struct BoardDevice {
     ipv4: Option<[u8; 4]>,
 }
 
 impl BoardDevice {
-    pub fn new(ipv4: Option<[u8; 4]>) -> Self {
+    pub(crate) fn new(ipv4: Option<[u8; 4]>) -> Self {
         Self { ipv4 }
     }
 }
@@ -83,11 +83,11 @@ impl Device for BoardDevice {
     }
 }
 
-pub fn reboot() -> ! {
+pub(crate) fn reboot() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
-pub fn spawn_or_reset(_spawner: &Spawner, result: Result<(), embassy_executor::SpawnError>) {
+pub(crate) fn spawn_or_reset(_spawner: &Spawner, result: Result<(), embassy_executor::SpawnError>) {
     if result.is_err() {
         reboot();
     }
