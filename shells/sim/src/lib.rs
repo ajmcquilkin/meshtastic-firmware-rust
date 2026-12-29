@@ -3,12 +3,15 @@
 
 mod client;
 mod clock;
+mod metrics;
 mod node_store;
 mod radio;
 mod rng;
+mod scale;
+mod topology;
 
 use mesh_data::HeardSlot;
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Rng, Signal, TxReport};
+use mesh_node::{ChannelCipher, Delivery, Effect, Event, Leg, Node, Signal, TxReport};
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
@@ -18,9 +21,15 @@ pub use mesh_node::{
     Outgoing, SendError, Snr, TX_QUEUE,
 };
 pub use mesh_wire::{Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
+pub use metrics::{Metrics, duplicate_extras, percentile};
 pub use node_store::{STORE, SimStore};
 pub use radio::Link;
 pub use rng::XorShift32;
+pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
+pub use topology::{
+    GeomEdge, GeomGraph, GeomSpec, connected_component, edge_count_at_radius, integer_sqrt,
+    mean_degree_milli, radius_for_mean_degree, radius_matching_degree,
+};
 
 use clock::{EventClock, Kind};
 use radio::Medium;
@@ -37,6 +46,8 @@ pub struct Sim {
     pub heard: Vec<HeardSlot>,
     pub txs: Vec<LoggedTx>,
     events: u64,
+    event_cap: u64,
+    truncated: bool,
 }
 
 impl Sim {
@@ -49,7 +60,42 @@ impl Sim {
             heard: Vec::new(),
             txs: Vec::new(),
             events: 0,
+            event_cap: EVENT_CAP,
+            truncated: false,
         }
+    }
+
+    pub fn from_geom(graph: &GeomGraph) -> Self {
+        let mut sim = Self::new(graph.spec.seed);
+        for i in 0..graph.spec.n {
+            let num = NodeNum::new((i as u32).saturating_add(1)).unwrap_or(NodeNum::ONE);
+            let node_seed = graph.spec.seed ^ (i as u32).wrapping_mul(0x9E37_79B9);
+            let _ = sim.add_node(num, node_seed, &[1]);
+        }
+        for edge in &graph.edges {
+            sim.link(edge.a, edge.b, edge.snr, edge.loss_percent, edge.delay_ms);
+        }
+        sim
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn neighbors(&self, i: usize) -> &[Link] {
+        self.radio.neighbors(i)
+    }
+
+    pub fn event_count(&self) -> u64 {
+        self.events
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn set_event_cap(&mut self, cap: u64) {
+        self.event_cap = cap;
     }
 
     pub fn add_node(
@@ -150,7 +196,8 @@ impl Sim {
                 break;
             }
             self.events = self.events.saturating_add(1);
-            if self.events > EVENT_CAP {
+            if self.events > self.event_cap {
+                self.truncated = true;
                 break;
             }
             match ev.kind {
@@ -296,6 +343,7 @@ impl Sim {
                         at: now,
                         sender,
                         header,
+                        airtime_ms: air,
                     });
                 }
                 let done_at = now.saturating_add_millis(u64::from(air));
@@ -335,45 +383,10 @@ pub fn relay_byte(num: NodeNum) -> RelayByte {
     num.relay_byte()
 }
 
-pub fn random_topology(seed: u32, n: usize) -> Sim {
-    let mut rng = XorShift32::new(seed);
-    let mut sim = Sim::new(seed);
-    let mut pos: Vec<(u32, u32)> = Vec::new();
-    for i in 0..n {
-        let x = rng.next_u32() % 100;
-        let y = rng.next_u32() % 100;
-        pos.push((x, y));
-        let num = NodeNum::new((i as u32).saturating_add(1)).unwrap_or(NodeNum::ONE);
-        let _ = sim.add_node(num, seed ^ (i as u32).wrapping_mul(0x9E37_79B9), &[1]);
-    }
-    for a in 0..n {
-        for b in (a + 1)..n {
-            let Some(&(ax, ay)) = pos.get(a) else {
-                continue;
-            };
-            let Some(&(bx, by)) = pos.get(b) else {
-                continue;
-            };
-            let dx = ax.abs_diff(bx);
-            let dy = ay.abs_diff(by);
-            let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
-            if dist2 > 50 * 50 {
-                continue;
-            }
-            let dist = integer_sqrt(dist2);
-            let snr_db = i8::try_from(12i32.saturating_sub((dist / 4) as i32)).unwrap_or(0);
-            sim.link(a, b, Snr::from_db(snr_db), 0, 0);
-        }
-    }
-    sim
+pub fn geometric_topology(spec: GeomSpec) -> Sim {
+    Sim::from_geom(&GeomGraph::generate(spec))
 }
 
-fn integer_sqrt(n: u32) -> u32 {
-    let mut x = n;
-    let mut y = x.saturating_add(1) / 2;
-    while y < x {
-        x = y;
-        y = x.saturating_add(n / x.max(1)) / 2;
-    }
-    x
+pub fn random_topology(seed: u32, n: usize) -> Sim {
+    geometric_topology(GeomSpec::legacy(seed, n))
 }

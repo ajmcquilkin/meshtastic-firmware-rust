@@ -16,6 +16,7 @@ pub struct LoggedTx {
     pub at: Instant,
     pub sender: NodeNum,
     pub header: Header,
+    pub airtime_ms: u32,
 }
 
 pub fn decode_text(plaintext: &[u8]) -> Option<&[u8]> {
