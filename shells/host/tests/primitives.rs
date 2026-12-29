@@ -4,8 +4,9 @@ use mesh_data::{
     encode_to_radio_packet,
 };
 use mesh_node::{
-    ACK_RETRIES, Effect, Event, Instant, Modem, NODEINFO_INTERVAL_MS, Node, NodeNum, NodeStore,
-    NoopCipher, Outgoing, PacketId, RamNodeStore, SendError, Signal, Snr, TX_QUEUE,
+    ACK_RETRIES, Effect, Event, Instant, Leg, Modem, NODEINFO_INTERVAL_MS, Node, NodeNum,
+    NodeStore, NoopCipher, Outgoing, PacketId, RamNodeStore, SendError, Signal, Snr, TX_QUEUE,
+    TxReport,
 };
 use mesh_shell_shared::control::{Command, from_to_radio};
 use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops};
@@ -34,7 +35,7 @@ fn take_tx(n: &mut Node<NoopCipher, RamNodeStore<16>, Seq>, now: Instant) -> Opt
     match n.step(now, Event::Tick) {
         Some(Effect::Transmit(frame)) => {
             let frame = *frame;
-            let _ = n.step(now, Event::TransmitDone);
+            let _ = n.step(now, Event::TxReport(TxReport::lora_only(Leg::Sent)));
             Some(frame)
         }
         _ => None,
@@ -183,7 +184,7 @@ fn host_routing_ack_retries_implicit_and_max_retransmit() {
             Some(Effect::Transmit(frame)) => {
                 assert_eq!(frame.header().unwrap().id, Some(id));
                 txs = txs.saturating_add(1);
-                let _ = n.step(wake, Event::TransmitDone);
+                let _ = n.step(wake, Event::TxReport(TxReport::lora_only(Leg::Sent)));
             }
             Some(Effect::Received(rx)) => {
                 let data = Data::decode(rx.payload).unwrap();
