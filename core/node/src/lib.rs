@@ -25,8 +25,7 @@ pub use mesh_modules::{
 };
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
-    Priority, QueueFull, RELAY_ECHO_SLOTS, RELAY_RETRY_MAX_SLOTS, RELAY_RETRY_MIN_SLOTS,
-    RELAY_RETRY_UTIL_PERCENT, Receipt, Rng, Snr, TX_QUEUE, TxClass, TxReport,
+    Priority, QueueFull, Receipt, Rng, Snr, TX_QUEUE, TxClass, TxReport,
 };
 pub use mesh_wire::{
     ChannelHash, Destination, Frame, HEADER_LEN, Header, Hops, MAX_FRAME, MAX_PAYLOAD, NodeNum,
@@ -250,10 +249,6 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         self.max_hop_limit = hops;
     }
 
-    pub fn set_relay_retry(&mut self, enabled: bool) {
-        self.router.set_relay_retry(enabled);
-    }
-
     pub fn set_owner(&mut self, owner: Owner) {
         self.nodeinfo.set_owner(owner);
     }
@@ -461,7 +456,6 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
         self.neighbors.expire(now);
-        self.router.arm_echo_retries(now, &mut self.rng);
         if let Some(tx) = self
             .nodeinfo
             .handle(now, PortEvent::Tick, self.port_gates(now, None))
@@ -848,7 +842,6 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
     }
 
     fn flush_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
-        self.router.arm_echo_retries(now, &mut self.rng);
         self.cad.on_tick(now);
         if let Some(leg) = self.cad.take_done() {
             return self.on_tx_report(now, TxReport::lora_only(leg));

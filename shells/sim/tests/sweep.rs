@@ -92,11 +92,6 @@ fn configs_preserve_invariants_on_pair() {
             want,
         },
         Case {
-            name: "opt1",
-            config: SweepConfig::Opt1,
-            want,
-        },
-        Case {
             name: "opt3_gps",
             config: SweepConfig::Opt3Gps,
             want,
@@ -107,8 +102,8 @@ fn configs_preserve_invariants_on_pair() {
             want,
         },
         Case {
-            name: "mix50_opt1",
-            config: SweepConfig::Opt1Mix50,
+            name: "opt3_unslotted",
+            config: SweepConfig::Opt3Unslotted,
             want,
         },
     ];
@@ -126,7 +121,6 @@ fn configs_preserve_invariants_on_pair() {
         until_ms: 5_000,
         event_cap: 50_000,
         slotted: mesh_sim::SlottedTxSpec::OFF,
-        retry: mesh_sim::RetrySpec::OFF,
     };
     for case in cases {
         let got = run_compare(case.config, geom).expect(case.name);
@@ -137,7 +131,7 @@ fn configs_preserve_invariants_on_pair() {
 
 #[test]
 fn loaded_pair_is_deterministic() {
-    let spec = SweepConfig::Opt1Opt3Gps.scale(8, 7);
+    let spec = SweepConfig::Opt3Gps.scale(8, 7);
     let load = LoadSpec::rate(12);
     let a = run_loaded(spec, load).expect("a");
     let b = run_loaded(spec, load).expect("b");
