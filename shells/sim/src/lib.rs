@@ -12,6 +12,7 @@ mod radio;
 mod rng;
 mod scale;
 mod scenario;
+mod scenario_gen;
 mod sweep;
 mod time;
 mod topology;
@@ -47,6 +48,7 @@ pub use scenario::{
     ChurnEvent, ChurnOp, LoadSchedule, NodeModules, Scenario, ScenarioLink, ScenarioNode,
     TrafficEvent, Xy, run_scenario,
 };
+pub use scenario_gen::{CorpusCase, GenSpec, generate, protocol_kinds, shrink, shrink_with};
 pub use sweep::{
     AggMetrics, BREAK_SEEDS_CI, BREAK_SEEDS_FULL, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS,
     COMPARE_SIZES, CompareFp, CurvePoint, DeltaStats, GuardFail, HOP_UPGRADE_SLACK, Invariant,

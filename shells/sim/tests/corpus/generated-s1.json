@@ -1,0 +1,87 @@
+{
+  "runtime_seed": 1,
+  "digest": "0xcb1a5357f5644022",
+  "scenario": {
+    "nodes": [
+      {
+        "id": 2,
+        "modules": {
+          "hop_limit": 3,
+          "nodeinfo_interval_secs": 30
+        }
+      },
+      {
+        "id": 3,
+        "position": {
+          "x": 30,
+          "y": 38
+        },
+        "modules": {
+          "tx_enabled": true
+        }
+      },
+      {
+        "id": 4,
+        "modules": {
+          "hop_limit": 3,
+          "tx_enabled": true,
+          "position_interval_secs": 15,
+          "nodeinfo_interval_secs": 10
+        }
+      }
+    ],
+    "links": [
+      {
+        "src": 2,
+        "dst": 0,
+        "snr_db": 12,
+        "loss_percent": 25,
+        "delay_ms": 25
+      },
+      {
+        "src": 0,
+        "dst": 2,
+        "snr_db": 4,
+        "rssi": -80
+      },
+      {
+        "src": 1,
+        "dst": 0,
+        "snr_db": -4,
+        "loss_percent": 10
+      },
+      {
+        "src": 0,
+        "dst": 1,
+        "snr_db": 12,
+        "rssi": -80,
+        "loss_percent": 10,
+        "delay_ms": 50
+      },
+      {
+        "src": 2,
+        "dst": 1,
+        "snr_db": 0,
+        "delay_ms": 25
+      },
+      {
+        "src": 1,
+        "dst": 2,
+        "snr_db": 0,
+        "loss_percent": 10
+      }
+    ],
+    "load": {
+      "duration_ms": 30000,
+      "events": [
+        {
+          "at_ms": 0,
+          "from": 2,
+          "dest": 0,
+          "hop_limit": 1,
+          "payload": "dm"
+        }
+      ]
+    }
+  }
+}
