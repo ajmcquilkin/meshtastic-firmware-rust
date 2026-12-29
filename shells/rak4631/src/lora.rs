@@ -7,6 +7,7 @@ use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::spim::Spim;
 use embassy_nrf::{Peri, peripherals};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use mesh_data::RadioPlan;
 use mesh_node::{Event, Signal};
 use mesh_shell_shared::Radio;
 use mesh_shell_shared::sx1262::{
@@ -75,14 +76,14 @@ impl Sx1262Radio {
         }
     }
 
-    pub async fn init(&mut self) -> Result<(), RadioError> {
+    pub async fn init(&mut self, plan: &RadioPlan) -> Result<(), RadioError> {
         Timer::after(Duration::from_millis(10)).await;
         self.reset.set_low();
         Timer::after(Duration::from_millis(2)).await;
         self.reset.set_high();
         Timer::after(Duration::from_millis(20)).await;
         self.wait_busy().await?;
-        for cmd in sx1262::init_cmds() {
+        for cmd in sx1262::init_cmds(plan) {
             self.write_cmd(cmd.opcode, cmd.args()).await?;
         }
         self.write_cmd(OP_SET_DIO_IRQ, &dio_irq(IRQ_ALL)).await?;

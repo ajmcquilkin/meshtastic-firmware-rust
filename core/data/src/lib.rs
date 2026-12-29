@@ -11,6 +11,7 @@ mod config;
 mod meshrs;
 mod packet;
 mod phone;
+mod radio;
 
 pub use classify::{
     Addressing, HEARD_PAYLOAD_MAX, HeardIds, HeardSlot, OFFLINE_CAP, OfflineFifo, RxMeta,
@@ -36,6 +37,7 @@ pub use phone::{
     encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_owner,
     encode_to_radio_want_config, encode_user, looks_like_mota, looks_like_phoneapi,
 };
+pub use radio::{CHANNEL_PSK, RadioPlan, djb2};
 
 use mesh_pb::meshtastic_ as pb;
 use micropb::{DecodeError as PbDecodeError, MessageDecode, MessageEncode, PbEncoder};
