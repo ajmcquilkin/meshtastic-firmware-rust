@@ -4,12 +4,15 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+pub mod mux;
 mod run;
+pub mod sx1262;
 
 use mesh_node::{Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, PacketId};
 
+pub use mux::MuxRadio;
 pub use run::run;
 
 pub trait Radio {

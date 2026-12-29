@@ -90,9 +90,7 @@ impl Radio for UdpMeshRadio {
         let bytes = self.frame.get(..self.frame_len).unwrap_or(&[]);
         Ok(Event::Received {
             bytes,
-            signal: Signal {
-                snr: Snr::from_db(0),
-            },
+            signal: Signal::from_snr(Snr::from_db(0)),
         })
     }
 }

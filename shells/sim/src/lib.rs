@@ -106,7 +106,7 @@ impl Sim {
             now,
             Event::Received {
                 bytes,
-                signal: Signal { snr },
+                signal: Signal::from_snr(snr),
             },
         );
     }
@@ -132,7 +132,7 @@ impl Sim {
                     ev.at,
                     Event::Received {
                         bytes: &bytes,
-                        signal: Signal { snr },
+                        signal: Signal::from_snr(snr),
                     },
                 ),
             }
@@ -179,7 +179,7 @@ impl Sim {
                     at,
                     Event::Received {
                         bytes,
-                        signal: Signal { snr: offer.snr },
+                        signal: Signal::from_snr(offer.snr),
                     },
                 );
             } else {

@@ -161,9 +161,7 @@ impl Radio for UdpVirtualRadio {
         let bytes = self.frame.get(..self.frame_len).unwrap_or(&[]);
         Ok(Event::Received {
             bytes,
-            signal: Signal {
-                snr: self.default_snr,
-            },
+            signal: Signal::from_snr(self.default_snr),
         })
     }
 }
