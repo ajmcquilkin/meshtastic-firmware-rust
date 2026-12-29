@@ -29,6 +29,7 @@ impl BroadcastPolicy {
         hop_slack: None,
         periodic_channel_util_percent: Some(NEIGHBORINFO_POLITE_UTIL_PERCENT),
         periodic_air_util_percent: None,
+        unarmed_is_due: false,
     };
 }
 
@@ -281,6 +282,7 @@ mod tests {
                 hop_slack: None,
                 periodic_channel_util_percent: Some(NEIGHBORINFO_POLITE_UTIL_PERCENT),
                 periodic_air_util_percent: None,
+                unarmed_is_due: false,
             }
         );
         assert_eq!(interval_secs(0), NEIGHBOR_INTERVAL_SECS);

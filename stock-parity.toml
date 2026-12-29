@@ -281,6 +281,50 @@ stock_file = "src/modules/Telemetry/DeviceTelemetry.cpp"
 stock_line = 192
 kind = "relay-rules"
 
+[[scenarios]]
+name = "position_broadcast_interval_one_hour"
+stock_version = "2.7.26"
+stock_file = "src/mesh/Default.h"
+stock_line = 19
+kind = "relay-rules"
+
+[[scenarios]]
+name = "position_channel_util_polite_25"
+stock_version = "2.7.26"
+stock_file = "src/modules/PositionModule.cpp"
+stock_line = 413
+kind = "relay-rules"
+
+[[scenarios]]
+name = "position_precision_bitmask"
+stock_version = "2.7.26"
+stock_file = "src/mesh/PositionPrecision.cpp"
+stock_line = 22
+kind = "relay-rules"
+
+[[scenarios]]
+name = "position_skip_precision_zero"
+stock_version = "2.7.26"
+stock_file = "src/modules/PositionModule.cpp"
+stock_line = 173
+kind = "relay-rules"
+
+[[divergences]]
+name = "position_smart_broadcast"
+baseline = "2.7.26"
+baseline_file = "src/modules/PositionModule.cpp"
+baseline_line = 438
+develop_file = "src/modules/PositionModule.cpp"
+develop_line = 438
+rationale = """
+2.7.26 smart broadcast (distance threshold, 5 min minimumTimeThreshold,
+imprecise haversine) and getConfiguredOrDefaultMsScaled congestion (>40
+online nodes) are GPS-motion features. v0 is a client-set fixed position, so
+neither fires. Interval is the unscaled CLIENT default_broadcast_interval_secs
+(1 h). Random MeshModule setStartDelay is omitted; first send is the next Tick
+after arm.
+"""
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"

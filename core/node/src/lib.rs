@@ -8,9 +8,9 @@ mod store;
 
 use mesh_data::{
     Addressing, Data, HeardIds, HeardSlot, Owner, PortNum, RouteDiscovery, RoutingError, RxMeta,
-    decode_neighbor_info, encode_neighbor_info, encode_routing,
+    SavedPosition, decode_neighbor_info, encode_neighbor_info, encode_routing,
 };
-use mesh_modules::{NeighborInfo, NodeInfo, PortEvent, PortGates, PortModule, PortTx};
+use mesh_modules::{NeighborInfo, NodeInfo, PortEvent, PortGates, PortModule, PortTx, Position};
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
@@ -24,9 +24,9 @@ pub use mesh_modules::{
     NEIGHBORINFO_POLITE_UTIL_PERCENT, NEIGHBORINFO_REPLY_THROTTLE_MS, NEIGHBORINFO_START_DELAY_MS,
     NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS, NODEINFO_UNKNOWN_HOP_SLACK,
     NODEINFO_UNKNOWN_UTIL_PERCENT, Neighbor, NeighborEntry, NeighborHear, Neighbors, NodeTable,
-    NoopBattery, PRIMARY_CHANNEL, PeriodicGates, TELEMETRY_INTERVAL_MS,
-    TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS, UnicastGates, lipo_percent,
-    max_age_ms, util_ok,
+    NoopBattery, POSITION_INTERVAL_MS, POSITION_RETRY_MS, POSITION_UTIL_PERCENT, PRIMARY_CHANNEL,
+    PeriodicGates, TELEMETRY_INTERVAL_MS, TELEMETRY_POLITE_UTIL_PERCENT, TELEMETRY_START_DELAY_MS,
+    UnicastGates, lipo_percent, max_age_ms, util_ok,
 };
 pub use mesh_router::{
     AIRTIME_LIMIT_PERCENT, CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem,
@@ -185,6 +185,7 @@ pub struct Node<C, S, R, B = NoopBattery, const HISTORY: usize = DEFAULT_HISTORY
     nodeinfo: NodeInfo,
     neighborinfo: NeighborInfo,
     telemetry: DeviceTelemetry,
+    position: Position,
     cad: CadTx,
     boot_at: Instant,
 }
@@ -229,6 +230,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             nodeinfo: NodeInfo::new(num),
             neighborinfo: NeighborInfo::new(num),
             telemetry: DeviceTelemetry::new(),
+            position: Position::new(),
             cad: CadTx::new(),
             boot_at: Instant::ZERO,
         }
@@ -276,6 +278,14 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
 
     pub fn set_telemetry_config(&mut self, now: Instant, cfg: TelemetryConfig) {
         self.telemetry.set_config(now, cfg);
+    }
+
+    pub fn set_position(&mut self, pos: Option<SavedPosition>) {
+        self.position.set_saved(pos);
+    }
+
+    pub fn position(&self) -> Option<SavedPosition> {
+        self.position.saved()
     }
 
     pub fn note_airtime(&mut self, now: Instant, len: usize) {
@@ -353,10 +363,13 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         }
         min_instant(
             min_instant(
-                min_instant(wake, self.nodeinfo.next_wake()),
-                self.telemetry.next_wake(),
+                min_instant(
+                    min_instant(wake, self.nodeinfo.next_wake()),
+                    self.telemetry.next_wake(),
+                ),
+                self.neighborinfo.next_wake(),
             ),
-            self.neighborinfo.next_wake(),
+            self.position.next_wake(),
         )
     }
 
@@ -476,6 +489,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
         if let Some(tx) = self.neighborinfo.handle(now, PortEvent::Boot, gates) {
             let _ = self.originate_neighborinfo(now, tx);
         }
+        let _ = self.position.handle(now, PortEvent::Boot, gates);
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
@@ -494,6 +508,12 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             .handle(now, PortEvent::Tick, self.port_gates(now, None))
         {
             let _ = self.originate_telemetry(now, tx);
+        }
+        if let Some(tx) = self
+            .position
+            .handle(now, PortEvent::Tick, self.port_gates(now, None))
+        {
+            let _ = self.originate_position(now, tx);
         }
         if self.echo_header.is_some() {
             let _ = self
@@ -724,6 +744,32 @@ impl<C: Cipher, S: NodeStore, R: Rng, B: Battery, const HISTORY: usize> Node<C, 
             payload: self.echo.as_slice(),
             decrypted: true,
         }))
+    }
+
+    fn originate_position(&mut self, now: Instant, tx: PortTx) -> Result<PacketId, SendError> {
+        let mut payload = [0u8; PAYLOAD_CAP];
+        let n = self
+            .position
+            .encode(&mut payload)
+            .map_err(|_| SendError::PayloadTooLong)?;
+        let bytes = payload.get(..n).ok_or(SendError::PayloadTooLong)?;
+        let msg = Outgoing {
+            dest: tx.dest,
+            hop_limit: self.max_hop_limit,
+            want_ack: false,
+            channel: 0,
+            id: None,
+            data: Data {
+                portnum: self.position.portnum(),
+                payload: bytes,
+                want_response: tx.want_response,
+                bitfield: Some(0),
+                ..Data::default()
+            },
+        };
+        let id = self.send_inner(now, &msg, false)?;
+        self.position.mark(now, tx.dest.is_broadcast());
+        Ok(id)
     }
 
     fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
@@ -2358,6 +2404,112 @@ mod tests {
                 },
             );
             assert_eq!(drain_nodeinfo(&mut n), case.want, "{}", case.name);
+        }
+    }
+
+    fn sf_pos() -> SavedPosition {
+        SavedPosition {
+            latitude_i: 375_118_047,
+            longitude_i: -1_220_800_000,
+            altitude: None,
+            precision_bits: 13,
+            location_source: mesh_data::LocSource::MANUAL,
+        }
+    }
+
+    fn drain_position(n: &mut Node<NoopCipher, Slot, Seq>) -> Option<Frame> {
+        for _ in 0..16 {
+            let wake = n.next_wake()?;
+            let Some(tx) = take_tx(n, wake) else {
+                continue;
+            };
+            let Ok(data) = Data::decode(tx.payload()) else {
+                continue;
+            };
+            if data.portnum == PortNum::POSITION_APP {
+                return Some(tx);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn position_boot_periodic_without_client() {
+        let mut n = node();
+        n.set_position(Some(sf_pos()));
+        n.boot(Instant::ZERO);
+        let tx = drain_position(&mut n).expect("boot tick");
+        let data = Data::decode(tx.payload()).expect("data");
+        assert_eq!(data.portnum, PortNum::POSITION_APP);
+        let want = mesh_data::apply_precision(sf_pos()).expect("prec");
+        assert_eq!(
+            mesh_data::decode_position(data.payload).expect("pos"),
+            mesh_data::DecodedPosition {
+                latitude_i: Some(want.latitude_i),
+                longitude_i: Some(want.longitude_i),
+                altitude: None,
+                precision_bits: 13,
+                location_source: mesh_data::LocSource::MANUAL,
+            }
+        );
+        assert_eq!(n.position(), Some(sf_pos()));
+
+        let periodic = Instant::from_millis(POSITION_INTERVAL_MS);
+        let _ = n.step(periodic, Event::Tick);
+        let tx = drain_position(&mut n).expect("periodic");
+        let data = Data::decode(tx.payload()).expect("data");
+        assert_eq!(data.portnum, PortNum::POSITION_APP);
+    }
+
+    #[test]
+    fn position_decode_received() {
+        let mut n = node();
+        let mut payload = [0u8; 64];
+        let pn = mesh_data::encode_position(sf_pos(), &mut payload).expect("enc");
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: NodeNum::new(9).expect("from"),
+            id: PacketId::new(7),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let data = Data {
+            portnum: PortNum::POSITION_APP,
+            payload: payload.get(..pn).expect("pl"),
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut buf = [0u8; 128];
+        let nenc = data.encode(&mut buf).expect("data");
+        let frame = Frame::new(&header, buf.get(..nenc).expect("fr")).expect("frame");
+        match n.step(
+            Instant::ZERO,
+            Event::Received {
+                bytes: frame.as_bytes(),
+                signal: rx_signal(),
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                let got = Data::decode(rx.payload).expect("data");
+                assert_eq!(got.portnum, PortNum::POSITION_APP);
+                let want = mesh_data::apply_precision(sf_pos()).expect("prec");
+                assert_eq!(
+                    mesh_data::decode_position(got.payload).expect("pos"),
+                    mesh_data::DecodedPosition {
+                        latitude_i: Some(want.latitude_i),
+                        longitude_i: Some(want.longitude_i),
+                        altitude: None,
+                        precision_bits: 13,
+                        location_source: mesh_data::LocSource::MANUAL,
+                    }
+                );
+            }
+            other => panic!("{other:?}"),
         }
     }
 

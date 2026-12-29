@@ -263,6 +263,46 @@ fn main() {
             Config::new().skip(true),
         )
         .configure(
+            ".meshtastic.Position",
+            Config::new().skip(false).no_accessors(true),
+        )
+        .configure(
+            ".meshtastic.Position.LocSource",
+            Config::new().skip(false).enum_unsigned(true),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Position.latitude_i",
+                ".meshtastic.Position.longitude_i",
+                ".meshtastic.Position.altitude",
+            ],
+            Config::new().optional_repr(OptionalRepr::Option),
+        )
+        .configure_many(
+            &[
+                ".meshtastic.Position.time",
+                ".meshtastic.Position.altitude_source",
+                ".meshtastic.Position.AltSource",
+                ".meshtastic.Position.timestamp",
+                ".meshtastic.Position.timestamp_millis_adjust",
+                ".meshtastic.Position.altitude_hae",
+                ".meshtastic.Position.altitude_geoidal_separation",
+                ".meshtastic.Position.PDOP",
+                ".meshtastic.Position.HDOP",
+                ".meshtastic.Position.VDOP",
+                ".meshtastic.Position.gps_accuracy",
+                ".meshtastic.Position.ground_speed",
+                ".meshtastic.Position.ground_track",
+                ".meshtastic.Position.fix_quality",
+                ".meshtastic.Position.fix_type",
+                ".meshtastic.Position.sats_in_view",
+                ".meshtastic.Position.sensor_id",
+                ".meshtastic.Position.next_update",
+                ".meshtastic.Position.seq_number",
+            ],
+            Config::new().skip(true),
+        )
+        .configure(
             ".meshtastic.MyNodeInfo",
             Config::new().skip(false).no_accessors(true),
         )
@@ -444,8 +484,6 @@ fn main() {
                 ".meshtastic.AdminMessage.remove_by_nodenum",
                 ".meshtastic.AdminMessage.set_favorite_node",
                 ".meshtastic.AdminMessage.remove_favorite_node",
-                ".meshtastic.AdminMessage.set_fixed_position",
-                ".meshtastic.AdminMessage.remove_fixed_position",
                 ".meshtastic.AdminMessage.set_time_only",
                 ".meshtastic.AdminMessage.get_ui_config_request",
                 ".meshtastic.AdminMessage.get_ui_config_response",

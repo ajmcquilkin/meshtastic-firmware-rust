@@ -176,6 +176,7 @@ where
             node.set_tx_enabled(settings.tx_enabled);
             node.set_neighbor_info(clock.now(), settings.neighbor_info);
             node.set_telemetry_config(clock.now(), settings.telemetry);
+            node.set_position(settings.position);
         }
         leftover = drain_tx(node, radio, clock, client, leftover).await;
         if leftover.is_some() {

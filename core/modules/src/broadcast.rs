@@ -13,6 +13,12 @@ pub const NODEINFO_THROTTLE_MS: u64 = 600_000;
 pub const NODEINFO_UNKNOWN_UTIL_PERCENT: u8 = 25;
 /// Stock 2.7.26 `MeshService.cpp:101` `hopsUsed > hop_limit + 2`.
 pub const NODEINFO_UNKNOWN_HOP_SLACK: u8 = 2;
+/// Stock 2.7.26 `Default.h` `default_broadcast_interval_secs` CLIENT: `60 * 60`.
+pub const POSITION_INTERVAL_MS: u64 = 3_600_000;
+/// Stock 2.7.26 `PositionModule.cpp:392` `RUNONCE_INTERVAL`.
+pub const POSITION_RETRY_MS: u64 = 5_000;
+/// Stock 2.7.26 `airtime.h:71` `polite_channel_util_percent` / `PositionModule.cpp:413`.
+pub const POSITION_UTIL_PERCENT: u8 = 25;
 
 /// Stock 2.7.26 `AirTime::isTxAllowedChannelUtil` / `isTxAllowedAirUtil`: util is allowed
 /// strictly below `limit_percent`.
@@ -29,6 +35,7 @@ pub struct BroadcastPolicy {
     pub hop_slack: Option<u8>,
     pub periodic_channel_util_percent: Option<u8>,
     pub periodic_air_util_percent: Option<u8>,
+    pub unarmed_is_due: bool,
 }
 
 impl BroadcastPolicy {
@@ -40,6 +47,18 @@ impl BroadcastPolicy {
         hop_slack: Some(NODEINFO_UNKNOWN_HOP_SLACK),
         periodic_channel_util_percent: None,
         periodic_air_util_percent: None,
+        unarmed_is_due: false,
+    };
+
+    pub const POSITION: Self = Self {
+        interval_ms: POSITION_INTERVAL_MS,
+        throttle_ms: 180_000,
+        channel: PRIMARY_CHANNEL,
+        unicast_util_percent: POSITION_UTIL_PERCENT,
+        hop_slack: None,
+        periodic_channel_util_percent: Some(POSITION_UTIL_PERCENT),
+        periodic_air_util_percent: None,
+        unarmed_is_due: true,
     };
 }
 
@@ -89,7 +108,18 @@ impl Broadcast {
     }
 
     pub fn due(&self, now: Instant) -> bool {
-        self.next.is_some_and(|at| now >= at)
+        match self.next {
+            None => self.policy.unarmed_is_due,
+            Some(at) => now >= at,
+        }
+    }
+
+    pub fn arm(&mut self, at: Instant) {
+        self.next = Some(at);
+    }
+
+    pub fn disarm(&mut self) {
+        self.clear_next();
     }
 
     pub fn allow_periodic(&self, now: Instant, gates: PeriodicGates) -> Result<(), BroadcastSkip> {
@@ -141,10 +171,6 @@ impl Broadcast {
         }
     }
 
-    pub fn arm(&mut self, at: Instant) {
-        self.next = Some(at);
-    }
-
     pub fn clear_next(&mut self) {
         self.next = None;
     }
@@ -180,6 +206,20 @@ mod tests {
                 hop_slack: Some(NODEINFO_UNKNOWN_HOP_SLACK),
                 periodic_channel_util_percent: None,
                 periodic_air_util_percent: None,
+                unarmed_is_due: false,
+            }
+        );
+        assert_eq!(
+            BroadcastPolicy::POSITION,
+            BroadcastPolicy {
+                interval_ms: POSITION_INTERVAL_MS,
+                throttle_ms: 180_000,
+                channel: PRIMARY_CHANNEL,
+                unicast_util_percent: POSITION_UTIL_PERCENT,
+                hop_slack: None,
+                periodic_channel_util_percent: Some(POSITION_UTIL_PERCENT),
+                periodic_air_util_percent: None,
+                unarmed_is_due: true,
             }
         );
     }

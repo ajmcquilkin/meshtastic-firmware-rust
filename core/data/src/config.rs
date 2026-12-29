@@ -1,16 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 const HEADER_LEN: usize = 12;
-const PAYLOAD: usize = 80;
+const PAYLOAD: usize = 94;
 const TELEMETRY_OFF: usize = 69;
 const NEIGHBOR_OFF: usize = 74;
+const POS_FLAGS: usize = 80;
+const POS_LAT: usize = 81;
+const POS_LON: usize = 85;
+const POS_ALT: usize = 89;
+const POS_PREC: usize = 93;
+const POS_HAS: u8 = 1;
+const POS_HAS_ALT: u8 = 2;
+const POS_SRC_SHIFT: u8 = 2;
+const POS_SRC_MASK: u8 = 0x03;
+const OWNER_KEY: usize = 8 + SHORT_MAX + LONG_MAX;
 const SHORT_MAX: usize = 5;
 const LONG_MAX: usize = 24;
 const PUBKEY_MAX: usize = 32;
 
-pub const PERSIST_MAX: usize = 96;
+pub const PERSIST_MAX: usize = 112;
 pub const HOP_LIMIT_DEFAULT: u8 = 3;
 pub const HOP_LIMIT_MAX: u8 = 7;
 pub const REGION_MAX: u8 = 37;
@@ -238,12 +248,55 @@ impl NeighborInfoConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocSource(u8);
+
+impl LocSource {
+    pub const UNSET: Self = Self(0);
+    pub const MANUAL: Self = Self(1);
+    pub const INTERNAL: Self = Self(2);
+    pub const EXTERNAL: Self = Self(3);
+
+    pub const fn from_u32(n: u32) -> Self {
+        match n {
+            1 => Self::MANUAL,
+            2 => Self::INTERNAL,
+            3 => Self::EXTERNAL,
+            _ => Self::UNSET,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    pub const fn as_u32(self) -> u32 {
+        self.0 as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedPosition {
+    pub latitude_i: i32,
+    pub longitude_i: i32,
+    pub altitude: Option<i32>,
+    pub precision_bits: u8,
+    pub location_source: LocSource,
+}
+
+impl SavedPosition {
+    pub const fn can_send(self) -> bool {
+        self.precision_bits != 0 && !(self.latitude_i == 0 && self.longitude_i == 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
     pub ext: ConfigExt,
     pub owner: Owner,
     pub telemetry: TelemetryConfig,
     pub neighbor_info: NeighborInfoConfig,
+    pub position: Option<SavedPosition>,
 }
 
 impl DeviceConfig {
@@ -253,6 +306,7 @@ impl DeviceConfig {
         owner: Owner::EMPTY,
         telemetry: TelemetryConfig::FACTORY,
         neighbor_info: NeighborInfoConfig::FACTORY,
+        position: None,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
@@ -265,6 +319,11 @@ impl DeviceConfig {
         if self.owner.short_len as usize > SHORT_MAX
             || self.owner.long_len as usize > LONG_MAX
             || (self.owner.public_key_len != 0 && self.owner.public_key_len != PUBKEY_MAX as u8)
+        {
+            return Err(PersistError::Invalid);
+        }
+        if let Some(pos) = self.position
+            && pos.precision_bits > 32
         {
             return Err(PersistError::Invalid);
         }
@@ -302,11 +361,7 @@ impl DeviceConfig {
         }
         copy_at(&mut payload, 8, &self.owner.short_name)?;
         copy_at(&mut payload, 8 + SHORT_MAX, &self.owner.long_name)?;
-        copy_at(
-            &mut payload,
-            8 + SHORT_MAX + LONG_MAX,
-            &self.owner.public_key,
-        )?;
+        copy_at(&mut payload, OWNER_KEY, &self.owner.public_key)?;
         if let Some(b) = payload.get_mut(TELEMETRY_OFF) {
             *b = u8::from(self.telemetry.enabled);
         }
@@ -325,6 +380,26 @@ impl DeviceConfig {
         )?;
         if let Some(b) = payload.get_mut(NEIGHBOR_OFF.saturating_add(5)) {
             *b = u8::from(self.neighbor_info.transmit_over_lora);
+        }
+        if let Some(pos) = self.position {
+            let mut flags = POS_HAS;
+            if pos.altitude.is_some() {
+                flags |= POS_HAS_ALT;
+            }
+            flags |= (pos.location_source.as_u8() & POS_SRC_MASK) << POS_SRC_SHIFT;
+            if let Some(b) = payload.get_mut(POS_FLAGS) {
+                *b = flags;
+            }
+            copy_at(&mut payload, POS_LAT, &pos.latitude_i.to_le_bytes())?;
+            copy_at(&mut payload, POS_LON, &pos.longitude_i.to_le_bytes())?;
+            copy_at(
+                &mut payload,
+                POS_ALT,
+                &pos.altitude.unwrap_or(0).to_le_bytes(),
+            )?;
+            if let Some(b) = payload.get_mut(POS_PREC) {
+                *b = pos.precision_bits;
+            }
         }
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
@@ -375,7 +450,7 @@ impl DeviceConfig {
             .ok_or(PersistError::Corrupt)?;
         owner.long_name.copy_from_slice(long);
         let key = payload
-            .get(8 + SHORT_MAX + LONG_MAX..TELEMETRY_OFF)
+            .get(OWNER_KEY..OWNER_KEY.saturating_add(PUBKEY_MAX))
             .ok_or(PersistError::Corrupt)?;
         let dst = owner
             .public_key
@@ -404,6 +479,39 @@ impl DeviceConfig {
                 .ok_or(PersistError::Corrupt)?
                 != 0,
         };
+        let flags = *payload.get(POS_FLAGS).ok_or(PersistError::Corrupt)?;
+        let position = if flags & POS_HAS == 0 {
+            None
+        } else {
+            Some(SavedPosition {
+                latitude_i: i32::from_le_bytes([
+                    get(payload, POS_LAT)?,
+                    get(payload, POS_LAT + 1)?,
+                    get(payload, POS_LAT + 2)?,
+                    get(payload, POS_LAT + 3)?,
+                ]),
+                longitude_i: i32::from_le_bytes([
+                    get(payload, POS_LON)?,
+                    get(payload, POS_LON + 1)?,
+                    get(payload, POS_LON + 2)?,
+                    get(payload, POS_LON + 3)?,
+                ]),
+                altitude: if flags & POS_HAS_ALT == 0 {
+                    None
+                } else {
+                    Some(i32::from_le_bytes([
+                        get(payload, POS_ALT)?,
+                        get(payload, POS_ALT + 1)?,
+                        get(payload, POS_ALT + 2)?,
+                        get(payload, POS_ALT + 3)?,
+                    ]))
+                },
+                precision_bits: *payload.get(POS_PREC).ok_or(PersistError::Corrupt)?,
+                location_source: LocSource::from_u32(u32::from(
+                    (flags >> POS_SRC_SHIFT) & POS_SRC_MASK,
+                )),
+            })
+        };
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
@@ -417,6 +525,7 @@ impl DeviceConfig {
             owner,
             telemetry,
             neighbor_info,
+            position,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -593,6 +702,7 @@ mod tests {
                 owner: Owner::EMPTY,
                 telemetry: TelemetryConfig::FACTORY,
                 neighbor_info: NeighborInfoConfig::FACTORY,
+                position: None,
             }
         );
         DeviceConfig::FACTORY.validate().unwrap();
@@ -722,6 +832,7 @@ mod tests {
                     owner: Owner::EMPTY,
                     telemetry: TelemetryConfig::FACTORY,
                     neighbor_info: NeighborInfoConfig::FACTORY,
+                    position: None,
                 };
                 assert_eq!(cfg.validate(), Ok(()), "case: {}", case.name);
             } else {
@@ -867,6 +978,85 @@ mod tests {
             DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
             cfg
         );
+    }
+
+    #[test]
+    fn persist_fixed_position() {
+        struct Case {
+            name: &'static str,
+            position: Option<SavedPosition>,
+        }
+        let cases = [
+            Case {
+                name: "none",
+                position: None,
+            },
+            Case {
+                name: "lat_lon",
+                position: Some(SavedPosition {
+                    latitude_i: 375_118_047,
+                    longitude_i: -1_220_800_000,
+                    altitude: None,
+                    precision_bits: 13,
+                    location_source: LocSource::MANUAL,
+                }),
+            },
+            Case {
+                name: "with_altitude",
+                position: Some(SavedPosition {
+                    latitude_i: 1,
+                    longitude_i: -1,
+                    altitude: Some(42),
+                    precision_bits: 32,
+                    location_source: LocSource::MANUAL,
+                }),
+            },
+            Case {
+                name: "precision_zero",
+                position: Some(SavedPosition {
+                    latitude_i: 10,
+                    longitude_i: 20,
+                    altitude: None,
+                    precision_bits: 0,
+                    location_source: LocSource::MANUAL,
+                }),
+            },
+            Case {
+                name: "internal_source",
+                position: Some(SavedPosition {
+                    latitude_i: 1,
+                    longitude_i: 2,
+                    altitude: None,
+                    precision_bits: 32,
+                    location_source: LocSource::INTERNAL,
+                }),
+            },
+        ];
+        for case in cases {
+            let cfg = DeviceConfig {
+                position: case.position,
+                ..DeviceConfig::FACTORY
+            };
+            let mut buf = [0u8; PERSIST_MAX];
+            let n = cfg.encode_persist(&mut buf).unwrap();
+            assert_eq!(
+                DeviceConfig::decode_persist(buf.get(..n).unwrap()).unwrap(),
+                cfg,
+                "{}",
+                case.name
+            );
+        }
+        let bad = DeviceConfig {
+            position: Some(SavedPosition {
+                latitude_i: 1,
+                longitude_i: 1,
+                altitude: None,
+                precision_bits: 33,
+                location_source: LocSource::MANUAL,
+            }),
+            ..DeviceConfig::FACTORY
+        };
+        assert_eq!(bad.validate(), Err(PersistError::Invalid));
     }
 
     #[test]

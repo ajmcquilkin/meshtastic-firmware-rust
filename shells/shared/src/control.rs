@@ -2,7 +2,7 @@
 
 use mesh_data::{
     ClientPacket, ConfigExt, ConfigKind, DecodeError, DeviceConfig, FromRadio, LoRaPatch,
-    MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, Owner, PersistError, ToRadio,
+    MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, Owner, PersistError, SavedPosition, ToRadio,
     WANT_CONFIG_FRAMES, decode_meshrs_to_radio, encode_from_radio, encode_from_radio_id,
     encode_meshrs_from_radio,
 };
@@ -20,6 +20,8 @@ pub enum Command<'a> {
     GetConfig(ConfigKind),
     SendPacket(ClientPacket<'a>),
     SetOwner(Owner),
+    SetFixedPosition(SavedPosition),
+    RemoveFixedPosition,
     Reboot,
     WantConfig(u32),
     Heartbeat,
@@ -32,6 +34,7 @@ pub enum Outcome {
     Config,
     Queued,
     OwnerSet,
+    PositionSet,
     Reboot,
     ConfigNonce(u32),
     Heartbeat,
@@ -86,6 +89,20 @@ pub fn handle<D: Device>(dev: &mut D, cmd: Command<'_>) -> Result<Outcome, Contr
             live.validate().map_err(map_persist)?;
             dev.set_config(live)?;
             Ok(Outcome::OwnerSet)
+        }
+        Command::SetFixedPosition(pos) => {
+            let mut live = dev.config();
+            live.position = Some(pos);
+            live.validate().map_err(map_persist)?;
+            dev.set_config(live)?;
+            Ok(Outcome::PositionSet)
+        }
+        Command::RemoveFixedPosition => {
+            let mut live = dev.config();
+            live.position = None;
+            live.validate().map_err(map_persist)?;
+            dev.set_config(live)?;
+            Ok(Outcome::PositionSet)
         }
         Command::Reboot => Ok(Outcome::Reboot),
         Command::WantConfig(id) => Ok(Outcome::ConfigNonce(id)),
@@ -143,6 +160,8 @@ pub fn from_to_radio(msg: ToRadio<'_>) -> Result<Command<'_>, ControlError> {
         ToRadio::GetConfig(kind) => Ok(Command::GetConfig(kind)),
         ToRadio::Packet(pkt) => Ok(Command::SendPacket(pkt)),
         ToRadio::SetOwner(owner) => Ok(Command::SetOwner(owner)),
+        ToRadio::SetFixedPosition(pos) => Ok(Command::SetFixedPosition(pos)),
+        ToRadio::RemoveFixedPosition => Ok(Command::RemoveFixedPosition),
         ToRadio::Reboot { seconds } if seconds >= 0 => Ok(Command::Reboot),
         ToRadio::Reboot { .. } => Err(ControlError::Invalid),
         ToRadio::WantConfig(id) => Ok(Command::WantConfig(id)),
@@ -160,7 +179,11 @@ pub fn encode_phone_outcome<D: Device>(
         Outcome::ConfigSet | Outcome::Config => {
             encode_from_radio(FromRadio::Config(dev.config()), out)
         }
-        Outcome::Queued | Outcome::Heartbeat | Outcome::Disconnect | Outcome::OwnerSet => Ok(0),
+        Outcome::Queued
+        | Outcome::Heartbeat
+        | Outcome::Disconnect
+        | Outcome::OwnerSet
+        | Outcome::PositionSet => Ok(0),
         Outcome::Reboot => encode_from_radio(FromRadio::Rebooted, out),
         Outcome::ConfigNonce(id) => encode_from_radio(FromRadio::ConfigComplete(id), out),
     }
@@ -229,8 +252,8 @@ mod tests {
         LoRaConfig, LoRaPatch, MESHRS_VERSION, MeshrsToRadio, ModemPreset, RamConfigStore,
         RegionCode, WANT_CONFIG_FRAMES, decode_from_radio, encode_frame, encode_meshrs_to_radio,
         encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
-        encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_owner,
-        encode_to_radio_want_config,
+        encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_fixed_position,
+        encode_to_radio_set_owner, encode_to_radio_want_config,
     };
     use std::vec::Vec;
 
@@ -576,6 +599,34 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(rebooted.config().owner, owner);
+    }
+
+    #[test]
+    fn set_fixed_position_persists_and_stock_config_keeps_it() {
+        let mut fake = Fake::default();
+        let pos = mesh_data::SavedPosition {
+            latitude_i: 375_118_047,
+            longitude_i: -1_220_800_000,
+            altitude: Some(12),
+            precision_bits: 13,
+            location_source: mesh_data::LocSource::MANUAL,
+        };
+        let payload = phone_cmd(|b| encode_to_radio_set_fixed_position(pos, b));
+        assert_eq!(drive_phone(&mut fake, &payload), Ok(Outcome::PositionSet));
+        assert_eq!(fake.config().position, Some(pos));
+        handle(&mut fake, Command::SetConfig(armed().into())).unwrap();
+        assert_eq!(fake.config().position, Some(pos));
+        let store = fake.store;
+        let rebooted = Fake {
+            store,
+            ..Fake::default()
+        };
+        assert_eq!(rebooted.config().position, Some(pos));
+        assert_eq!(
+            handle(&mut fake, Command::RemoveFixedPosition),
+            Ok(Outcome::PositionSet)
+        );
+        assert_eq!(fake.config().position, None);
     }
 
     #[test]

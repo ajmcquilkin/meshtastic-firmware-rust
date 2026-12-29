@@ -162,7 +162,7 @@ async fn apply_phone<P: Port>(
     let outcome = handle(dev, cmd).map_err(|_| ())?;
     if matches!(
         outcome,
-        Outcome::ConfigSet | Outcome::OwnerSet | Outcome::Reboot
+        Outcome::ConfigSet | Outcome::OwnerSet | Outcome::PositionSet | Outcome::Reboot
     ) {
         persist::save(flash, &dev.config()).await.map_err(|_| ())?;
     }

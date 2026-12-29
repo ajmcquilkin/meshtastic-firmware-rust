@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::config::{
-    DeviceConfig, LoRaConfig, LoRaPatch, ModemPreset, Owner, PersistError, RegionCode,
+    DeviceConfig, LoRaConfig, LoRaPatch, LocSource, ModemPreset, Owner, PersistError, RegionCode,
+    SavedPosition,
 };
 use crate::{Data, DecodeError, EncodeError, PortNum, borrow_bytes, encode_pb, map_decode};
 use mesh_pb::has;
@@ -128,6 +129,8 @@ pub enum ToRadio<'a> {
     SetConfig(LoRaPatch),
     GetConfig(ConfigKind),
     SetOwner(Owner),
+    SetFixedPosition(SavedPosition),
+    RemoveFixedPosition,
     Reboot { seconds: i32 },
 }
 
@@ -205,8 +208,33 @@ fn decode_admin(bytes: &[u8]) -> Result<ToRadio<'_>, DecodeError> {
         Some(pb::AdminMessage_::PayloadVariant::SetOwner(user)) => {
             Ok(ToRadio::SetOwner(owner_from_user(&user)?))
         }
+        Some(pb::AdminMessage_::PayloadVariant::SetFixedPosition(pos)) => {
+            Ok(ToRadio::SetFixedPosition(saved_from_pb(&pos)?))
+        }
+        Some(pb::AdminMessage_::PayloadVariant::RemoveFixedPosition(_)) => {
+            Ok(ToRadio::RemoveFixedPosition)
+        }
         _ => Err(DecodeError::BadWireType),
     }
+}
+
+fn saved_from_pb(pos: &pb::Position) -> Result<SavedPosition, DecodeError> {
+    let latitude_i = pos.latitude_i.unwrap_or(0);
+    let longitude_i = pos.longitude_i.unwrap_or(0);
+    let precision_bits = match pos.precision_bits {
+        0 => 32,
+        n => u8::try_from(n).map_err(|_| DecodeError::BadWireType)?,
+    };
+    if precision_bits > 32 {
+        return Err(DecodeError::BadWireType);
+    }
+    Ok(SavedPosition {
+        latitude_i,
+        longitude_i,
+        altitude: pos.altitude,
+        precision_bits,
+        location_source: LocSource::MANUAL,
+    })
 }
 
 fn owner_from_user(user: &pb::User) -> Result<Owner, DecodeError> {
@@ -746,6 +774,31 @@ pub fn encode_to_radio_set_owner(owner: Owner, out: &mut [u8]) -> Result<usize, 
     encode_admin_packet(&admin, out)
 }
 
+pub fn encode_to_radio_set_fixed_position(
+    pos: SavedPosition,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let admin = pb::AdminMessage {
+        payload_variant: Some(pb::AdminMessage_::PayloadVariant::SetFixedPosition(
+            pb::Position {
+                latitude_i: Some(pos.latitude_i),
+                longitude_i: Some(pos.longitude_i),
+                altitude: pos.altitude,
+                location_source: pb::Position_::LocSource(pos.location_source.as_u32()),
+                precision_bits: u32::from(pos.precision_bits),
+            },
+        )),
+    };
+    encode_admin_packet(&admin, out)
+}
+
+pub fn encode_to_radio_remove_fixed_position(out: &mut [u8]) -> Result<usize, EncodeError> {
+    let admin = pb::AdminMessage {
+        payload_variant: Some(pb::AdminMessage_::PayloadVariant::RemoveFixedPosition(true)),
+    };
+    encode_admin_packet(&admin, out)
+}
+
 fn encode_admin_packet(admin: &pb::AdminMessage, out: &mut [u8]) -> Result<usize, EncodeError> {
     let mut payload = [0u8; crate::MAX_PAYLOAD];
     let n = encode_pb(admin, &mut payload)?;
@@ -991,6 +1044,12 @@ mod tests {
             .unwrap(),
             ToRadio::GetConfig(kind) => encode_to_radio_get_config(kind, &mut buf).unwrap(),
             ToRadio::SetOwner(owner) => encode_to_radio_set_owner(owner, &mut buf).unwrap(),
+            ToRadio::SetFixedPosition(pos) => {
+                encode_to_radio_set_fixed_position(pos, &mut buf).unwrap()
+            }
+            ToRadio::RemoveFixedPosition => {
+                encode_to_radio_remove_fixed_position(&mut buf).unwrap()
+            }
             ToRadio::Reboot { seconds } => encode_to_radio_reboot(seconds, &mut buf).unwrap(),
             ToRadio::Disconnect => crate::encode_pb(
                 &pb::ToRadio {
@@ -1064,6 +1123,20 @@ mod tests {
             Case {
                 name: "set_owner",
                 msg: ToRadio::SetOwner(owner),
+            },
+            Case {
+                name: "set_fixed_position",
+                msg: ToRadio::SetFixedPosition(SavedPosition {
+                    latitude_i: 375_118_047,
+                    longitude_i: -1_220_800_000,
+                    altitude: Some(12),
+                    precision_bits: 13,
+                    location_source: LocSource::MANUAL,
+                }),
+            },
+            Case {
+                name: "remove_fixed_position",
+                msg: ToRadio::RemoveFixedPosition,
             },
             Case {
                 name: "reboot",

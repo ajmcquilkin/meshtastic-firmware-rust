@@ -12,6 +12,7 @@ mod meshrs;
 mod neighborinfo;
 mod packet;
 mod phone;
+mod position;
 mod radio;
 mod telemetry;
 mod traceroute;
@@ -21,8 +22,9 @@ pub use classify::{
 };
 pub use config::{
     ConfigExt, ConfigFlash, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT,
-    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, ModemPreset, NeighborInfoConfig, Owner, PERSIST_MAX,
-    PersistError, RamConfigStore, RegionCode, SavePlan, TelemetryConfig, commit_config,
+    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, LocSource, ModemPreset, NeighborInfoConfig, Owner,
+    PERSIST_MAX, PersistError, RamConfigStore, RegionCode, SavePlan, SavedPosition,
+    TelemetryConfig, commit_config,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
@@ -40,8 +42,12 @@ pub use phone::{
     WANT_CONFIG_FRAMES, decode_from_radio, decode_routing, decode_to_radio, decode_user_public_key,
     encode_frame, encode_frame_kind, encode_from_radio, encode_from_radio_id, encode_routing,
     encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_packet,
-    encode_to_radio_reboot, encode_to_radio_set_config, encode_to_radio_set_owner,
-    encode_to_radio_want_config, encode_user, looks_like_mota, looks_like_phoneapi,
+    encode_to_radio_reboot, encode_to_radio_remove_fixed_position, encode_to_radio_set_config,
+    encode_to_radio_set_fixed_position, encode_to_radio_set_owner, encode_to_radio_want_config,
+    encode_user, looks_like_mota, looks_like_phoneapi,
+};
+pub use position::{
+    DecodedPosition, apply_precision, decode_position, encode_position, truncate_coordinate,
 };
 pub use radio::{CHANNEL_PSK, RadioPlan, djb2};
 pub use telemetry::{
