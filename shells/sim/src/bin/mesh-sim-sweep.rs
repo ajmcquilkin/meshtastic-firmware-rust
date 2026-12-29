@@ -1,34 +1,67 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::env;
 use std::io::{self, Write};
+use std::process::{Command, ExitCode};
 
 use mesh_sim::{
-    AggMetrics, COMPARE_IMPAIRMENTS, COMPARE_SEEDS, COMPARE_SIZES, CurvePoint, LoadSpec, ScaleSpec,
-    SweepConfig, break_summary, concurrent_steps, degree_steps, rate_steps, run_compare,
-    run_loaded, size_steps,
+    AggMetrics, COMPARE_IMPAIRMENTS, COMPARE_SEEDS, COMPARE_SIZES, CompareFp, CurvePoint, LoadSpec,
+    ScaleSpec, SweepConfig, break_summary, collect_guard_fails, concurrent_steps, degree_steps,
+    rate_steps, run_compare, run_loaded, size_steps, sweep_banner,
 };
 
-fn main() {
+fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mode = args.next();
     let mut out = io::stdout();
+    let _ = writeln!(out, "{}", sweep_banner(&git_commit()));
+    let mut compare_rows = Vec::new();
+    let mut curve_rows = Vec::new();
     match mode.as_deref() {
         None | Some("all") => {
-            compare(&mut out);
-            breaking(&mut out);
+            compare(&mut out, &mut compare_rows);
+            breaking(&mut out, &mut curve_rows);
         }
-        Some("compare") => compare(&mut out),
-        Some("break") => breaking(&mut out),
+        Some("compare") => compare(&mut out, &mut compare_rows),
+        Some("break") => breaking(&mut out, &mut curve_rows),
         Some(other) => {
             let _ = writeln!(
                 out,
                 "usage: mesh-sim-sweep [all|compare|break] (got {other})"
             );
+            return ExitCode::from(2);
         }
+    }
+    let fails = collect_guard_fails(&compare_rows, &curve_rows);
+    if fails.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        let mut err = io::stderr();
+        for fail in fails {
+            let _ = writeln!(err, "error: {}", fail.message());
+        }
+        ExitCode::from(1)
     }
 }
 
-fn compare(out: &mut impl Write) {
+fn git_commit() -> String {
+    let Ok(out) = Command::new("git").args(["rev-parse", "HEAD"]).output() else {
+        return "unknown".to_string();
+    };
+    if !out.status.success() {
+        return "unknown".to_string();
+    }
+    let Ok(text) = String::from_utf8(out.stdout) else {
+        return "unknown".to_string();
+    };
+    let sha = text.trim();
+    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        sha.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn compare(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CompareFp)>) {
     let _ = writeln!(out, "## MES-21 seed comparison");
     let _ = writeln!(out, "{}", AggMetrics::markdown_header());
     for config in SweepConfig::ALL {
@@ -38,6 +71,7 @@ fn compare(out: &mut impl Write) {
                     let spec = ScaleSpec::mesh(n, seed).with_loss_delay(loss, delay);
                     match run_compare(config, spec) {
                         Ok(agg) => {
+                            rows.push((config, agg.fingerprint()));
                             let _ =
                                 writeln!(out, "{}", agg.markdown_row(config.name(), n, seed, loss));
                         }
@@ -55,7 +89,7 @@ fn compare(out: &mut impl Write) {
     }
 }
 
-fn breaking(out: &mut impl Write) {
+fn breaking(out: &mut impl Write, rows: &mut Vec<(SweepConfig, CurvePoint)>) {
     let _ = writeln!(out, "## Breaking-point sweep");
     let _ = writeln!(out, "{}", AggMetrics::curve_header());
     let mut summaries: Vec<(SweepConfig, &'static str, Vec<CurvePoint>)> = Vec::new();
@@ -66,15 +100,19 @@ fn breaking(out: &mut impl Write) {
         let size = collect_size(config);
         for point in &rate {
             write_curve(out, config, "rate", *point);
+            rows.push((config, *point));
         }
         for point in &concurrent {
             write_curve(out, config, "concurrent", *point);
+            rows.push((config, *point));
         }
         for point in &degree {
             write_curve(out, config, "degree", *point);
+            rows.push((config, *point));
         }
         for point in &size {
             write_curve(out, config, "n", *point);
+            rows.push((config, *point));
         }
         summaries.push((config, "rate", rate));
         summaries.push((config, "concurrent", concurrent));

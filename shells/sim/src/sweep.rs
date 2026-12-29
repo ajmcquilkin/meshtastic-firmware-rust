@@ -88,6 +88,10 @@ impl SweepConfig {
     pub const fn tx_bound(self) -> u64 {
         self.retry().tx_bound()
     }
+
+    pub const fn expected_identical(self) -> bool {
+        matches!(self, Self::Opt3Unslotted)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +152,17 @@ impl CurvePoint {
     }
 
     pub const fn invariants_ok(self) -> bool {
-        self.beyond_ok() && !self.storms() && self.tx_ok()
+        matches!(self.invariant(), Invariant::Ok)
+    }
+
+    pub const fn invariant(self) -> Invariant {
+        classify_invariant(
+            self.beyond,
+            self.dups,
+            self.tx_max,
+            self.tx_bound,
+            self.truncated,
+        )
     }
 
     pub fn from_agg(load: u32, tx_bound: u64, agg: &AggMetrics) -> Self {
@@ -308,7 +322,7 @@ pub fn break_summary(curve: &[CurvePoint]) -> BreakSummary {
 }
 
 pub fn rate_steps() -> &'static [u32] {
-    &[1, 4, 12, 30, 60, 120, 240, 480, 960, 1920, 3840]
+    &[1, 2, 4, 12, 30, 60, 120, 240, 480, 960, 1920, 3840]
 }
 
 pub fn concurrent_steps() -> &'static [u32] {
@@ -512,6 +526,247 @@ fn node_util_max_from_metrics(m: &Metrics) -> u32 {
     u32::try_from(peak_air.saturating_mul(1000) / h).unwrap_or(0)
 }
 
+/// Stock 2.7.26 `FloodingRouter.cpp` `perhapsHandleUpgradedPacket`: a later copy
+/// with more hops remaining replaces a queued relay, and if that copy arrives
+/// after the first TX already left the queue, stock rebroadcasts it again.
+pub const HOP_UPGRADE_SLACK: u64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invariant {
+    Ok,
+    Beyond,
+    Dups,
+    TxMax,
+    Truncated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sensitivity {
+    Distinct,
+    Identical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompareFp {
+    pub hop_deliv: u64,
+    pub hop_ball: u64,
+    pub miss_coll: u64,
+    pub miss_loss: u64,
+    pub tx_total: u64,
+    pub airtime_ms: u64,
+    pub p50: Option<u64>,
+    pub p95: Option<u64>,
+    pub beyond: u64,
+    pub dups: u64,
+    pub tx_max: u64,
+    pub truncated: bool,
+}
+
+impl AggMetrics {
+    pub fn fingerprint(&self) -> CompareFp {
+        CompareFp {
+            hop_deliv: self.hop_deliv,
+            hop_ball: self.hop_ball,
+            miss_coll: self.miss_coll,
+            miss_loss: self.miss_loss,
+            tx_total: self.tx_total,
+            airtime_ms: self.airtime_ms,
+            p50: self.latency_p50_ms,
+            p95: self.latency_p95_ms,
+            beyond: self.beyond,
+            dups: self.dups,
+            tx_max: self.tx_max,
+            truncated: self.truncated,
+        }
+    }
+
+    pub fn invariant(&self, tx_bound: u64) -> Invariant {
+        classify_invariant(
+            self.beyond,
+            self.dups,
+            self.tx_max,
+            tx_bound,
+            self.truncated,
+        )
+    }
+}
+
+pub const fn tx_limit(retry_bound: u64) -> u64 {
+    retry_bound.saturating_add(HOP_UPGRADE_SLACK)
+}
+
+pub const fn classify_invariant(
+    beyond: u64,
+    dups: u64,
+    tx_max: u64,
+    tx_bound: u64,
+    truncated: bool,
+) -> Invariant {
+    if beyond > 0 {
+        Invariant::Beyond
+    } else if dups > 0 {
+        Invariant::Dups
+    } else if truncated {
+        Invariant::Truncated
+    } else if tx_max > tx_limit(tx_bound) {
+        Invariant::TxMax
+    } else {
+        Invariant::Ok
+    }
+}
+
+pub fn sensitivity_of<T: PartialEq>(baseline: &[T], other: &[T]) -> Sensitivity {
+    if baseline == other {
+        Sensitivity::Identical
+    } else {
+        Sensitivity::Distinct
+    }
+}
+
+pub fn sensitivity_ok(got: Sensitivity, expected_identical: bool) -> bool {
+    matches!(
+        (got, expected_identical),
+        (Sensitivity::Identical, true) | (Sensitivity::Distinct, false)
+    )
+}
+
+pub fn sweep_banner(commit: &str) -> String {
+    format!(
+        "# commit={commit} seeds={} n={} loss={} window_ms={}",
+        join_u32(&COMPARE_SEEDS),
+        join_usize(&COMPARE_SIZES),
+        join_loss(&COMPARE_IMPAIRMENTS),
+        LoadSpec::WINDOW_MS
+    )
+}
+
+fn join_u32(vals: &[u32]) -> String {
+    vals.iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn join_usize(vals: &[usize]) -> String {
+    vals.iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn join_loss(vals: &[(u8, u64)]) -> String {
+    vals.iter()
+        .map(|(loss, delay)| format!("{loss}/{delay}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardFail {
+    Invariant {
+        config: &'static str,
+        kind: Invariant,
+    },
+    Sensitivity {
+        config: &'static str,
+        got: Sensitivity,
+    },
+}
+
+impl GuardFail {
+    pub fn message(self) -> String {
+        match self {
+            Self::Invariant { config, kind } => {
+                format!("sweep invariant {kind:?} config={config}")
+            }
+            Self::Sensitivity { config, got } => {
+                format!("sweep sensitivity {got:?} config={config}")
+            }
+        }
+    }
+}
+
+pub fn collect_guard_fails(
+    compare: &[(SweepConfig, CompareFp)],
+    curves: &[(SweepConfig, CurvePoint)],
+) -> Vec<GuardFail> {
+    let mut fails = Vec::new();
+    for &(config, fp) in compare {
+        let kind = classify_invariant(
+            fp.beyond,
+            fp.dups,
+            fp.tx_max,
+            config.tx_bound(),
+            fp.truncated,
+        );
+        if kind != Invariant::Ok {
+            fails.push(GuardFail::Invariant {
+                config: config.name(),
+                kind,
+            });
+        }
+    }
+    for &(config, pt) in curves {
+        let kind = pt.invariant();
+        if kind != Invariant::Ok {
+            fails.push(GuardFail::Invariant {
+                config: config.name(),
+                kind,
+            });
+        }
+    }
+    let has_compare = has_config(SweepConfig::Baseline, compare);
+    let has_curves = has_config(SweepConfig::Baseline, curves);
+    if !has_compare && !has_curves {
+        return fails;
+    }
+    let base_compare = grouped(SweepConfig::Baseline, compare);
+    let base_curves = grouped(SweepConfig::Baseline, curves);
+    for config in SweepConfig::ALL {
+        if config == SweepConfig::Baseline {
+            continue;
+        }
+        if has_compare && !has_config(config, compare) {
+            continue;
+        }
+        if has_curves && !has_config(config, curves) {
+            continue;
+        }
+        let compare_match = axis_match(has_compare, &base_compare, &grouped(config, compare));
+        let curve_match = axis_match(has_curves, &base_curves, &grouped(config, curves));
+        let got = match (compare_match, curve_match) {
+            (Sensitivity::Identical, Sensitivity::Identical) => Sensitivity::Identical,
+            _ => Sensitivity::Distinct,
+        };
+        if !sensitivity_ok(got, config.expected_identical()) {
+            fails.push(GuardFail::Sensitivity {
+                config: config.name(),
+                got,
+            });
+        }
+    }
+    fails
+}
+
+fn has_config<T>(config: SweepConfig, rows: &[(SweepConfig, T)]) -> bool {
+    rows.iter().any(|(c, _)| *c == config)
+}
+
+fn grouped<T: Copy>(config: SweepConfig, rows: &[(SweepConfig, T)]) -> Vec<T> {
+    rows.iter()
+        .filter(|(c, _)| *c == config)
+        .map(|(_, v)| *v)
+        .collect()
+}
+
+fn axis_match<T: PartialEq>(present: bool, baseline: &[T], other: &[T]) -> Sensitivity {
+    if present {
+        sensitivity_of(baseline, other)
+    } else {
+        Sensitivity::Identical
+    }
+}
+
 fn util_gates(util_permille: u32) -> (bool, bool) {
     let polite = u32::from(RELAY_RETRY_UTIL_PERCENT).saturating_mul(10);
     let duty = u32::from(AIRTIME_LIMIT_PERCENT).saturating_mul(10);
@@ -532,7 +787,7 @@ mod tests {
                 size_steps()
             ),
             (
-                &[1, 4, 12, 30, 60, 120, 240, 480, 960, 1920, 3840][..],
+                &[1, 2, 4, 12, 30, 60, 120, 240, 480, 960, 1920, 3840][..],
                 &[1, 2, 4, 8, 16, 32, 50][..],
                 &[6, 8, 12, 16, 24][..],
                 &[25, 50, 100, 200][..],
@@ -872,6 +1127,20 @@ mod tests {
                 },
             },
             Case {
+                name: "hop_upgrade_after_tx",
+                beyond: 0,
+                dups: 0,
+                truncated: false,
+                tx_max: 2,
+                tx_bound: 1,
+                want: Got {
+                    storms: false,
+                    tx_ok: false,
+                    beyond_ok: true,
+                    invariants_ok: true,
+                },
+            },
+            Case {
                 name: "unbounded_tx",
                 beyond: 0,
                 dups: 0,
@@ -924,6 +1193,7 @@ mod tests {
             retry: RetrySpec,
             slotted: SlottedTxSpec,
             tx_bound: u64,
+            expected_identical: bool,
         }
         #[derive(Debug, PartialEq, Eq)]
         struct Case {
@@ -940,6 +1210,7 @@ mod tests {
                     retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::OFF,
                     tx_bound: 1,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -950,6 +1221,7 @@ mod tests {
                     retry: RetrySpec::ALL,
                     slotted: SlottedTxSpec::OFF,
                     tx_bound: 2,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -960,6 +1232,7 @@ mod tests {
                     retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_GPS,
                     tx_bound: 1,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -970,6 +1243,7 @@ mod tests {
                     retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_NTP,
                     tx_bound: 1,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -980,6 +1254,7 @@ mod tests {
                     retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::ALL_UNSLOTTED,
                     tx_bound: 1,
+                    expected_identical: true,
                 },
             },
             Case {
@@ -990,6 +1265,7 @@ mod tests {
                     retry: RetrySpec::ALL,
                     slotted: SlottedTxSpec::ALL_GPS,
                     tx_bound: 2,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -1000,6 +1276,7 @@ mod tests {
                     retry: RetrySpec::MIX_50,
                     slotted: SlottedTxSpec::OFF,
                     tx_bound: 2,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -1010,6 +1287,7 @@ mod tests {
                     retry: RetrySpec::OFF,
                     slotted: SlottedTxSpec::MIX_50,
                     tx_bound: 1,
+                    expected_identical: false,
                 },
             },
             Case {
@@ -1020,6 +1298,7 @@ mod tests {
                     retry: RetrySpec::MIX_50,
                     slotted: SlottedTxSpec::MIX_50,
                     tx_bound: 2,
+                    expected_identical: false,
                 },
             },
         ];
@@ -1030,6 +1309,7 @@ mod tests {
                     retry: case.config.retry(),
                     slotted: case.config.slotted(),
                     tx_bound: case.config.tx_bound(),
+                    expected_identical: case.config.expected_identical(),
                 },
                 case.want,
                 "{}",
@@ -1062,6 +1342,286 @@ mod tests {
             (slotted, (40..=60).contains(&retry_on)),
             (retry_on, true),
             "retry_on={retry_on} slotted={slotted}"
+        );
+    }
+
+    #[test]
+    fn sweep_banner_records_commit_and_seeds() {
+        assert_eq!(
+            sweep_banner("0123456789abcdef0123456789abcdef01234567"),
+            "# commit=0123456789abcdef0123456789abcdef01234567 seeds=1,7,99 n=25,50,100,200 loss=0/0,10/25 window_ms=60000"
+        );
+    }
+
+    #[test]
+    fn classify_invariant_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            beyond: u64,
+            dups: u64,
+            tx_max: u64,
+            tx_bound: u64,
+            truncated: bool,
+            want: Invariant,
+        }
+        let cases = [
+            Case {
+                name: "ok",
+                beyond: 0,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                want: Invariant::Ok,
+            },
+            Case {
+                name: "hop_upgrade_slack",
+                beyond: 0,
+                dups: 0,
+                tx_max: 2,
+                tx_bound: 1,
+                truncated: false,
+                want: Invariant::Ok,
+            },
+            Case {
+                name: "beyond",
+                beyond: 1,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                want: Invariant::Beyond,
+            },
+            Case {
+                name: "dups",
+                beyond: 0,
+                dups: 1,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: false,
+                want: Invariant::Dups,
+            },
+            Case {
+                name: "truncated",
+                beyond: 0,
+                dups: 0,
+                tx_max: 1,
+                tx_bound: 1,
+                truncated: true,
+                want: Invariant::Truncated,
+            },
+            Case {
+                name: "tx_max",
+                beyond: 0,
+                dups: 0,
+                tx_max: 3,
+                tx_bound: 1,
+                truncated: false,
+                want: Invariant::TxMax,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                (
+                    classify_invariant(
+                        case.beyond,
+                        case.dups,
+                        case.tx_max,
+                        case.tx_bound,
+                        case.truncated,
+                    ),
+                    tx_limit(case.tx_bound),
+                ),
+                (case.want, case.tx_bound.saturating_add(HOP_UPGRADE_SLACK)),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn sensitivity_ok_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            got: Sensitivity,
+            expected_identical: bool,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "distinct_ok",
+                got: Sensitivity::Distinct,
+                expected_identical: false,
+                want: true,
+            },
+            Case {
+                name: "identical_marked",
+                got: Sensitivity::Identical,
+                expected_identical: true,
+                want: true,
+            },
+            Case {
+                name: "identical_unmarked",
+                got: Sensitivity::Identical,
+                expected_identical: false,
+                want: false,
+            },
+            Case {
+                name: "distinct_but_marked",
+                got: Sensitivity::Distinct,
+                expected_identical: true,
+                want: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                sensitivity_ok(case.got, case.expected_identical),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    fn fp(hop_deliv: u64) -> CompareFp {
+        CompareFp {
+            hop_deliv,
+            hop_ball: 10,
+            miss_coll: 0,
+            miss_loss: 0,
+            tx_total: 1,
+            airtime_ms: 1,
+            p50: Some(1),
+            p95: Some(1),
+            beyond: 0,
+            dups: 0,
+            tx_max: 1,
+            truncated: false,
+        }
+    }
+
+    fn curve(load: u32, hop: u32) -> CurvePoint {
+        CurvePoint {
+            load,
+            hop_permille: hop,
+            util_permille: 0,
+            airtime_ms: 0,
+            p95_ms: None,
+            beyond: 0,
+            dups: 0,
+            tx_max: 1,
+            tx_bound: 1,
+            truncated: false,
+            polite: false,
+            duty: false,
+            origin_blocked: 0,
+        }
+    }
+
+    #[test]
+    fn collect_guard_fails_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            compare: &'static [(SweepConfig, u64)],
+            curves: &'static [(SweepConfig, u32)],
+            want: &'static [GuardFail],
+        }
+        let cases = [
+            Case {
+                name: "clean_distinct",
+                compare: &[
+                    (SweepConfig::Baseline, 10),
+                    (SweepConfig::Opt1, 11),
+                    (SweepConfig::Opt3Unslotted, 10),
+                ],
+                curves: &[
+                    (SweepConfig::Baseline, 900),
+                    (SweepConfig::Opt1, 800),
+                    (SweepConfig::Opt3Unslotted, 900),
+                ],
+                want: &[],
+            },
+            Case {
+                name: "unmarked_identical",
+                compare: &[
+                    (SweepConfig::Baseline, 10),
+                    (SweepConfig::Opt3Gps, 10),
+                    (SweepConfig::Opt3Unslotted, 10),
+                ],
+                curves: &[
+                    (SweepConfig::Baseline, 900),
+                    (SweepConfig::Opt3Gps, 900),
+                    (SweepConfig::Opt3Unslotted, 900),
+                ],
+                want: &[GuardFail::Sensitivity {
+                    config: "opt3-gps",
+                    got: Sensitivity::Identical,
+                }],
+            },
+            Case {
+                name: "marked_but_distinct",
+                compare: &[
+                    (SweepConfig::Baseline, 10),
+                    (SweepConfig::Opt3Unslotted, 11),
+                ],
+                curves: &[
+                    (SweepConfig::Baseline, 900),
+                    (SweepConfig::Opt3Unslotted, 900),
+                ],
+                want: &[GuardFail::Sensitivity {
+                    config: "opt3-unslotted",
+                    got: Sensitivity::Distinct,
+                }],
+            },
+            Case {
+                name: "compare_only_unmarked",
+                compare: &[
+                    (SweepConfig::Baseline, 10),
+                    (SweepConfig::Opt3Gps, 10),
+                    (SweepConfig::Opt3Unslotted, 10),
+                ],
+                curves: &[],
+                want: &[GuardFail::Sensitivity {
+                    config: "opt3-gps",
+                    got: Sensitivity::Identical,
+                }],
+            },
+        ];
+        for case in cases {
+            let compare: Vec<(SweepConfig, CompareFp)> =
+                case.compare.iter().map(|(c, hop)| (*c, fp(*hop))).collect();
+            let curves: Vec<(SweepConfig, CurvePoint)> = case
+                .curves
+                .iter()
+                .map(|(c, hop)| (*c, curve(1, *hop)))
+                .collect();
+            assert_eq!(
+                collect_guard_fails(&compare, &curves),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn collect_guard_fails_invariant_beyond() {
+        let mut bad = fp(10);
+        bad.beyond = 1;
+        let compare = [
+            (SweepConfig::Baseline, fp(10)),
+            (SweepConfig::Opt3Unslotted, fp(10)),
+            (SweepConfig::Opt1, bad),
+        ];
+        assert_eq!(
+            collect_guard_fails(&compare, &[]),
+            [GuardFail::Invariant {
+                config: "opt1",
+                kind: Invariant::Beyond,
+            }]
         );
     }
 }
