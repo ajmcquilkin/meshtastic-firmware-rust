@@ -1,11 +1,21 @@
 ---
 name: verify-meshtastic
-description: Zero-hardware verification for meshtastic-firmware-rust: fmt/clippy/no_std gate, shells/sim topology tests, and live localhost UDP mesh-host chain. Use after protocol, sim, or host-shell changes.
+description: Zero-hardware verification for meshtastic-firmware-rust, plus Cloud VM substitutions for pstack, CreateAgent, /deslop, watch-pr, Docker, and protoc. Use after protocol, sim, or host-shell changes, and on Cloud VMs.
 ---
 
 # verify-meshtastic
 
 Drive this repo without radios. Proof is command output plus exit codes, never a compile-only pass.
+
+## Cloud VM
+
+pstack assumes a local IDE. On a Cloud VM, make these substitutions:
+
+- **Models.** pstack's default model slugs do not exist in `CreateAgent`. Use the roles in `.cursor/rules/pstack-models.mdc`, and pass the effort through `model_options`.
+- **`poteto-agent`.** `CreateAgent` rejects it because it sets `is_background: true`. Omit `subagent_type`. Start the prompt with `Read <path>/worker.md before anything else.` and include the path of `poteto-mode/SKILL.md`. `comment-sicko` works as a `subagent_type`.
+- **`/deslop`.** `cursor-team-kit` is not installed. Run `/no-comments`, `/unslop`, and `./scripts/verify.sh` instead.
+- **`watch-pr`.** It needs `bun`, which is not installed. Use the `cursor-subscriptions` tools and the `get_ci_status` action of `ManagePullRequest`.
+- **Docker and `protoc`.** Neither is installed. Run Docker jobs in GitHub Actions.
 
 ## Launch
 
