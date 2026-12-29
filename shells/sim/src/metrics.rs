@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use mesh_wire::{Hops, PacketId};
+use mesh_wire::{Hops, NodeNum, PacketId};
 
 use crate::radio::DropReason;
 use crate::topology::{GeomSpec, connected_component, hop_distances, mean_degree_milli};
-use crate::{LoggedTx, NodeNum, Sim};
+use crate::{LoggedTx, Sim};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metrics {
@@ -60,10 +60,15 @@ impl Metrics {
             }
         }
 
+        let origin = sim.node(source).map(|n| n.num());
+
         let mut flood_tx_per_node = vec![0u64; n];
         let mut airtime_ms = 0u64;
         let mut last_ms = 0u64;
-        for tx in sim.flood_txs(flood_id) {
+        for tx in origin
+            .into_iter()
+            .flat_map(|from| sim.flood_txs(from, flood_id))
+        {
             airtime_ms = airtime_ms.saturating_add(u64::from(tx.airtime_ms));
             last_ms = last_ms.max(tx.at.as_millis());
             if let Some(i) = sim.index_of(tx.sender)
@@ -76,7 +81,7 @@ impl Metrics {
         let mut recv_count = vec![0u64; n];
         let mut first_at: Vec<Option<u64>> = vec![None; n];
         for d in &sim.deliveries {
-            if d.header.id != Some(flood_id) {
+            if !matches_flood(d.header.from, d.header.id, origin, flood_id) {
                 continue;
             }
             let Some(i) = sim.index_of(d.node) else {
@@ -119,7 +124,7 @@ impl Metrics {
         let mut saw_collision = vec![false; n];
         let mut saw_loss = vec![false; n];
         for drop in &sim.drops {
-            if drop.packet_id != Some(flood_id) {
+            if !matches_flood(drop.from, drop.packet_id, origin, flood_id) {
                 continue;
             }
             let Some(i) = sim.index_of(drop.peer) else {
@@ -322,6 +327,40 @@ pub fn duplicate_extras(recv_count: &[u64]) -> u64 {
     recv_count.iter().map(|c| c.saturating_sub(1)).sum()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloodMatch {
+    Same,
+    ForeignOrigin,
+    OtherId,
+}
+
+pub fn classify_flood(
+    from: NodeNum,
+    id: Option<PacketId>,
+    origin: NodeNum,
+    flood_id: PacketId,
+) -> FloodMatch {
+    if from != origin {
+        FloodMatch::ForeignOrigin
+    } else if id != Some(flood_id) {
+        FloodMatch::OtherId
+    } else {
+        FloodMatch::Same
+    }
+}
+
+fn matches_flood(
+    from: NodeNum,
+    id: Option<PacketId>,
+    origin: Option<NodeNum>,
+    flood_id: PacketId,
+) -> bool {
+    match origin {
+        Some(origin) => classify_flood(from, id, origin, flood_id) == FloodMatch::Same,
+        None => false,
+    }
+}
+
 pub fn receive_hop_budget(hop_limit: Hops) -> u32 {
     u32::from(hop_limit.as_u8()).saturating_add(1)
 }
@@ -337,10 +376,14 @@ pub fn classify_hop_miss(saw_collision: bool, saw_loss: bool, loss_percent: u8) 
 }
 
 impl Sim {
-    pub fn flood_txs(&self, flood_id: PacketId) -> impl Iterator<Item = &LoggedTx> {
+    pub fn flood_txs(
+        &self,
+        origin: NodeNum,
+        flood_id: PacketId,
+    ) -> impl Iterator<Item = &LoggedTx> {
         self.txs
             .iter()
-            .filter(move |t| t.header.id == Some(flood_id))
+            .filter(move |t| matches_flood(t.header.from, t.header.id, Some(origin), flood_id))
     }
 
     pub fn index_of(&self, num: NodeNum) -> Option<usize> {
@@ -579,6 +622,55 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(duplicate_extras(case.counts), case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn classify_flood_table() {
+        let origin = NodeNum::new(31).expect("origin");
+        let foreign = NodeNum::new(102).expect("foreign");
+        let flood = PacketId::new(3_696_326_656).expect("flood");
+        let other = PacketId::new(712_495_105).expect("other");
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            from: NodeNum,
+            id: Option<PacketId>,
+            want: FloodMatch,
+        }
+        let cases = [
+            Case {
+                name: "same_origin_same_id",
+                from: origin,
+                id: Some(flood),
+                want: FloodMatch::Same,
+            },
+            Case {
+                name: "nodeinfo_id_collision_foreign_from",
+                from: foreign,
+                id: Some(flood),
+                want: FloodMatch::ForeignOrigin,
+            },
+            Case {
+                name: "same_origin_other_id",
+                from: origin,
+                id: Some(other),
+                want: FloodMatch::OtherId,
+            },
+            Case {
+                name: "missing_id",
+                from: origin,
+                id: None,
+                want: FloodMatch::OtherId,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                classify_flood(case.from, case.id, origin, flood),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 }

@@ -415,10 +415,14 @@ fn aggregate(
         tx_total = tx_total.saturating_add(m.flood_tx_total);
         tx_max = tx_max.max(m.flood_tx_max());
         dups = dups.saturating_add(m.duplicate_deliveries);
-        let origin_ms = sim
-            .flood_txs(id)
-            .map(|t| t.at.as_millis())
-            .min()
+        let origin_num = sim.node(source).map(|n| n.num());
+        let origin_ms = origin_num
+            .map(|from| {
+                sim.flood_txs(from, id)
+                    .map(|t| t.at.as_millis())
+                    .min()
+                    .unwrap_or(0)
+            })
             .unwrap_or(0);
         latencies.extend(flood_delays_ms(sim, source, id, origin_ms));
     }
@@ -469,7 +473,7 @@ fn flood_delays_ms(sim: &Sim, source: usize, flood_id: PacketId, origin_ms: u64)
     let source_num = sim.node(source).map(|n| n.num());
     let mut first: Vec<(u32, u64)> = Vec::new();
     for d in &sim.deliveries {
-        if d.header.id != Some(flood_id) {
+        if source_num != Some(d.header.from) || d.header.id != Some(flood_id) {
             continue;
         }
         if Some(d.node) == source_num {
