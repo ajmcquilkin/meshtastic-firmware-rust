@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;

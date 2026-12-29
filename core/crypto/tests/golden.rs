@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Golden AES-CTR vectors from OpenSSL 3.0.13.
 //! Nonce layout matches firmware `30ff12ee` `CryptoEngine.cpp` `initNonce`.
 //! RFC 3686 vectors match firmware `test/test_crypto/test_main.cpp` `test_AES_CTR`.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use embassy_nrf::rng::Rng as NrfRng;
 use mesh_router::Rng;
 

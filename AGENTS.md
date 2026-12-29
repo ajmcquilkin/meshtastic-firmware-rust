@@ -5,7 +5,7 @@ This repo is a Rust implementation of the Meshtastic firmware. A `#![no_std]` co
 ## Layout
 
 - `core/*` is pure sync `#![no_std]` single-node logic. Every crate here must build for `thumbv7em-none-eabihf`. Core never depends on a shell, never uses `async`, and never does I/O. `scripts/verify.sh` discovers crates via `core/*/Cargo.toml` (no hardcoded package list).
-- Crate DAG: `mesh-wire` <- `mesh-data`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext (`mesh-data` / `mesh-crypto`). `mesh-wire` and `mesh-data` have no workspace deps.
+- Crate DAG: `mesh-wire` <- `mesh-data` <- `mesh-pb`, `mesh-crypto`, `mesh-router` <- `mesh-node`. `mesh-router` never sees plaintext (`mesh-data` / `mesh-crypto`). `mesh-wire` has no workspace deps. `mesh-data` may depend only on `mesh-pb`. `mesh-pb` is isolated micropb-gen output (`OUT_DIR` include, never committed) and is `--exclude`d from production clippy `-F clippy::allow_attributes`.
 - `shells/shared` (`mesh-shell-shared`) is the shared `#![no_std]` async shell: `Radio`, `Clock`, `ClientInterface`, the `run` select-pump (no protocol logic), and `contract` trait invariants. Never name this `driver`. It still builds with `--no-default-features` on the host and on `thumbv7em-none-eabihf`.
 - `shells/sim` and `shells/host` use matching per-interface modules: `radio.rs`, `clock.rs`, `rng.rs`, `node_store.rs`, `client.rs`. Sim is the discrete-event multi-node host. Host (`mesh-host`) is async UDP: unicast peers and multicast protobuf `MeshPacket` on `224.0.0.69:4403` and `239.0.0.69:4403` (firmware `30ff12ee` used 239; 2.6/2.7 and current `develop` use 224).
 - Contract tests: invariants relied on by `core/node` or `shells/shared` live in `shells/shared/src/contract.rs`. Transport/chip-specific invariants stay in that shell's tests.
@@ -33,8 +33,9 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 |---|---|
 | Every `core/*` crate + `shells/shared` builds host and `thumbv7em-none-eabihf` with `--no-default-features` | `scripts/verify.sh` glob over `core/*/Cargo.toml` + `shells/shared` |
 | Zero `async fn` / `async` blocks in `core/` | `scripts/source_gates.py` via `scripts/verify.sh` |
-| `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize`; never `shells/*` | `scripts/source_gates.py` `cargo metadata` DAG |
-| `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` / `mesh-data` have no workspace deps | same DAG check |
+| `core/*` depends only on other `core/*` plus `aes` / `cipher` / `ctr` / `zeroize` / `heapless` / `micropb`; never `shells/*` | `scripts/source_gates.py` `cargo metadata` DAG |
+| `mesh-router` never depends on `mesh-data` or `mesh-crypto`; `mesh-wire` has no workspace deps; `mesh-data` may depend only on `mesh-pb` | same DAG check |
+| `.proto` files exist only in `third_party/meshtastic-protobufs`; generated micropb is never committed | `scripts/source_gates.py` `check_proto_isolation` |
 | No crate-level `#![expect(` in `core/` or `shells/` | `scripts/source_gates.py` |
 | No `TODO` / `FIXME` / `HACK` / `XXX` comments in `core/` or `shells/` `.rs` | `scripts/source_gates.py` |
 | No `unsafe`, `panic!`, `todo!`, `unimplemented!`, `unwrap`, `expect`, or slice indexing in production | `scripts/verify.sh` production clippy (`--lib --bins`) uses `-F` (`unsafe_code`, `clippy::allow_attributes`, `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`) plus `-D clippy::allow_attributes_without_reason -D warnings`. Tests use `--tests -D warnings`; `clippy.toml` exempts `#[test]` / `#[cfg(test)]` only |

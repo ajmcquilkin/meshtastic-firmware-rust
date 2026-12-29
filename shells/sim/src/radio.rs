@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_node::{Instant, Snr};
 use mesh_router::Rng;
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_wire::Frame;
 
 use crate::{Instant, Priority, Snr, TX_QUEUE};

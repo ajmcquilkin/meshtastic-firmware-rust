@@ -10,7 +10,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-THIRD_PARTY_ALLOWLIST = frozenset({"aes", "cipher", "ctr", "zeroize"})
+THIRD_PARTY_ALLOWLIST = frozenset({
+    "aes",
+    "cipher",
+    "ctr",
+    "heapless",
+    "micropb",
+    "zeroize",
+})
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 ASYNC_RE = re.compile(r"\basync\s+(fn|move\b|\{)")
 CRATE_EXPECT_RE = re.compile(r"#!\[expect\(")
@@ -321,8 +328,47 @@ def check_dag() -> int:
             if banned:
                 fail(f"mesh-router must never depend on {sorted(banned)} (no plaintext)")
                 errors += 1
-        if name in {"mesh-wire", "mesh-data"} and workspace_deps:
+        if name == "mesh-wire" and workspace_deps:
             fail(f"{name} must have no workspace deps, found {workspace_deps}")
+            errors += 1
+        if name == "mesh-data":
+            extra = set(workspace_deps) - {"mesh-pb"}
+            if extra:
+                fail(f"mesh-data may depend only on mesh-pb, found {sorted(extra)}")
+                errors += 1
+        if name == "mesh-pb" and workspace_deps:
+            fail(f"{name} must have no workspace deps, found {workspace_deps}")
+            errors += 1
+    return errors
+
+
+def git_ls_files(*patterns: str) -> list[str]:
+    cmd = ["git", "ls-files", "-z", "--"]
+    cmd.extend(patterns)
+    raw = subprocess.check_output(cmd, cwd=ROOT)
+    if not raw:
+        return []
+    return [p.decode() for p in raw.split(b"\0") if p]
+
+
+def check_proto_isolation() -> int:
+    errors = 0
+    for rel in git_ls_files("*.proto"):
+        if not rel.startswith("third_party/meshtastic-protobufs/"):
+            fail(f"{rel}: .proto files must live only in third_party/meshtastic-protobufs")
+            errors += 1
+    for rel in git_ls_files("*.rs"):
+        if rel.startswith("third_party/"):
+            continue
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "impl ::micropb::MessageEncode" in text or "impl ::micropb::MessageDecode" in text:
+            fail(f"{rel}: generated micropb output must not be committed")
+            errors += 1
+        if 'include!(concat!(env!("OUT_DIR")' in text and rel != "core/pb/src/lib.rs":
+            fail(f"{rel}: micropb include! must live only in core/pb/src/lib.rs")
             errors += 1
     return errors
 
@@ -338,6 +384,7 @@ def main(argv: list[str]) -> int:
     errors += check_async(rust_files(ROOT / "core"))
     errors += check_crate_expect(rust_files(ROOT / "core", ROOT / "shells"))
     errors += check_todo_comments(rust_files(ROOT / "core", ROOT / "shells"))
+    errors += check_proto_isolation()
     if errors:
         fail(f"{errors} violation(s)")
         return 1

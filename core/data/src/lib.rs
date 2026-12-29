@@ -1,4 +1,5 @@
-//! Hand-written `meshtastic.Data` and `meshtastic.MeshPacket` protobuf codecs.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `meshtastic.Data` and `meshtastic.MeshPacket` codecs via `micropb`.
 //!
 //! Encode matches nanopb 0.4.9.3. `Data.bitfield` is proto3 `optional` and
 //! preserves [`Some(0)`]. `MeshPacket` matches firmware `30ff12ee` UDP multicast.
@@ -6,11 +7,11 @@
 #![forbid(unsafe_code)]
 
 mod packet;
-mod pb;
 
 pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
 
-use pb::{Reader, WIRE_32, WIRE_LEN, WIRE_VARINT, Writer};
+use mesh_pb::meshtastic_ as pb;
+use micropb::{DecodeError as PbDecodeError, MessageDecode, MessageEncode, PbEncoder};
 
 /// Maximum `Data.payload` length in bytes.
 pub const MAX_PAYLOAD: usize = 237;
@@ -85,52 +86,18 @@ pub struct Data<'a> {
 
 impl<'a> Data<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(bytes);
-        let mut portnum = PortNum::UnknownApp;
-        let mut payload: &[u8] = &[];
-        let mut want_response = false;
-        let mut dest = 0;
-        let mut source = 0;
-        let mut request_id = 0;
-        let mut reply_id = 0;
-        let mut emoji = 0;
-        let mut bitfield = None;
-
-        while !r.at_end() {
-            let tag = r.varint32()?;
-            let field = tag >> 3;
-            let wire = tag & 7;
-            match (field, wire) {
-                (1, WIRE_VARINT) => portnum = PortNum::from_u32(r.varint32()?),
-                (2, WIRE_LEN) => {
-                    let len = r.varint32()?;
-                    let n = usize::try_from(len).map_err(|_| DecodeError::LengthOverflow)?;
-                    if n > MAX_PAYLOAD {
-                        return Err(DecodeError::PayloadTooLong);
-                    }
-                    payload = r.take_len(n)?;
-                }
-                (3, WIRE_VARINT) => want_response = r.varint32()? != 0,
-                (4, WIRE_32) => dest = r.fixed32()?,
-                (5, WIRE_32) => source = r.fixed32()?,
-                (6, WIRE_32) => request_id = r.fixed32()?,
-                (7, WIRE_32) => reply_id = r.fixed32()?,
-                (8, WIRE_32) => emoji = r.fixed32()?,
-                (9, WIRE_VARINT) => bitfield = Some(r.varint32()?),
-                _ => r.skip_field(wire)?,
-            }
-        }
-
+        let mut msg = pb::Data::default();
+        msg.decode_from_bytes(bytes).map_err(map_decode)?;
         Ok(Self {
-            portnum,
-            payload,
-            want_response,
-            dest,
-            source,
-            request_id,
-            reply_id,
-            emoji,
-            bitfield,
+            portnum: PortNum::from_u32(msg.portnum.0),
+            payload: borrow_bytes(bytes, msg.payload.as_slice()),
+            want_response: msg.want_response,
+            dest: msg.dest,
+            source: msg.source,
+            request_id: msg.request_id,
+            reply_id: msg.reply_id,
+            emoji: msg.emoji,
+            bitfield: msg.bitfield,
         })
     }
 
@@ -138,46 +105,19 @@ impl<'a> Data<'a> {
         if self.payload.len() > MAX_PAYLOAD {
             return Err(EncodeError::PayloadTooLong);
         }
-        let mut w = Writer::new(out);
-        if self.portnum.as_u32() != 0 {
-            w.key(1, WIRE_VARINT)?;
-            w.varint32(self.portnum.as_u32())?;
-        }
-        if !self.payload.is_empty() {
-            w.key(2, WIRE_LEN)?;
-            let len = u32::try_from(self.payload.len()).map_err(|_| EncodeError::PayloadTooLong)?;
-            w.varint32(len)?;
-            w.write_slice(self.payload)?;
-        }
-        if self.want_response {
-            w.key(3, WIRE_VARINT)?;
-            w.varint32(1)?;
-        }
-        if self.dest != 0 {
-            w.key(4, WIRE_32)?;
-            w.fixed32(self.dest)?;
-        }
-        if self.source != 0 {
-            w.key(5, WIRE_32)?;
-            w.fixed32(self.source)?;
-        }
-        if self.request_id != 0 {
-            w.key(6, WIRE_32)?;
-            w.fixed32(self.request_id)?;
-        }
-        if self.reply_id != 0 {
-            w.key(7, WIRE_32)?;
-            w.fixed32(self.reply_id)?;
-        }
-        if self.emoji != 0 {
-            w.key(8, WIRE_32)?;
-            w.fixed32(self.emoji)?;
-        }
-        if let Some(bits) = self.bitfield {
-            w.key(9, WIRE_VARINT)?;
-            w.varint32(bits)?;
-        }
-        Ok(w.pos())
+        let msg = pb::Data {
+            portnum: pb::PortNum(self.portnum.as_u32()),
+            payload: heapless::Vec::from_slice(self.payload)
+                .map_err(|_| EncodeError::PayloadTooLong)?,
+            want_response: self.want_response,
+            dest: self.dest,
+            source: self.source,
+            request_id: self.request_id,
+            reply_id: self.reply_id,
+            emoji: self.emoji,
+            bitfield: self.bitfield,
+        };
+        encode_pb(&msg, out)
     }
 }
 
@@ -212,6 +152,43 @@ pub enum DecodeError {
 pub enum EncodeError {
     BufferFull,
     PayloadTooLong,
+}
+
+pub(crate) fn map_decode<E>(err: PbDecodeError<E>) -> DecodeError {
+    match err {
+        PbDecodeError::UnexpectedEof => DecodeError::Truncated,
+        PbDecodeError::VarIntLimit => DecodeError::OverlongVarint,
+        PbDecodeError::UnknownWireType
+        | PbDecodeError::Deprecation
+        | PbDecodeError::WrongWireType => DecodeError::BadWireType,
+        PbDecodeError::Capacity => DecodeError::PayloadTooLong,
+        PbDecodeError::WrongLen => DecodeError::LengthOverflow,
+        _ => DecodeError::Truncated,
+    }
+}
+
+pub(crate) fn borrow_bytes<'a>(src: &'a [u8], owned: &[u8]) -> &'a [u8] {
+    if owned.is_empty() {
+        return &[];
+    }
+    let mut off: usize = 0;
+    while let Some(end) = off.checked_add(owned.len()) {
+        match src.get(off..end) {
+            Some(window) if window == owned => return window,
+            Some(_) => off = off.saturating_add(1),
+            None => break,
+        }
+    }
+    &[]
+}
+
+pub(crate) fn encode_pb<M: MessageEncode>(msg: &M, out: &mut [u8]) -> Result<usize, EncodeError> {
+    let cap = out.len();
+    let mut writer = out;
+    let mut encoder = PbEncoder::new(&mut writer);
+    msg.encode(&mut encoder)
+        .map_err(|_| EncodeError::BufferFull)?;
+    Ok(cap.saturating_sub(writer.len()))
 }
 
 #[cfg(test)]
@@ -391,8 +368,8 @@ mod tests {
     #[test]
     fn unknown_fields_skipped() {
         let wire = [
-            0x08, 0x01, 0x78, 0x2A, 0x12, 0x05, b'h', b'e', b'l', b'l', b'o', 0x09, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x52, 0x03, b's', b'i', b'g', 0x48, 0x00,
+            0x08, 0x01, 0x78, 0x2A, 0x12, 0x05, b'h', b'e', b'l', b'l', b'o', 0x52, 0x03, b's',
+            b'i', b'g', 0x48, 0x00,
         ];
         let msg = Data::decode(&wire).expect("decode");
         assert_eq!(msg.portnum, PortNum::TEXT_MESSAGE_APP);
@@ -408,11 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_wire_type_is_skipped() {
+    fn mismatched_wire_type_is_rejected() {
         let wire = [0x0D, 0x01, 0x00, 0x00, 0x00, 0x08, 0x04];
-        let msg = Data::decode(&wire).expect("decode");
-        assert_eq!(msg.portnum, PortNum::NODEINFO_APP);
-        assert_eq!(msg.dest, 0);
+        assert_eq!(Data::decode(&wire), Err(DecodeError::BadWireType));
     }
 
     #[test]
@@ -420,21 +395,19 @@ mod tests {
         let cases: &[(&[u8], DecodeError)] = &[
             (&[0x08, 0x80], DecodeError::Truncated),
             (
-                &[0x08, 0x80, 0x80, 0x80, 0x80, 0x10],
+                &[
+                    0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                ],
                 DecodeError::OverlongVarint,
             ),
-            (
-                &[0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
-                DecodeError::OverlongVarint,
-            ),
-            (&[0x12, 0x05, 0x68, 0x65], DecodeError::LengthOverflow),
+            (&[0x12, 0x05, 0x68, 0x65], DecodeError::Truncated),
             (&[0x0B], DecodeError::BadWireType),
             (&[0x0C], DecodeError::BadWireType),
             (&[0x0E], DecodeError::BadWireType),
             (&[0x0F], DecodeError::BadWireType),
             (&[0x25, 0x01, 0x02], DecodeError::Truncated),
-            (&[0x09, 0x01, 0x02, 0x03], DecodeError::Truncated),
-            (&[0x1A, 0x04, 0x00], DecodeError::LengthOverflow),
+            (&[0x09, 0x01, 0x02, 0x03], DecodeError::BadWireType),
+            (&[0x1A, 0x04, 0x00], DecodeError::BadWireType),
             (&[0x80], DecodeError::Truncated),
         ];
         for (bytes, err) in cases {

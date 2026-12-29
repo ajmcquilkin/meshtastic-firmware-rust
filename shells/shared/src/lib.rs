@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared `#![no_std]` async shell: radio/clock/client traits, select-pump, contracts.
 #![no_std]
 #![forbid(unsafe_code)]
