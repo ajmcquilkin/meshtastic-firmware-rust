@@ -37,8 +37,9 @@ impl Ring {
 
     pub fn snapshot(&self, out: &mut [u8]) -> usize {
         let n = core::cmp::min(out.len(), self.len);
+        let skip = self.len.saturating_sub(n);
         for i in 0..n {
-            let src = self.start.saturating_add(i) % CAP;
+            let src = self.start.saturating_add(skip).saturating_add(i) % CAP;
             if let (Some(dst), Some(b)) = (out.get_mut(i), self.buf.get(src)) {
                 *dst = *b;
             }

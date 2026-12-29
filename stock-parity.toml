@@ -485,6 +485,10 @@ stays bound), persist the hostname in DeviceConfig NtpServer (MCFG v7,
 factory meshtastic.pool.ntp.org), and expose TimeSource rather than
 RTCQuality. Same 12 h / 5 min cadence. No NetworkConfig PhoneAPI.
 Client-set remains RAM ClientTime; SNTP wins when a sample exists. No GPS.
+Stock PhoneAPI streams LogRecord while debugLogApiEnabled (RedirectablePrint);
+want_config itself does not dump logs. USB CDC here is PhoneAPI-only (no RTT),
+so want_config emits live TimeSource status plus logbuf as LogRecord frames
+before config_complete.
 """
 
 [[divergences]]

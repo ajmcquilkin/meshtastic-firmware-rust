@@ -104,6 +104,10 @@ async fn poll(stack: Stack<'static>, sock: &mut UdpSocket<'_>) -> bool {
                     .and_then(|a| u32::try_from(a).ok())
                     .unwrap_or(u32::MAX),
             );
+            logbuf::log_u32(
+                b"sntp unix_s=",
+                u32::try_from(got.unix.as_millis() / 1_000).unwrap_or(u32::MAX),
+            );
             true
         }
         Err(SntpError::Kiss) => {
