@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod broadcast;
 mod cipher;
 mod store;
 
@@ -12,6 +13,11 @@ use mesh_data::{
 };
 use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
+pub use broadcast::{
+    Broadcast, BroadcastPolicy, BroadcastSkip, NODEINFO_INTERVAL_MS, NODEINFO_THROTTLE_MS,
+    NODEINFO_UNKNOWN_HOP_SLACK, NODEINFO_UNKNOWN_UTIL_PERCENT, PRIMARY_CHANNEL, PeriodicGates,
+    UnicastGates, util_ok,
+};
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
 pub use mesh_router::{
@@ -129,13 +135,6 @@ pub enum SendError {
 
 pub const ACK_RETRIES: u8 = 3;
 pub const PENDING_ACKS: usize = 4;
-pub const NODEINFO_INTERVAL_MS: u64 = 10_800_000;
-/// Stock 2.7.26 `NodeInfoModule.cpp:149` `getConfiguredOrDefaultMsScaled(0, 10 * 60, …)`.
-pub const NODEINFO_THROTTLE_MS: u64 = 600_000;
-/// Stock 2.7.26 `MeshService.cpp:99` `isTxAllowedChannelUtil(true)` / `airtime.h:71`.
-pub const NODEINFO_UNKNOWN_UTIL_PERCENT: u8 = 25;
-/// Stock 2.7.26 `MeshService.cpp:101` `hopsUsed > hop_limit + 2`.
-pub const NODEINFO_UNKNOWN_HOP_SLACK: u8 = 2;
 const RETRY_BASE_MS: u64 = 2_000;
 
 #[derive(Clone, Copy)]
@@ -174,8 +173,7 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     pending: [Option<Pending>; PENDING_ACKS],
     max_hop_limit: Hops,
     owner: Owner,
-    next_nodeinfo: Option<Instant>,
-    last_nodeinfo: Option<Instant>,
+    nodeinfo: Broadcast,
     cad: CadTx,
 }
 
@@ -199,8 +197,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             pending: [None; PENDING_ACKS],
             max_hop_limit: Hops::DEFAULT,
             owner: Owner::EMPTY,
-            next_nodeinfo: None,
-            last_nodeinfo: None,
+            nodeinfo: Broadcast::new(BroadcastPolicy::NODEINFO),
             cad: CadTx::new(),
         }
     }
@@ -307,7 +304,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         for slot in self.pending.iter().flatten() {
             wake = min_instant(wake, Some(slot.next_at));
         }
-        min_instant(wake, self.next_nodeinfo)
+        min_instant(wake, self.nodeinfo.next_wake())
     }
 
     fn send_inner(
@@ -408,7 +405,18 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
         self.router.arm_echo_retries(now, &mut self.rng);
-        if self.next_nodeinfo.is_some_and(|at| now >= at) {
+        if self
+            .nodeinfo
+            .allow_periodic(
+                now,
+                PeriodicGates {
+                    channel: PRIMARY_CHANNEL,
+                    channel_util_percent: self.router.channel_util_percent(now),
+                    air_util_percent: 0,
+                },
+            )
+            .is_ok()
+        {
             let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
         }
         match self.due_retry(now) {
@@ -475,29 +483,18 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             },
         };
         let id = self.send_inner(now, &msg, false)?;
-        self.last_nodeinfo = Some(now);
-        if dest.is_broadcast() {
-            self.next_nodeinfo = Some(now.saturating_add_millis(NODEINFO_INTERVAL_MS));
-        }
+        self.nodeinfo.mark(now, dest.is_broadcast());
         Ok(id)
     }
 
     fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
-        if hops_used.is_some_and(|used| {
-            used > self
-                .max_hop_limit
-                .as_u8()
-                .saturating_add(NODEINFO_UNKNOWN_HOP_SLACK)
-        }) {
-            return;
-        }
-        if self.router.channel_util_percent(now) >= NODEINFO_UNKNOWN_UTIL_PERCENT {
-            return;
-        }
-        if self
-            .last_nodeinfo
-            .is_some_and(|at| now.as_millis().saturating_sub(at.as_millis()) < NODEINFO_THROTTLE_MS)
-        {
+        let gates = UnicastGates {
+            channel: PRIMARY_CHANNEL,
+            channel_util_percent: self.router.channel_util_percent(now),
+            hops_used,
+            hop_limit: self.max_hop_limit.as_u8(),
+        };
+        if self.nodeinfo.allow_unicast(now, gates).is_err() {
             return;
         }
         let _ = self.originate_nodeinfo(now, Destination::from(from), true);
