@@ -54,6 +54,22 @@ pub fn log(msg: &[u8]) {
     try_log(msg);
 }
 
+pub fn log_i16(prefix: &[u8], n: i16) {
+    let mut line = [0u8; 48];
+    let mut pos = 0;
+    pos = copy_at(&mut line, pos, prefix);
+    if n < 0 {
+        pos = copy_at(&mut line, pos, b"-");
+        pos = write_u32_at(&mut line, pos, u32::from(n.unsigned_abs()));
+    } else {
+        pos = write_u32_at(&mut line, pos, u32::from(n as u16));
+    }
+    pos = copy_at(&mut line, pos, b"\n");
+    if let Some(slice) = line.get(..pos) {
+        try_log(slice);
+    }
+}
+
 pub fn log_u32(prefix: &[u8], n: u32) {
     let mut line = [0u8; 48];
     let mut pos = 0;

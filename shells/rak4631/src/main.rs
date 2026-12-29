@@ -6,6 +6,7 @@ mod board;
 mod client;
 mod clock;
 mod logbuf;
+mod lora;
 mod net;
 mod node_store;
 mod ota_apply;
@@ -24,7 +25,7 @@ use embassy_nrf::{bind_interrupts, peripherals};
 use embassy_time::{Duration, Timer};
 use mesh_node::{ChannelCipher, Node};
 use mesh_router::{Modem, Rng as MeshRng};
-use mesh_shell_shared::run;
+use mesh_shell_shared::{MuxRadio, run};
 use panic_reset as _;
 use static_cell::StaticCell;
 
@@ -35,8 +36,9 @@ use crate::radio::UdpMeshRadio;
 use crate::rng::HwRng;
 
 bind_interrupts!(struct Irqs {
-    // SPIM2, not SPIM3: nRF52840 erratum 198 corrupts SPIM3 TX when the CPU touches the
-    // same RAM AHB slave as the EasyDMA buffer. embassy-nrf has no 198 workaround.
+    // TWISPI1 = SPIM1 SX1262, SPI2 = SPIM2 W5100S. Never SPIM3: nRF52840 erratum 198
+    // corrupts SPIM3 TX when the CPU touches the same RAM AHB slave as the EasyDMA buffer.
+    TWISPI1 => spim::InterruptHandler<peripherals::TWISPI1>;
     SPI2 => spim::InterruptHandler<peripherals::SPI2>;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
     USBD => embassy_nrf::usb::InterruptHandler<peripherals::USBD>;
@@ -143,7 +145,22 @@ async fn main(spawner: Spawner) {
         BoardStore::new(),
         hw_rng,
     );
-    let mut radio = UdpMeshRadio::new(sock, self_num);
+    let lora_spi = Spim::new(
+        p.TWISPI1,
+        Irqs,
+        p.P1_11,
+        p.P1_13,
+        p.P1_12,
+        lora::spi1_config(),
+    );
+    let mut lora_radio =
+        lora::Sx1262Radio::new(lora_spi, p.P1_10, p.P1_06, p.P1_14, p.P1_15, p.P1_05);
+    if lora_radio.init().await.is_err() {
+        logbuf::log(b"sx1262 init fail");
+    }
+    logbuf::log(b"lora tx inhibit");
+    let udp_radio = UdpMeshRadio::new(sock, self_num);
+    let mut radio = MuxRadio::new(lora_radio, udp_radio);
     let clock = EmbassyClock;
     let mut client = ChannelClient::new(mesh_wire::Hops::DEFAULT);
     if let Some(msg) = TextOut::from_bytes(b"rak4631-up") {

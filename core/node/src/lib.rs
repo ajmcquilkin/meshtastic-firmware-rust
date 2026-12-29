@@ -21,6 +21,13 @@ pub use store::{NodeRecord, NodeStore, RamNodeStore};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signal {
     pub snr: Snr,
+    pub rssi_dbm: i16,
+}
+
+impl Signal {
+    pub const fn from_snr(snr: Snr) -> Self {
+        Self { snr, rssi_dbm: 0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,9 +317,7 @@ mod tests {
         let bytes = [0u8; 0];
         let ev = Event::Received {
             bytes: &bytes,
-            signal: Signal {
-                snr: Snr::from_db(0),
-            },
+            signal: Signal::from_snr(Snr::from_db(0)),
         };
         match ev {
             Event::Received { .. } | Event::TransmitDone | Event::ChannelBusy | Event::Tick => {}
@@ -333,9 +338,7 @@ mod tests {
                 now,
                 Event::Received {
                     bytes: &[],
-                    signal: Signal {
-                        snr: Snr::from_db(1),
-                    },
+                    signal: Signal::from_snr(Snr::from_db(1)),
                 }
             )
             .is_none()
@@ -345,9 +348,7 @@ mod tests {
                 now,
                 Event::Received {
                     bytes: &[0u8; 8],
-                    signal: Signal {
-                        snr: Snr::from_db(1),
-                    },
+                    signal: Signal::from_snr(Snr::from_db(1)),
                 }
             )
             .is_none()
@@ -499,9 +500,7 @@ mod tests {
             wake,
             Event::Received {
                 bytes: rx,
-                signal: Signal {
-                    snr: Snr::from_db(0),
-                },
+                signal: Signal::from_snr(Snr::from_db(0)),
             },
         ) {
             Some(Effect::Deliver(d)) => {

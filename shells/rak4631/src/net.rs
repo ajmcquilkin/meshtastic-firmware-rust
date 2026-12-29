@@ -105,6 +105,8 @@ pub async fn http_task(stack: Stack<'static>, flash: &'static FlashMutex) -> ! {
             let k = logbuf::RING.lock().await.snapshot(&mut snap);
             let body = snap.get(..k).unwrap_or(&[]);
             let _ = write_http(&mut sock, b"200 OK", b"text/plain", body).await;
+        } else if head.starts_with(b"POST /lora/tx") {
+            handle_lora_tx(&mut sock, head).await;
         } else if head.starts_with(b"POST /send") {
             let body = body_after(head).unwrap_or(&[]);
             let text = trim_body(body);
@@ -233,8 +235,29 @@ async fn write_http(
     Ok(())
 }
 
+async fn handle_lora_tx(sock: &mut TcpSocket<'_>, head: &[u8]) {
+    let body = trim_body(body_after(head).unwrap_or(&[]));
+    if body == b"arm" || body == b"on" {
+        crate::lora::set_tx_armed(true);
+        logbuf::log(b"lora tx arm");
+        let _ = write_http(sock, b"200 OK", b"text/plain", b"armed\n").await;
+    } else if body == b"inhibit" || body == b"off" {
+        crate::lora::set_tx_armed(false);
+        logbuf::log(b"lora tx inhibit");
+        let _ = write_http(sock, b"200 OK", b"text/plain", b"inhibit\n").await;
+    } else {
+        let _ = write_http(
+            sock,
+            b"400 Bad Request",
+            b"text/plain",
+            b"body arm|inhibit\n",
+        )
+        .await;
+    }
+}
+
 async fn write_status(sock: &mut TcpSocket<'_>, stack: Stack<'static>) -> Result<(), ()> {
-    let mut body = [0u8; 192];
+    let mut body = [0u8; 384];
     let mut pos = 0;
     pos = copy(&mut body, pos, b"mesh-rak4631\n");
     if let Some(cfg) = stack.config_v4() {
@@ -248,7 +271,21 @@ async fn write_status(sock: &mut TcpSocket<'_>, stack: Stack<'static>) -> Result
     pos = copy(
         &mut body,
         pos,
-        b"mesh=224.0.0.69:4403\nlogs=tcp/4404\nota=POST /ota MOTA\nsend=POST /send\nusb=cdc MOTA\n",
+        b"mesh=224.0.0.69:4403\nlora=sx1262 906.875 LongFast\nlora_tx=",
+    );
+    if crate::lora::tx_armed() {
+        pos = copy(&mut body, pos, b"armed\n");
+    } else {
+        pos = copy(&mut body, pos, b"inhibit\n");
+    }
+    pos = copy(&mut body, pos, b"lora_rssi=");
+    pos = write_i16(&mut body, pos, crate::lora::last_rssi_dbm());
+    pos = copy(&mut body, pos, b"\nlora_snr_q=");
+    pos = write_i16(&mut body, pos, i16::from(crate::lora::last_snr_quarter()));
+    pos = copy(
+        &mut body,
+        pos,
+        b"\nlogs=tcp/4404\nota=POST /ota MOTA\nsend=POST /send\nlora_arm=POST /lora/tx\nusb=cdc MOTA\n",
     );
     let slice = body.get(..pos).unwrap_or(&[]);
     write_http(sock, b"200 OK", b"text/plain", slice).await
@@ -437,6 +474,15 @@ fn copy(buf: &mut [u8], pos: usize, bytes: &[u8]) -> usize {
         return pos.saturating_add(n);
     }
     pos
+}
+
+fn write_i16(buf: &mut [u8], pos: usize, n: i16) -> usize {
+    if n < 0 {
+        let pos = copy(buf, pos, b"-");
+        write_num(buf, pos, u32::from(n.unsigned_abs()))
+    } else {
+        write_num(buf, pos, u32::from(n as u16))
+    }
 }
 
 fn write_num(buf: &mut [u8], pos: usize, mut n: u32) -> usize {
