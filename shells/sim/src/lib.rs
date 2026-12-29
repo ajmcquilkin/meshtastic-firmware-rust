@@ -154,7 +154,14 @@ impl Sim {
                 break;
             }
             match ev.kind {
-                Kind::Wake(i) => self.apply(i, ev.at, Event::Tick),
+                Kind::Wake(i) => {
+                    let wake = self.nodes.get(i).and_then(|n| n.next_wake());
+                    match wake {
+                        None => {}
+                        Some(w) if w > ev.at => self.clock.push(w, Kind::Wake(i)),
+                        Some(_) => self.apply(i, ev.at, Event::Tick),
+                    }
+                }
                 Kind::TxDone { sender, bytes } => {
                     self.apply(
                         sender,
@@ -162,6 +169,7 @@ impl Sim {
                         Event::TxReport(TxReport::lora_only(Leg::Sent)),
                     );
                     self.spread(sender, ev.at, &bytes);
+                    self.radio.prune(ev.at);
                 }
                 Kind::Rx { node, bytes, snr } => self.apply(
                     node,
@@ -173,6 +181,11 @@ impl Sim {
                 ),
             }
         }
+        self.radio.prune(until);
+    }
+
+    pub fn air_records(&self) -> usize {
+        self.radio.air_len()
     }
 
     pub fn tx_count(&self) -> usize {
@@ -328,10 +341,9 @@ impl Sim {
         let Some(node) = self.nodes.get(i) else {
             return;
         };
-        if let Some(w) = node.next_wake()
-            && w >= now
-        {
-            self.clock.push(w, Kind::Wake(i));
+        if let Some(w) = node.next_wake() {
+            let at = if w < now { now } else { w };
+            self.clock.push(at, Kind::Wake(i));
         }
     }
 }

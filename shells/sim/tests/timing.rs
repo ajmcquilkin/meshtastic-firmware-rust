@@ -64,3 +64,48 @@ fn lost_packet_is_not_delivered() {
         assert_ne!(decode_text(&d.plaintext), Some(b"gone".as_slice()));
     }
 }
+
+#[test]
+fn airtime_records_are_pruned_after_tx_ends() {
+    let mut sim = Sim::new(0xA18_0001);
+    let a = n(0x0A);
+    let b = n(0x0B);
+    let ia = sim.add_node(a, 1, &[1]).expect("a");
+    let ib = sim.add_node(b, 2, &[1]).expect("b");
+    sim.link(ia, ib, Snr::from_db(6), 0, 0);
+    sim.send_text(
+        ia,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::ZERO,
+        b"air",
+    )
+    .expect("send");
+    sim.run_until(Instant::from_millis(30_000));
+    assert_eq!(sim.air_records(), 0);
+}
+
+#[test]
+fn stale_wake_does_not_prevent_due_tx() {
+    let mut sim = Sim::new(0x51A1_0001);
+    let a = n(0x0A);
+    let b = n(0x0B);
+    let ia = sim.add_node(a, 1, &[1]).expect("a");
+    let ib = sim.add_node(b, 2, &[1]).expect("b");
+    sim.link(ia, ib, Snr::from_db(6), 0, 0);
+    sim.send_text(
+        ia,
+        Instant::ZERO,
+        Destination::BROADCAST,
+        Hops::DEFAULT,
+        b"due",
+    )
+    .expect("send");
+    sim.run_until(Instant::from_millis(15_000));
+    assert_eq!(
+        sim.deliveries_for(b)
+            .filter(|d| decode_text(&d.plaintext).is_some())
+            .count(),
+        1
+    );
+}
