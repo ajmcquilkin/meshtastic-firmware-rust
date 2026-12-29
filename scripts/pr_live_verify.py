@@ -46,6 +46,13 @@ def is_device_path(path: str) -> bool:
     return any(path == p or path.startswith(p) for p in DEVICE_PREFIXES)
 
 
+def device_paths_need_live(paths: list[str]) -> list[str]:
+    device = [p for p in paths if is_device_path(p)]
+    if device and all(Path(p).name == "Cargo.lock" for p in device):
+        return []
+    return device
+
+
 def live_section(body: str) -> str | None:
     match = HEADING_RE.search(body)
     if match is None:
@@ -72,7 +79,7 @@ def main() -> int:
 
     merge_base = git("merge-base", BASE_REF, "HEAD").strip()
     files = git("diff", "--name-only", f"{merge_base}...HEAD").splitlines()
-    device = [p for p in files if is_device_path(p)]
+    device = device_paths_need_live(files)
     if not device:
         return 0
 
@@ -122,6 +129,19 @@ def _selftest() -> int:
         if hit != want:
             fail(f"selftest: {text!r} hit={hit} want={want}")
             failed = 1
+    if device_paths_need_live(["shells/rak4631/Cargo.lock"]) != []:
+        fail("selftest: lockfile-only rak4631 diff should skip live verify")
+        failed = 1
+    if device_paths_need_live(["shells/rak4631/src/main.rs"]) != [
+        "shells/rak4631/src/main.rs"
+    ]:
+        fail("selftest: rak4631 src still needs live verify")
+        failed = 1
+    if device_paths_need_live(
+        ["shells/rak4631/Cargo.lock", "shells/rak4631/src/main.rs"]
+    ) != ["shells/rak4631/Cargo.lock", "shells/rak4631/src/main.rs"]:
+        fail("selftest: lockfile plus src still needs live verify")
+        failed = 1
     return failed
 
 

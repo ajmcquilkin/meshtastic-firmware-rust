@@ -60,7 +60,7 @@ Each rule lives in exactly one of this table, `REVIEW.md`, or `.cursor/rules/*.m
 | `rak4631` | `shells/rak4631` thumb clippy, build, link, UF2, and ota tests | `scripts/verify.sh` |
 | `commit-identity` | Commit author/committer is Adam's GitHub noreply; no `Co-authored-by: Cursor` (`::warning::` only, always exits 0) | `.github/workflows/ci.yml` |
 | `pr-expect` | New production `#[expect(` named in the PR body (`scripts/pr_expect.py`) | `.github/workflows/ci.yml` |
-| `live-verify` | Ready PRs that touch `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section (`scripts/pr_live_verify.py`, drafts skipped) | `.github/workflows/ci.yml` |
+| `live-verify` | Ready PRs that touch `shells/rak4631/**` (except lockfile-only), `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section (`scripts/pr_live_verify.py`, drafts skipped) | `.github/workflows/ci.yml` |
 | `interop` | meshtasticd UDP MeshPacket interop | `.github/workflows/ci.yml` |
 | `review-comments` | No narration comments; comments only for C++/silicon/timing we cannot change | review-only (REVIEW.md#comments) |
 | `review-core-purity` | Core stays sans-IO and bounded; events in, effects out | review-only (REVIEW.md#core-purity) |

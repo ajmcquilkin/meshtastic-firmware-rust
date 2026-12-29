@@ -57,7 +57,7 @@ jobs:
         run: |
           git rev-parse --verify origin/main >/dev/null 2>&1 || git fetch --no-tags origin main
           python3 scripts/pr_expect.py
-      # check: live-verify: Ready PRs that touch `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section (`scripts/pr_live_verify.py`, drafts skipped)
+      # check: live-verify: Ready PRs that touch `shells/rak4631/**` (except lockfile-only), `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section (`scripts/pr_live_verify.py`, drafts skipped)
       - name: Device PRs require live hardware verification
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
         env:
