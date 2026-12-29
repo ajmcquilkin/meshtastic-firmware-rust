@@ -140,3 +140,24 @@ fn sim_set_owner_persists_across_reboot() {
     let rebooted = SimDevice::new(dev.store);
     assert_eq!(rebooted.config().owner, owner);
 }
+
+#[test]
+fn sim_set_fixed_position_persists_across_reboot() {
+    let mut dev = SimDevice::new(RamConfigStore::new());
+    let pos = mesh_data::SavedPosition {
+        latitude_i: 375_118_047,
+        longitude_i: -1_220_800_000,
+        altitude: None,
+        precision_bits: 13,
+        location_source: mesh_data::LocSource::MANUAL,
+    };
+    assert_eq!(
+        handle(&mut dev, Command::SetFixedPosition(pos)),
+        Ok(Outcome::PositionSet)
+    );
+    assert_eq!(dev.config().position, Some(pos));
+    handle(&mut dev, Command::SetConfig(armed().into())).unwrap();
+    assert_eq!(dev.config().position, Some(pos));
+    let rebooted = SimDevice::new(dev.store);
+    assert_eq!(rebooted.config().position, Some(pos));
+}

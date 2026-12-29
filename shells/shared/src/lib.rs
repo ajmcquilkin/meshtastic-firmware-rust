@@ -10,7 +10,7 @@ mod run;
 pub mod sx1262;
 pub mod udp_mesh;
 
-use mesh_data::{NeighborInfoConfig, Owner, TelemetryConfig};
+use mesh_data::{NeighborInfoConfig, Owner, SavedPosition, TelemetryConfig};
 use mesh_node::{ClassifiedRx, Delivery, Event, Outgoing, SendError};
 use mesh_router::Instant;
 use mesh_wire::{Frame, Hops, PacketId};
@@ -79,6 +79,7 @@ pub struct NodeSettings {
     pub tx_enabled: bool,
     pub neighbor_info: NeighborInfoConfig,
     pub telemetry: TelemetryConfig,
+    pub position: Option<SavedPosition>,
 }
 
 #[cfg(test)]
