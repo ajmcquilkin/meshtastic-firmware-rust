@@ -219,7 +219,10 @@ fn dm_pair(spec: ScaleSpec) -> (DmCheck, DmCheck) {
     let Some(origin) = sim.node(spec.source).map(|n| n.num()) else {
         return dm_fail();
     };
-    let origin_txs = sim.flood_txs(id).filter(|t| t.sender == origin).count();
+    let origin_txs = sim
+        .flood_txs(origin, id)
+        .filter(|t| t.sender == origin)
+        .count();
     let routing = sim.deliveries.iter().find_map(|d| {
         if d.node != origin {
             return None;

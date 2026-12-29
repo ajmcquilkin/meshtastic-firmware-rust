@@ -24,6 +24,7 @@ pub struct LoggedTx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggedDrop {
     pub sender: NodeNum,
+    pub from: NodeNum,
     pub peer: NodeNum,
     pub packet_id: Option<PacketId>,
     pub reason: DropReason,

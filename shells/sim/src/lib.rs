@@ -24,7 +24,8 @@ pub use mesh_node::{
 };
 pub use mesh_wire::{ChannelHash, Destination, Frame, Header, Hops, NodeNum, PacketId, RelayByte};
 pub use metrics::{
-    Metrics, classify_hop_miss, duplicate_extras, percentile, ratio_permille, receive_hop_budget,
+    FloodMatch, Metrics, classify_flood, classify_hop_miss, duplicate_extras, percentile,
+    ratio_permille, receive_hop_budget,
 };
 pub use node_store::{STORE, SimStore};
 pub use radio::{DropReason, Link};
@@ -351,18 +352,20 @@ impl Sim {
             .map(|n| n.modem().airtime_ms(bytes.len()))
             .unwrap_or(0);
         let start = Instant::from_millis(now.as_millis().saturating_sub(u64::from(air)));
-        let packet_id = Frame::parse(bytes)
+        let parsed = Frame::parse(bytes)
             .ok()
-            .and_then(|frame| frame.header().ok())
-            .and_then(|header| header.id);
+            .and_then(|frame| frame.header().ok());
+        let packet_id = parsed.and_then(|header| header.id);
+        let origin = parsed.map(|header| header.from);
         let sender_num = self.nodes.get(sender).map(|n| n.num());
         for offer in self.radio.spread(sender, start, now) {
             if let Some(reason) = offer.drop {
-                if let (Some(from), Some(peer)) =
+                if let (Some(radio), Some(peer)) =
                     (sender_num, self.nodes.get(offer.peer).map(|n| n.num()))
                 {
                     self.drops.push(LoggedDrop {
-                        sender: from,
+                        sender: radio,
+                        from: origin.unwrap_or(radio),
                         peer,
                         packet_id,
                         reason,
