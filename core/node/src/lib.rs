@@ -129,6 +129,12 @@ pub enum SendError {
 pub const ACK_RETRIES: u8 = 3;
 pub const PENDING_ACKS: usize = 4;
 pub const NODEINFO_INTERVAL_MS: u64 = 10_800_000;
+/// Stock 2.7.26 `NodeInfoModule.cpp:149` `getConfiguredOrDefaultMsScaled(0, 10 * 60, …)`.
+pub const NODEINFO_THROTTLE_MS: u64 = 600_000;
+/// Stock 2.7.26 `MeshService.cpp:99` `isTxAllowedChannelUtil(true)` / `airtime.h:71`.
+pub const NODEINFO_UNKNOWN_UTIL_PERCENT: u8 = 25;
+/// Stock 2.7.26 `MeshService.cpp:101` `hopsUsed > hop_limit + 2`.
+pub const NODEINFO_UNKNOWN_HOP_SLACK: u8 = 2;
 const RETRY_BASE_MS: u64 = 2_000;
 
 #[derive(Clone, Copy)]
@@ -168,6 +174,7 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     max_hop_limit: Hops,
     owner: Owner,
     next_nodeinfo: Option<Instant>,
+    last_nodeinfo: Option<Instant>,
     cad: CadTx,
 }
 
@@ -192,6 +199,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             max_hop_limit: Hops::DEFAULT,
             owner: Owner::EMPTY,
             next_nodeinfo: None,
+            last_nodeinfo: None,
             cad: CadTx::new(),
         }
     }
@@ -390,12 +398,12 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn boot(&mut self, now: Instant) {
-        let _ = self.originate_nodeinfo(now);
+        let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
     }
 
     fn pump_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
         if self.next_nodeinfo.is_some_and(|at| now >= at) {
-            let _ = self.originate_nodeinfo(now);
+            let _ = self.originate_nodeinfo(now, Destination::BROADCAST, false);
         }
         match self.due_retry(now) {
             Some(id) => self.local_routing(now, RoutingError::MaxRetransmit, id, self.num.get()),
@@ -436,13 +444,18 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         nak_id
     }
 
-    fn originate_nodeinfo(&mut self, now: Instant) -> Result<PacketId, SendError> {
+    fn originate_nodeinfo(
+        &mut self,
+        now: Instant,
+        dest: Destination,
+        want_response: bool,
+    ) -> Result<PacketId, SendError> {
         let mut user = [0u8; PAYLOAD_CAP];
         let n = encode_user(self.num.get(), self.owner, &mut user)
             .map_err(|_| SendError::PayloadTooLong)?;
         let payload = user.get(..n).ok_or(SendError::PayloadTooLong)?;
         let msg = Outgoing {
-            dest: Destination::BROADCAST,
+            dest,
             hop_limit: self.max_hop_limit,
             want_ack: false,
             channel: 0,
@@ -450,13 +463,38 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             data: Data {
                 portnum: PortNum::NODEINFO_APP,
                 payload,
+                want_response,
                 bitfield: Some(0),
                 ..Data::default()
             },
         };
         let id = self.send_inner(now, &msg, false)?;
-        self.next_nodeinfo = Some(now.saturating_add_millis(NODEINFO_INTERVAL_MS));
+        self.last_nodeinfo = Some(now);
+        if dest.is_broadcast() {
+            self.next_nodeinfo = Some(now.saturating_add_millis(NODEINFO_INTERVAL_MS));
+        }
         Ok(id)
+    }
+
+    fn maybe_unknown_nodeinfo(&mut self, now: Instant, from: NodeNum, hops_used: Option<u8>) {
+        if hops_used.is_some_and(|used| {
+            used > self
+                .max_hop_limit
+                .as_u8()
+                .saturating_add(NODEINFO_UNKNOWN_HOP_SLACK)
+        }) {
+            return;
+        }
+        if self.router.channel_util_percent(now) >= NODEINFO_UNKNOWN_UTIL_PERCENT {
+            return;
+        }
+        if self
+            .last_nodeinfo
+            .is_some_and(|at| now.as_millis().saturating_sub(at.as_millis()) < NODEINFO_THROTTLE_MS)
+        {
+            return;
+        }
+        let _ = self.originate_nodeinfo(now, Destination::from(from), true);
     }
 
     fn local_routing(
@@ -598,6 +636,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                 };
                 let portnum = decoded.portnum;
                 let request_id = decoded.request_id;
+                let has_bitfield = decoded.bitfield.is_some();
                 let hear_frame = if should_stamp_traceroute(&decoded, &header, addressing) {
                     let mut payload_copy = [0u8; DATA_MAX_PAYLOAD];
                     let payload_n = decoded.payload.len();
@@ -637,7 +676,11 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
                     }
                     if unknown {
                         self.store.record_mut(header.from);
-                        let _ = self.originate_nodeinfo(now);
+                        self.maybe_unknown_nodeinfo(
+                            now,
+                            header.from,
+                            hops_away(header.hop_start, header.hop_limit, has_bitfield),
+                        );
                     }
                     let _ = self.scratch.fill_from_slice(saved.get(..n).unwrap_or(&[]));
                 }
@@ -784,6 +827,18 @@ fn should_stamp_traceroute(data: &Data<'_>, header: &Header, addressing: Address
     data.portnum == PortNum::TRACEROUTE_APP
         && addressing != Addressing::ToUs
         && header.hop_limit.as_u8() > 0
+}
+
+fn hops_away(hop_start: Hops, hop_limit: Hops, has_bitfield: bool) -> Option<u8> {
+    let start = hop_start.as_u8();
+    let limit = hop_limit.as_u8();
+    if start == 0 && !has_bitfield {
+        return None;
+    }
+    if start < limit {
+        return None;
+    }
+    Some(start - limit)
 }
 
 fn cap_hops(requested: Hops, max: Hops) -> Hops {
@@ -1644,23 +1699,148 @@ mod tests {
             Some(Effect::Received(rx)) => assert_eq!(rx.addressing, Addressing::Broadcast),
             other => panic!("{other:?}"),
         }
-        let mut found = false;
+        assert_eq!(
+            drain_nodeinfo(&mut n),
+            Some(NodeInfoTx {
+                to: 9,
+                want_response: true,
+            })
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct NodeInfoTx {
+        to: u32,
+        want_response: bool,
+    }
+
+    fn drain_nodeinfo(n: &mut Node<NoopCipher, Slot, Seq>) -> Option<NodeInfoTx> {
         for _ in 0..8 {
-            let Some(wake) = n.next_wake() else {
-                break;
-            };
-            let Some(tx) = take_tx(&mut n, wake) else {
-                break;
-            };
-            if Data::decode(tx.payload())
-                .ok()
-                .is_some_and(|d| d.portnum == PortNum::NODEINFO_APP)
-            {
-                found = true;
-                break;
+            let wake = n.next_wake()?;
+            let tx = take_tx(n, wake)?;
+            let header = tx.header().ok()?;
+            let data = Data::decode(tx.payload()).ok()?;
+            if data.portnum == PortNum::NODEINFO_APP {
+                return Some(NodeInfoTx {
+                    to: header.to.as_u32(),
+                    want_response: data.want_response,
+                });
             }
         }
-        assert!(found);
+        None
+    }
+
+    fn text_frame_hops(
+        from: u32,
+        id: u32,
+        hop_start: u8,
+        hop_limit: u8,
+        bitfield: Option<u32>,
+    ) -> Frame {
+        let header = Header {
+            to: Destination::BROADCAST,
+            from: NodeNum::new(from).expect("from"),
+            id: PacketId::new(id),
+            hop_limit: Hops::new(hop_limit).expect("lim"),
+            hop_start: Hops::new(hop_start).expect("start"),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: None,
+        };
+        let data = Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"hi",
+            bitfield,
+            ..Data::default()
+        };
+        let mut buf = [0u8; 64];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    #[test]
+    fn unknown_nodeinfo_matches_stock_unicast_throttle() {
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            from: u32,
+            hop_start: u8,
+            hop_limit: u8,
+            air_len: Option<usize>,
+            after_first: bool,
+            want: Option<NodeInfoTx>,
+        }
+        let unicast = NodeInfoTx {
+            to: 9,
+            want_response: true,
+        };
+        let cases = [
+            Case {
+                name: "nearby_unknown_unicast",
+                from: 9,
+                hop_start: 3,
+                hop_limit: 3,
+                air_len: None,
+                after_first: false,
+                want: Some(unicast),
+            },
+            Case {
+                name: "second_unknown_throttled",
+                from: 10,
+                hop_start: 3,
+                hop_limit: 3,
+                air_len: None,
+                after_first: true,
+                want: None,
+            },
+            Case {
+                name: "hops_used_above_limit_plus_two",
+                from: 9,
+                hop_start: 7,
+                hop_limit: 0,
+                air_len: None,
+                after_first: false,
+                want: None,
+            },
+            Case {
+                name: "channel_util_at_least_25",
+                from: 9,
+                hop_start: 3,
+                hop_limit: 3,
+                air_len: Some(10_000),
+                after_first: false,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let mut n = node();
+            if let Some(len) = case.air_len {
+                n.note_airtime(Instant::ZERO, len);
+            }
+            if case.after_first {
+                let first = text_frame_hops(9, 1, 3, 3, Some(0));
+                let _ = n.step(
+                    Instant::ZERO,
+                    Event::Received {
+                        bytes: first.as_bytes(),
+                        signal: rx_signal(),
+                    },
+                );
+                assert_eq!(drain_nodeinfo(&mut n), Some(unicast), "{}", case.name);
+            }
+            let now = Instant::from_millis(1);
+            let frame = text_frame_hops(case.from, 2, case.hop_start, case.hop_limit, Some(0));
+            let _ = n.step(
+                now,
+                Event::Received {
+                    bytes: frame.as_bytes(),
+                    signal: rx_signal(),
+                },
+            );
+            assert_eq!(drain_nodeinfo(&mut n), case.want, "{}", case.name);
+        }
     }
 
     #[test]
