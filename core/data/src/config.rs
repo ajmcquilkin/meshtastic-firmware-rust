@@ -370,6 +370,50 @@ pub trait ConfigStore {
     fn load(&self) -> DeviceConfig;
 }
 
+pub trait ConfigFlash {
+    fn read(&self, buf: &mut [u8]) -> Result<usize, PersistError>;
+    fn erase(&mut self) -> Result<(), PersistError>;
+    fn write(&mut self, bytes: &[u8]) -> Result<(), PersistError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePlan {
+    Unchanged,
+    EraseWrite,
+}
+
+impl SavePlan {
+    pub fn compare(flash: &[u8], cfg: &DeviceConfig) -> Result<Self, PersistError> {
+        let mut new = [0u8; PERSIST_MAX];
+        let n = cfg.encode_persist(&mut new)?;
+        let newb = new.get(..n).ok_or(PersistError::BufferFull)?;
+        if flash.get(..n) == Some(newb) {
+            Ok(Self::Unchanged)
+        } else {
+            Ok(Self::EraseWrite)
+        }
+    }
+}
+
+pub fn commit_config<F: ConfigFlash>(
+    flash: &mut F,
+    cfg: &DeviceConfig,
+) -> Result<SavePlan, PersistError> {
+    let mut cur = [0u8; PERSIST_MAX];
+    let n = flash.read(&mut cur).unwrap_or(0);
+    let plan = SavePlan::compare(cur.get(..n).unwrap_or(&[]), cfg)?;
+    match plan {
+        SavePlan::Unchanged => Ok(plan),
+        SavePlan::EraseWrite => {
+            flash.erase()?;
+            let mut blob = [0u8; PERSIST_MAX];
+            let m = cfg.encode_persist(&mut blob)?;
+            flash.write(blob.get(..m).ok_or(PersistError::BufferFull)?)?;
+            Ok(plan)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RamConfigStore {
     buf: [u8; PERSIST_MAX],
@@ -686,6 +730,100 @@ mod tests {
         assert_eq!(
             LoRaPatch::from(base).merge(DeviceConfig::FACTORY.lora),
             base
+        );
+    }
+
+    struct FakeFlash {
+        buf: [u8; PERSIST_MAX],
+        len: usize,
+        erases: u32,
+        writes: u32,
+    }
+
+    impl FakeFlash {
+        fn blank() -> Self {
+            Self {
+                buf: [0xFF; PERSIST_MAX],
+                len: PERSIST_MAX,
+                erases: 0,
+                writes: 0,
+            }
+        }
+    }
+
+    impl ConfigFlash for FakeFlash {
+        fn read(&self, buf: &mut [u8]) -> Result<usize, PersistError> {
+            let n = core::cmp::min(buf.len(), self.len);
+            let dst = buf.get_mut(..n).ok_or(PersistError::BufferFull)?;
+            let src = self.buf.get(..n).ok_or(PersistError::Corrupt)?;
+            dst.copy_from_slice(src);
+            Ok(n)
+        }
+
+        fn erase(&mut self) -> Result<(), PersistError> {
+            self.erases = self.erases.saturating_add(1);
+            self.buf = [0xFF; PERSIST_MAX];
+            self.len = PERSIST_MAX;
+            Ok(())
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), PersistError> {
+            self.writes = self.writes.saturating_add(1);
+            if bytes.len() > PERSIST_MAX {
+                return Err(PersistError::BufferFull);
+            }
+            let dst = self
+                .buf
+                .get_mut(..bytes.len())
+                .ok_or(PersistError::BufferFull)?;
+            dst.copy_from_slice(bytes);
+            self.len = bytes.len();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn save_plan_skips_erase_when_unchanged() {
+        let mut flash = FakeFlash::blank();
+        let armed = DeviceConfig {
+            lora: LoRaConfig {
+                tx_enabled: true,
+                region: RegionCode::US,
+                modem_preset: ModemPreset::LONG_FAST,
+                ..LoRaConfig::FACTORY
+            },
+            ..DeviceConfig::FACTORY
+        };
+        assert_eq!(
+            commit_config(&mut flash, &DeviceConfig::FACTORY).unwrap(),
+            SavePlan::EraseWrite
+        );
+        assert_eq!(flash.erases, 1);
+        assert_eq!(flash.writes, 1);
+        assert_eq!(
+            commit_config(&mut flash, &DeviceConfig::FACTORY).unwrap(),
+            SavePlan::Unchanged
+        );
+        assert_eq!(flash.erases, 1);
+        assert_eq!(flash.writes, 1);
+        assert_eq!(
+            commit_config(&mut flash, &armed).unwrap(),
+            SavePlan::EraseWrite
+        );
+        assert_eq!(flash.erases, 2);
+        assert_eq!(flash.writes, 2);
+        assert_eq!(
+            commit_config(&mut flash, &armed).unwrap(),
+            SavePlan::Unchanged
+        );
+        assert_eq!(flash.erases, 2);
+        assert_eq!(flash.writes, 2);
+        let mut packed = [0u8; PERSIST_MAX];
+        let packed_len = armed.encode_persist(&mut packed).unwrap();
+        assert_eq!(flash.read(&mut [0u8; PERSIST_MAX]).unwrap(), packed_len);
+        assert_eq!(
+            DeviceConfig::decode_persist(flash.buf.get(..flash.len).unwrap()).unwrap(),
+            armed
         );
     }
 }

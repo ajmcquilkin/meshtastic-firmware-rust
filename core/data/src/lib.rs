@@ -17,9 +17,9 @@ pub use classify::{
     Addressing, HEARD_PAYLOAD_MAX, HeardIds, HeardSlot, OFFLINE_CAP, OfflineFifo, RxMeta,
 };
 pub use config::{
-    ConfigExt, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT, HOP_LIMIT_MAX,
-    LoRaConfig, LoRaPatch, ModemPreset, Owner, PERSIST_MAX, PersistError, RamConfigStore,
-    RegionCode,
+    ConfigExt, ConfigFlash, ConfigStore, DeviceConfig, FirehoseMode, HOP_LIMIT_DEFAULT,
+    HOP_LIMIT_MAX, LoRaConfig, LoRaPatch, ModemPreset, Owner, PERSIST_MAX, PersistError,
+    RamConfigStore, RegionCode, SavePlan, commit_config,
 };
 pub use meshrs::{
     MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
