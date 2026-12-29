@@ -22,6 +22,10 @@ TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 ASYNC_RE = re.compile(r"\basync\s+(fn|move\b|\{)")
 CRATE_EXPECT_RE = re.compile(r"#!\[expect\(")
 PACKAGE_NAME_RE = re.compile(r"^name\s*=\s*\"([^\"]+)\"", re.M)
+GENERATED_MICROPB_IMPL_RE = re.compile(
+    r"^\s*impl ::micropb::Message(?:Encode|Decode)\b",
+    re.M,
+)
 
 
 def fail(msg: str) -> None:
@@ -364,7 +368,7 @@ def check_proto_isolation() -> int:
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        if "impl ::micropb::MessageEncode" in text or "impl ::micropb::MessageDecode" in text:
+        if GENERATED_MICROPB_IMPL_RE.search(text):
             fail(f"{rel}: generated micropb output must not be committed")
             errors += 1
         if 'include!(concat!(env!("OUT_DIR")' in text and rel != "core/pb/src/lib.rs":
