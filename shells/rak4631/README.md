@@ -10,6 +10,8 @@ WisBlock IO SPI to W5100S on **SPIM2** (not SPIM3 — nRF52840 erratum 198 corru
 
 Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K).
 
+App USB CDC-ACM (VID:PID `1209:4631`) is independent of the Adafruit UF2 bootloader's USB.
+
 ## Flash
 
 From repo root:
@@ -18,16 +20,39 @@ From repo root:
 ./scripts/flash-rak4631.sh
 ```
 
-That builds both bins, writes `target/rak4631/firmware.uf2` (boot + app), `firmware.hex` (serial DFU), and `active.bin` (Ethernet OTA payload). It copies the UF2 to `/Volumes/RAK4631` when that volume responds, otherwise Adafruit serial DFU on `/dev/cu.usbmodem2401`. Double-tap RESET if the UF2 volume is mounted but I/O hangs.
+That builds both bins, writes `target/rak4631/firmware.uf2` (boot + app), `firmware.hex` (serial DFU), and `active.bin` (unsigned ACTIVE payload). It copies the UF2 to `/Volumes/RAK4631` when that volume responds, otherwise Adafruit serial DFU on `/dev/cu.usbmodem2401`. Double-tap RESET if the UF2 volume is mounted but I/O hangs.
 
 UF2 family id is `0x239A0029` (stock RAK4631 Adafruit bootloader 0.4.2 VID:PID), and every block's `targetAddr` is 256-byte aligned. Generic `0xADA52840` or ELF `p_paddr` leftovers like `0x270cc` are ignored by ghostfat, so the board stays in MSC.
 
-OTA after the first image is up: `POST /ota` with `Content-Length` ≤ 392K (ACTIVE) and the raw `active.bin` body. The new image pets the 30 s bootloader WDT only after `mark_booted` succeeds (DHCP + W5100S link up). An unconfirmed image is reset by that WDT and reverted by embassy-boot.
+## Signed OTA
+
+Every HTTP and USB update is a MOTA frame: 80-byte header (`MOTA` + version + image length + CRC-32 + 64-byte Ed25519 signature) then raw `active.bin`. embassy-boot hashes the image with SHA-512 and `verify_and_mark_updated` checks Ed25519 over that 64-byte digest. Unsigned, truncated, oversized, CRC-mismatched, or tampered images never call `mark_updated`.
+
+The first upgrade onto this firmware is the exception: the currently running unsigned HTTP `/ota` on `192.168.2.5` still accepts raw `active.bin`. POST this image unsigned once, wait for `boot confirmed` on `:4404`, then use only signed MOTA frames.
+
+Sign / send (stdlib Python 3):
+
+```
+# once, off-repo:
+./scripts/ota-usb keygen
+# production builds:
+OTA_VERIFY_PUBKEY=~/.config/meshtastic-rust/ota-signing.pub cargo build ...
+# CI / bring-up uses shells/rak4631/keys/dev.pub (DEV only).
+
+./scripts/ota-usb sign target/rak4631/active.bin
+./scripts/ota-usb http http://192.168.2.5/ota target/rak4631/active.bin
+./scripts/ota-usb send --port /dev/ttyACM0 target/rak4631/active.bin
+```
+
+Private key: `$OTA_SIGNING_KEY` or `~/.config/meshtastic-rust/ota-signing.key` (32-byte seed). Never commit it. Public key: `$OTA_VERIFY_PUBKEY` (32 raw bytes) or `shells/rak4631/keys/dev.pub`.
+
+The new image pets the 30 s bootloader WDT only after `mark_booted` succeeds (DHCP + W5100S link up). An unconfirmed image is reset by that WDT and reverted by embassy-boot.
 
 ## Network
 
 DHCP on W5100S. Then:
 
-- TCP `:80` — `GET /`, `GET /logs`, `POST /send`, `POST /ota` (raw ACTIVE bin, `Content-Length`), `POST /reboot`
+- TCP `:80` — `GET /`, `GET /logs`, `POST /send`, `POST /ota` (MOTA frame, `Content-Length`), `POST /reboot`
 - TCP `:4404` — live log stream
+- USB CDC-ACM — same MOTA frame as `/ota`
 - UDP `224.0.0.69:4403` and `239.0.0.69:4403` — protobuf `MeshPacket` (LongFast / `AQ==`)

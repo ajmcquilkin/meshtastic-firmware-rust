@@ -8,8 +8,11 @@ mod clock;
 mod logbuf;
 mod net;
 mod node_store;
+mod ota_apply;
+mod ota_key;
 mod radio;
 mod rng;
+mod usb;
 
 use embassy_executor::Spawner;
 use embassy_net::{Config, StackResources};
@@ -36,6 +39,8 @@ bind_interrupts!(struct Irqs {
     // same RAM AHB slave as the EasyDMA buffer. embassy-nrf has no 198 workaround.
     SPI2 => spim::InterruptHandler<peripherals::SPI2>;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
+    USBD => embassy_nrf::usb::InterruptHandler<peripherals::USBD>;
+    CLOCK_POWER => embassy_nrf::usb::vbus_detect::InterruptHandler;
 });
 
 static RESOURCES: StaticCell<StackResources<8>> = StaticCell::new();
@@ -46,7 +51,10 @@ static TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    let p = embassy_nrf::init(Default::default());
+    let mut nrf_cfg = embassy_nrf::config::Config::default();
+    // nRF52840 USBD requires the 32 MHz HFXO; Internal RC is not spec-compliant for USB.
+    nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
+    let p = embassy_nrf::init(nrf_cfg);
 
     // WisBlock 3V3_S is gated by P1.02 (WB_IO2). RAK13800 needs it high before SPI.
     let _io_power = net::enable_io_power(p.P1_02);
@@ -101,6 +109,7 @@ async fn main(spawner: Spawner) {
 
     net::spawn_or_reset(&spawner, spawner.spawn(net::log_task(stack)));
     net::spawn_or_reset(&spawner, spawner.spawn(net::http_task(stack, flash)));
+    net::spawn_or_reset(&spawner, spawner.spawn(usb::usb_ota_task(p.USBD, flash)));
 
     let self_num = board::node_num();
     logbuf::log_u32(b"node ", self_num.get());
