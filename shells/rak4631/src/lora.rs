@@ -7,7 +7,7 @@ use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::spim::Spim;
 use embassy_nrf::{Peri, peripherals};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use mesh_node::{Event, Signal};
+use mesh_node::{Event, Leg, Signal, TxReport};
 use mesh_shell_shared::Radio;
 use mesh_shell_shared::sx1262::{
     self, IRQ_ALL, IRQ_CAD_MASK, IRQ_RX_MASK, IRQ_TX_MASK, OP_CLR_IRQ, OP_GET_IRQ,
@@ -229,6 +229,7 @@ impl Sx1262Radio {
     }
 
     async fn emit_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
+        self.idle_for_tx().await?;
         let bytes = frame.as_bytes();
         let len = u8::try_from(bytes.len()).map_err(|_| RadioError)?;
         self.write_buffer(bytes).await?;
@@ -250,45 +251,6 @@ impl Sx1262Radio {
         } else {
             Ok(())
         }
-    }
-
-    async fn cad_then_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
-        logbuf::log(b"lora tx");
-        if let Ok(header) = frame.header()
-            && let Some(id) = header.id
-        {
-            logbuf::log_u32(b"lora tx id=", id.get());
-        }
-        // Last two rounds skip CAD: MuxRadio treats LoRa Err + UDP Ok as success,
-        // so a single CAD miss would never retry at the router.
-        for round in 0..6u8 {
-            if self.idle_for_tx().await.is_err() {
-                logbuf::log(b"lora tx dio stuck");
-                Timer::after(Duration::from_millis(20)).await;
-                continue;
-            }
-            if round < 4 {
-                match self.run_cad().await {
-                    Ok(true) => {
-                        logbuf::log(b"lora cad busy");
-                        Timer::after(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        logbuf::log(b"lora cad timeout");
-                        continue;
-                    }
-                }
-            }
-            if self.emit_tx(frame).await.is_ok() {
-                logbuf::log(b"lora tx ok");
-                let _ = self.enter_rx().await;
-                return Ok(());
-            }
-        }
-        let _ = self.enter_rx().await;
-        Err(RadioError)
     }
 
     async fn take_rx(&mut self) -> Result<bool, RadioError> {
@@ -330,14 +292,51 @@ impl Sx1262Radio {
 impl Radio for Sx1262Radio {
     type Error = RadioError;
 
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
         if !tx_armed() {
-            return Ok(());
+            return Ok(TxReport::lora_only(Leg::Inhibited));
         }
         if !self.ready {
-            return Ok(());
+            return Ok(TxReport::lora_only(Leg::Inhibited));
         }
-        self.cad_then_tx(frame).await
+        logbuf::log(b"lora tx");
+        if let Ok(header) = frame.header()
+            && let Some(id) = header.id
+        {
+            logbuf::log_u32(b"lora tx id=", id.get());
+        }
+        let leg = if self.emit_tx(frame).await.is_ok() {
+            logbuf::log(b"lora tx ok");
+            Leg::Sent
+        } else {
+            Leg::Failed
+        };
+        let _ = self.enter_rx().await;
+        Ok(TxReport::lora_only(leg))
+    }
+
+    async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+        if !tx_armed() || !self.ready {
+            return Ok(false);
+        }
+        if self.idle_for_tx().await.is_err() {
+            logbuf::log(b"lora tx dio stuck");
+            return Err(RadioError);
+        }
+        match self.run_cad().await {
+            Ok(busy) => {
+                if busy {
+                    logbuf::log(b"lora cad busy");
+                }
+                let _ = self.enter_rx().await;
+                Ok(busy)
+            }
+            Err(_) => {
+                logbuf::log(b"lora cad timeout");
+                let _ = self.enter_rx().await;
+                Err(RadioError)
+            }
+        }
     }
 
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

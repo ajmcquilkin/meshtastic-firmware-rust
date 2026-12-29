@@ -3,10 +3,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod cad;
 mod history;
 mod modem;
 mod queue;
 mod time;
+mod tx;
 
 use core::num::NonZeroU8;
 
@@ -15,11 +17,13 @@ use mesh_wire::{Frame, NodeNum};
 use history::{History, OpaqueSeen};
 use queue::{TxQueue, TxSlot};
 
+pub use cad::{CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, CadAction, CadTx};
 pub use modem::{
     CLIENT_RELAY_OFFSET_SLOTS, CW_MAX, CW_MIN, SNR_MAP_MAX_DB, SNR_MAP_MIN_DB, UTIL_BINS,
     UTIL_WINDOW_MS, cw_from_snr, cw_from_util_percent, map_i32, pow2_cw,
 };
 pub use time::{Instant, Snr};
+pub use tx::{Leg, TxReport};
 
 /// Floor for `Router` history. Below this, `Router::new` fails to compile.
 pub const MIN_HISTORY: usize = 100;
@@ -141,7 +145,6 @@ pub struct Router<const HISTORY: usize = DEFAULT_HISTORY> {
     history: History<HISTORY>,
     opaque: OpaqueSeen,
     queue: TxQueue,
-    transmit_at: Option<Instant>,
     air: [AirSample; UTIL_BINS],
     air_head: usize,
 }
@@ -157,7 +160,6 @@ impl<const HISTORY: usize> Router<HISTORY> {
             history: History::new(),
             opaque: OpaqueSeen::new(),
             queue: TxQueue::new(),
-            transmit_at: None,
             air: [AirSample { at: 0, ms: 0 }; UTIL_BINS],
             air_head: 0,
         }
@@ -179,7 +181,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
         class: TxClass,
         rng: &mut impl Rng,
     ) -> Receipt {
-        self.reroll_front(now, rng);
+        self.record_air(now, frame.len());
         let Ok(header) = frame.header() else {
             return Receipt::Ignored;
         };
@@ -216,9 +218,6 @@ impl<const HISTORY: usize> Router<HISTORY> {
                 self.enqueue_relay(now, frame, snr, class, false, rng);
             } else if !originator_retry {
                 let _ = self.queue.note_dupe(from, pid);
-                if self.queue.is_empty() {
-                    self.transmit_at = None;
-                }
             }
             return Receipt::Duplicate;
         }
@@ -229,7 +228,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
     }
 
     pub fn hear_opaque(&mut self, now: Instant, frame: &Frame, snr: Snr, rng: &mut impl Rng) {
-        self.reroll_front(now, rng);
+        self.record_air(now, frame.len());
         let Ok(header) = frame.header() else {
             return;
         };
@@ -266,7 +265,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
             self.history
                 .record(header.from.get(), id.get(), header.hop_limit.as_u8());
         }
-        let had_front = self.queue.best_waiting().is_some();
+        let delay = self.local_delay(now, rng);
         let slot = TxSlot {
             frame,
             from: header.from.get(),
@@ -280,52 +279,81 @@ impl<const HISTORY: usize> Router<HISTORY> {
             snr: Snr::from_db(0),
             seq: 0,
             on_air: false,
+            tx_after: now.saturating_add_millis(delay),
         };
         self.queue.push(slot).map_err(|()| QueueFull)?;
-        if !had_front {
-            let delay = self.local_delay(now, rng);
-            self.transmit_at = Some(now.saturating_add_millis(delay));
-        }
         Ok(())
     }
 
-    pub fn transmit_due(&mut self, now: Instant) -> Option<&Frame> {
-        let at = self.transmit_at?;
-        self.queue.take_due(now, at)
+    pub fn has_due(&self, now: Instant) -> bool {
+        !self.queue.on_air() && self.queue.best_waiting().is_some_and(|s| now >= s.tx_after)
     }
 
-    pub fn transmit_done(&mut self, now: Instant, rng: &mut impl Rng) {
-        if let Some(done) = self.queue.finish_on_air() {
-            self.channel_was_used(now, done.frame.len(), rng);
+    pub fn transmit_due(&mut self, now: Instant) -> Option<&Frame> {
+        self.queue.take_due(now)
+    }
+
+    pub fn transmit_done(&mut self, now: Instant, _rng: &mut impl Rng) {
+        self.transmit_complete(now, true);
+    }
+
+    pub fn transmit_complete(&mut self, now: Instant, count_air: bool) {
+        if let Some(done) = self.queue.finish_on_air()
+            && count_air
+        {
+            self.record_air(now, done.frame.len());
         }
-        self.schedule_front(now, rng);
+    }
+
+    pub fn transmit_failed(&mut self) {
+        let _ = self.queue.finish_on_air();
+    }
+
+    pub fn clear_on_air(&mut self) {
+        let _ = self.queue.release_on_air();
     }
 
     pub fn channel_busy(&mut self, now: Instant, rng: &mut impl Rng) {
-        let _ = self.queue.cancel_on_air();
-        self.reroll_front(now, rng);
+        let meta = self
+            .queue
+            .release_on_air()
+            .map(|s| (s.is_relay, s.snr))
+            .or_else(|| self.queue.best_waiting().map(|s| (s.is_relay, s.snr)));
+        let Some((is_relay, snr)) = meta else {
+            return;
+        };
+        let delay = if is_relay {
+            self.relay_delay(snr, rng)
+        } else {
+            self.local_delay(now, rng)
+        };
+        if let Some(slot) = self.queue.best_waiting_mut() {
+            slot.tx_after = now.saturating_add_millis(delay);
+        }
     }
 
-    pub fn channel_was_used(&mut self, now: Instant, len: usize, _rng: &mut impl Rng) {
-        let ms = self.modem.airtime_ms(len);
-        if let Some(slot) = self.air.get_mut(self.air_head) {
-            *slot = AirSample {
-                at: now.as_millis(),
-                ms,
-            };
+    pub fn channel_util_percent(&self, now: Instant) -> u8 {
+        self.util_percent(now)
+    }
+
+    pub fn air_used_ms(&self, now: Instant) -> u64 {
+        let now_ms = now.as_millis();
+        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
+        let mut used: u64 = 0;
+        for sample in self.air.iter() {
+            if sample.ms == 0 || sample.at < start {
+                continue;
+            }
+            used = used.saturating_add(u64::from(sample.ms));
         }
-        self.air_head = match self.air_head.checked_add(1) {
-            Some(h) if h < UTIL_BINS => h,
-            _ => 0,
-        };
+        used
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
-        if self.queue.on_air() {
+        if self.queue.on_air() || self.queue.is_empty() {
             return None;
         }
-        self.transmit_at
-            .filter(|_| self.queue.best_waiting().is_some())
+        self.queue.best_waiting().map(|s| s.tx_after)
     }
 
     pub fn queued(&self) -> usize {
@@ -367,7 +395,7 @@ impl<const HISTORY: usize> Router<HISTORY> {
             return;
         }
         let hop = relayed.header().map(|h| h.hop_limit.as_u8()).unwrap_or(0);
-        let had_front = self.queue.best_waiting().is_some();
+        let delay = self.relay_delay(snr, rng);
         let slot = TxSlot {
             frame: relayed,
             from: header.from.get(),
@@ -381,14 +409,9 @@ impl<const HISTORY: usize> Router<HISTORY> {
             snr,
             seq: 0,
             on_air: false,
+            tx_after: now.saturating_add_millis(delay),
         };
-        if self.queue.push(slot).is_err() {
-            return;
-        }
-        if !had_front {
-            let delay = self.relay_delay(snr, rng);
-            self.transmit_at = Some(now.saturating_add_millis(delay));
-        }
+        let _ = self.queue.push(slot);
     }
 
     fn local_delay(&self, now: Instant, rng: &mut impl Rng) -> u64 {
@@ -404,49 +427,32 @@ impl<const HISTORY: usize> Router<HISTORY> {
             * u64::from(self.modem.slot_time_ms())
     }
 
-    fn reroll_front(&mut self, now: Instant, rng: &mut impl Rng) {
-        if self.queue.on_air() {
-            return;
+    fn record_air(&mut self, now: Instant, len: usize) {
+        self.prune_air(now);
+        let ms = self.modem.airtime_ms(len);
+        if let Some(slot) = self.air.get_mut(self.air_head) {
+            *slot = AirSample {
+                at: now.as_millis(),
+                ms,
+            };
         }
-        let Some(front) = self.queue.best_waiting() else {
-            self.transmit_at = None;
-            return;
+        self.air_head = match self.air_head.checked_add(1) {
+            Some(h) if h < UTIL_BINS => h,
+            _ => 0,
         };
-        let delay = if front.is_relay {
-            self.relay_delay(front.snr, rng)
-        } else {
-            self.local_delay(now, rng)
-        };
-        self.transmit_at = Some(now.saturating_add_millis(delay));
     }
 
-    fn schedule_front(&mut self, now: Instant, rng: &mut impl Rng) {
-        if self.queue.on_air() {
-            return;
+    fn prune_air(&mut self, now: Instant) {
+        let start = now.as_millis().saturating_sub(UTIL_WINDOW_MS);
+        for sample in self.air.iter_mut() {
+            if sample.ms != 0 && sample.at < start {
+                *sample = AirSample { at: 0, ms: 0 };
+            }
         }
-        let Some(front) = self.queue.best_waiting() else {
-            self.transmit_at = None;
-            return;
-        };
-        let delay = if front.is_relay {
-            self.relay_delay(front.snr, rng)
-        } else {
-            self.local_delay(now, rng)
-        };
-        self.transmit_at = Some(now.saturating_add_millis(delay));
     }
 
     fn util_percent(&self, now: Instant) -> u8 {
-        let now_ms = now.as_millis();
-        let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
-        let mut used: u64 = 0;
-        for sample in self.air.iter() {
-            if sample.ms == 0 || sample.at < start {
-                continue;
-            }
-            used = used.saturating_add(u64::from(sample.ms));
-        }
-        let pct = used.saturating_mul(100) / UTIL_WINDOW_MS;
+        let pct = self.air_used_ms(now).saturating_mul(100) / UTIL_WINDOW_MS;
         u8::try_from(pct.min(100)).unwrap_or(100)
     }
 }
@@ -799,5 +805,125 @@ mod tests {
             Receipt::Heard
         );
         assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn tx_after_set_once_at_enqueue() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        assert_eq!(
+            r.hear(
+                Instant::ZERO,
+                &f,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        let first = r.next_wake().expect("wake");
+        let later = frame_from(3, 8, 3);
+        assert_eq!(
+            r.hear(
+                Instant::from_millis(5),
+                &later,
+                Snr::from_db(-10),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Heard
+        );
+        assert_eq!(r.next_wake(), Some(first));
+        assert_eq!(r.queued(), 2);
+    }
+
+    #[test]
+    fn tx_after_not_rerolled_on_overhear() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        r.hear(
+            Instant::ZERO,
+            &f,
+            Snr::from_db(-10),
+            TxClass::text(),
+            &mut rng,
+        );
+        let first = r.next_wake().expect("wake");
+        let mut relay = f;
+        let _ = relay.relay_mutate(RelayByte::from_wire(0xAA).expect("r"), None);
+        assert_eq!(
+            r.hear(
+                Instant::from_millis(10),
+                &relay,
+                Snr::from_db(0),
+                TxClass::text(),
+                &mut rng
+            ),
+            Receipt::Duplicate
+        );
+        assert_eq!(r.next_wake(), Some(first));
+        assert_eq!(r.queued(), 1);
+    }
+
+    #[test]
+    fn busy_channel_requeues() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(1, 3, 3);
+        r.originate(Instant::ZERO, f, Priority::DEFAULT, &mut rng)
+            .expect("orig");
+        let due = r.next_wake().expect("wake");
+        assert!(r.transmit_due(due).is_some());
+        assert_eq!(r.queued(), 1);
+        r.channel_busy(due, &mut rng);
+        assert_eq!(r.queued(), 1);
+        assert!(r.next_wake().is_some());
+        assert!(!r.has_due(due));
+    }
+
+    #[test]
+    fn channel_util_counts_rx_and_tx() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        let now = Instant::ZERO;
+        assert_eq!(r.air_used_ms(now), 0);
+        r.hear(now, &f, Snr::from_db(-10), TxClass::text(), &mut rng);
+        let after_rx = r.air_used_ms(now);
+        assert!(after_rx > 0, "RX airtime must count");
+        let due = r.next_wake().expect("wake");
+        let _ = r.transmit_due(due);
+        r.transmit_done(due, &mut rng);
+        assert!(r.air_used_ms(due) >= after_rx);
+    }
+
+    #[test]
+    fn air_samples_older_than_window_are_pruned() {
+        let mut r = router();
+        let mut rng = Seq(1);
+        let f = frame_from(2, 7, 3);
+        r.hear(
+            Instant::ZERO,
+            &f,
+            Snr::from_db(0),
+            TxClass::once(Priority::DEFAULT),
+            &mut rng,
+        );
+        assert!(r.air_used_ms(Instant::ZERO) > 0);
+        let later = Instant::from_millis(UTIL_WINDOW_MS.saturating_add(1));
+        let newer = frame_from(3, 9, 0);
+        r.hear(
+            later,
+            &newer,
+            Snr::from_db(0),
+            TxClass::once(Priority::DEFAULT),
+            &mut rng,
+        );
+        assert_eq!(
+            r.air_used_ms(later),
+            u64::from(r.modem.airtime_ms(newer.len()))
+        );
     }
 }

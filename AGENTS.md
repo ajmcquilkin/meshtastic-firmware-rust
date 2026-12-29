@@ -50,4 +50,6 @@ When Adam corrects a mistake, fix it and add its rule here. Prefer a type, a lin
 | Core stays sans-IO, bounded, golden vectors for wire/crypto/codec | `REVIEW.md` and `.cursor/rules/no-std-core.mdc` |
 | Shared vs shell-specific contract tests | `REVIEW.md`; `shells/shared/src/contract.rs` |
 | Device control/config/commands are transport-agnostic; serial/TCP/BLE/mesh are thin adapters; no HTTP in `shells/rak4631` | `scripts/source_gates.py` `check_transport_agnostic_control` |
+| Stock timing/relay parity is pinned to Meshtastic 2.7.26 in `stock-parity.toml`; develop/2.8 only as named divergences | `scripts/source_gates.py` `check_stock_parity` |
+| Remaining protocol policy in `shells/rak4631` is a shrink-only allowlist | `scripts/source_gates.py` `check_rak_policy_allowlist` |
 | `main` is completely working (CI + live hardware for device PRs). Untested work stays on draft PRs. Ready PRs that touch `shells/rak4631/**`, `scripts/ota`, or `scripts/sign-ota*` need a real `## Live verification` section | `.github/workflows/ci.yml` + `scripts/pr_live_verify.py` (drafts skipped) |

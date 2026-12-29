@@ -6,7 +6,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::task::Poll;
 
-use mesh_node::Event;
+use mesh_node::{Event, Leg, TxReport};
 use mesh_wire::Frame;
 
 use crate::Radio;
@@ -75,12 +75,22 @@ where
 impl<L: Radio, U: Radio> Radio for MuxRadio<L, U> {
     type Error = MuxError<L::Error, U::Error>;
 
-    async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
-        let lora = self.lora.start_transmit(frame).await;
-        let udp = self.udp.start_transmit(frame).await;
-        match (lora, udp) {
-            (Ok(()), _) | (_, Ok(())) => Ok(()),
-            (Err(lora), Err(udp)) => Err(MuxError::Both { lora, udp }),
+    async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
+        let lora = match self.lora.start_transmit(frame).await {
+            Ok(r) => r.lora,
+            Err(_) => Leg::Failed,
+        };
+        let udp = match self.udp.start_transmit(frame).await {
+            Ok(r) => r.udp,
+            Err(_) => Leg::Failed,
+        };
+        Ok(TxReport { lora, udp })
+    }
+
+    async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+        match self.lora.detect_cad().await {
+            Ok(busy) => Ok(busy),
+            Err(e) => Err(MuxError::Lora(e)),
         }
     }
 
@@ -120,8 +130,8 @@ mod tests {
     use super::*;
     use crate::contract::assert_radio_cancel_safety;
     use mesh_node::{
-        Effect, Event, Header, Instant, Modem, Node, NodeNum, NoopCipher, RamNodeStore, Receipt,
-        Rng, Signal, Snr, TxClass,
+        Effect, Event, Header, Instant, Leg, Modem, Node, NodeNum, NoopCipher, RamNodeStore,
+        Receipt, Rng, Signal, Snr, TxClass, TxReport,
     };
     use mesh_wire::{ChannelHash, Destination, Frame, Hops, PacketId};
     use std::collections::VecDeque;
@@ -165,6 +175,7 @@ mod tests {
     struct RxFake {
         cad_busy: bool,
         tx_inhibit: bool,
+        udp: bool,
         sent: Vec<Frame>,
         queue: VecDeque<(Vec<u8>, Signal)>,
         cur: [u8; mesh_wire::MAX_FRAME],
@@ -178,12 +189,27 @@ mod tests {
             Self {
                 cad_busy: false,
                 tx_inhibit: false,
+                udp: false,
                 sent: Vec::new(),
                 queue: VecDeque::new(),
                 cur: [0; mesh_wire::MAX_FRAME],
                 cur_len: 0,
                 cur_sig: Signal::from_snr(Snr::from_db(0)),
                 done: false,
+            }
+        }
+
+        fn udp() -> Self {
+            let mut s = Self::new();
+            s.udp = true;
+            s
+        }
+
+        fn report(&self, leg: Leg) -> TxReport {
+            if self.udp {
+                TxReport::udp_only(leg)
+            } else {
+                TxReport::lora_only(leg)
             }
         }
 
@@ -195,15 +221,19 @@ mod tests {
     impl Radio for RxFake {
         type Error = Fail;
 
-        async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
             if self.tx_inhibit {
-                return Ok(());
+                return Ok(self.report(Leg::Inhibited));
             }
             if self.cad_busy {
-                return Err(Fail);
+                return Ok(self.report(Leg::Busy));
             }
             self.sent.push(*frame);
-            Ok(())
+            Ok(self.report(Leg::Sent))
+        }
+
+        async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+            Ok(self.cad_busy)
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -247,12 +277,12 @@ mod tests {
     #[test]
     fn fanout_sends_on_both_interfaces() {
         let lora = RxFake::new();
-        let udp = RxFake::new();
+        let udp = RxFake::udp();
         let mut mux = MuxRadio::new(lora, udp);
         let frame = sample_frame(2, 1);
-        block_on(async {
-            mux.start_transmit(&frame).await.expect("tx");
-        });
+        let report = block_on(async { mux.start_transmit(&frame).await.expect("tx") });
+        assert_eq!(report.lora, Leg::Sent);
+        assert_eq!(report.udp, Leg::Sent);
         assert_eq!(mux.lora.sent.len(), 1);
         assert_eq!(mux.udp.sent.len(), 1);
         assert_eq!(mux.lora.sent.first(), Some(&frame));
@@ -263,40 +293,47 @@ mod tests {
     fn tx_inhibit_skips_lora_but_udp_sends() {
         let mut lora = RxFake::new();
         lora.tx_inhibit = true;
-        let udp = RxFake::new();
+        let udp = RxFake::udp();
         let mut mux = MuxRadio::new(lora, udp);
         let frame = sample_frame(2, 2);
-        block_on(async {
-            mux.start_transmit(&frame).await.expect("tx");
-        });
+        let report = block_on(async { mux.start_transmit(&frame).await.expect("tx") });
+        assert_eq!(report.lora, Leg::Inhibited);
+        assert_eq!(report.udp, Leg::Sent);
+        assert_eq!(report.merge(), Leg::Sent);
         assert!(mux.lora.sent.is_empty());
         assert_eq!(mux.udp.sent.len(), 1);
     }
 
     #[test]
-    fn cad_busy_on_lora_does_not_block_udp() {
+    fn per_leg_report_keeps_lora_busy_when_udp_sends() {
         let mut lora = RxFake::new();
         lora.cad_busy = true;
-        let udp = RxFake::new();
+        let udp = RxFake::udp();
         let mut mux = MuxRadio::new(lora, udp);
+        assert!(block_on(async { mux.detect_cad().await.expect("cad") }));
         let frame = sample_frame(2, 3);
-        block_on(async {
-            mux.start_transmit(&frame).await.expect("udp still tx");
-        });
+        let report = block_on(async { mux.start_transmit(&frame).await.expect("report") });
+        assert_eq!(report.lora, Leg::Busy);
+        assert_eq!(report.udp, Leg::Sent);
+        assert_eq!(report.merge(), Leg::Busy);
         assert!(mux.lora.sent.is_empty());
         assert_eq!(mux.udp.sent.len(), 1);
     }
 
     #[test]
-    fn cad_busy_on_both_is_channel_busy() {
+    fn inhibited_tx_is_not_sent() {
         let mut lora = RxFake::new();
-        lora.cad_busy = true;
-        let mut udp = RxFake::new();
-        udp.cad_busy = true;
+        lora.tx_inhibit = true;
+        let mut udp = RxFake::udp();
+        udp.tx_inhibit = true;
         let mut mux = MuxRadio::new(lora, udp);
         let frame = sample_frame(2, 4);
-        let err = block_on(async { mux.start_transmit(&frame).await });
-        assert!(matches!(err, Err(MuxError::Both { .. })));
+        let report = block_on(async { mux.start_transmit(&frame).await.expect("report") });
+        assert_eq!(report.lora, Leg::Inhibited);
+        assert_eq!(report.udp, Leg::Inhibited);
+        assert_ne!(report.merge(), Leg::Sent);
+        assert!(mux.lora.sent.is_empty());
+        assert!(mux.udp.sent.is_empty());
     }
 
     #[test]
@@ -308,7 +345,7 @@ mod tests {
         };
         let frame = sample_frame(9, 7);
         lora.push_rx(frame.as_bytes(), sig);
-        let udp = RxFake::new();
+        let udp = RxFake::udp();
         let mut mux = MuxRadio::new(lora, udp);
         let ev = block_on(async { mux.next_event().await.expect("rx") });
         match ev {
@@ -382,7 +419,7 @@ mod tests {
     fn mux_radio_matches_cancel_safety_contract() {
         let mut lora = RxFake::new();
         lora.push_rx(&[0u8; 16], Signal::from_snr(Snr::from_db(0)));
-        let udp = RxFake::new();
+        let udp = RxFake::udp();
         let mut mux = MuxRadio::new(lora, udp);
         block_on(async {
             assert_radio_cancel_safety(&mut mux).await.expect("cancel");

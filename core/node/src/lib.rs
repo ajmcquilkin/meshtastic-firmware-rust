@@ -7,11 +7,14 @@ mod cipher;
 mod store;
 
 use mesh_data::{Data, PortNum};
-use mesh_router::{DEFAULT_HISTORY, Router};
+use mesh_router::{CadAction, CadTx, DEFAULT_HISTORY, Router};
 
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
 pub use mesh_data::{DecodeError, EncodeError, MAX_PAYLOAD as DATA_MAX_PAYLOAD};
-pub use mesh_router::{Instant, Modem, Priority, QueueFull, Receipt, Rng, Snr, TxClass};
+pub use mesh_router::{
+    CAD_BACKOFF_MS, CAD_SCAN_ROUNDS, CAD_TX_ROUNDS, Instant, Leg, Modem, Priority, QueueFull,
+    Receipt, Rng, Snr, TxClass, TxReport,
+};
 pub use mesh_wire::{
     ChannelHash, Destination, Frame, HEADER_LEN, Header, Hops, MAX_FRAME, MAX_PAYLOAD, NodeNum,
     PacketId, RelayByte, WireError,
@@ -55,14 +58,16 @@ pub enum SendError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
     Received { bytes: &'a [u8], signal: Signal },
-    TransmitDone,
-    ChannelBusy,
+    TxReport(TxReport),
+    CadDone { busy: bool },
+    CadFailed,
     Tick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect<'a> {
     Transmit(&'a Frame),
+    Cad,
     Deliver(Delivery<'a>),
 }
 
@@ -75,6 +80,7 @@ pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
     rng: R,
     scratch: PayloadBuf,
     id_counter: u16,
+    cad: CadTx,
 }
 
 impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTORY> {
@@ -94,6 +100,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
             rng,
             scratch: PayloadBuf::new(),
             id_counter: 0,
+            cad: CadTx::new(),
         }
     }
 
@@ -117,13 +124,51 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         match event {
             Event::Received { bytes, signal } => self.on_received(now, bytes, signal),
             Event::Tick => self.flush_tx(now),
-            Event::TransmitDone => {
-                self.router.transmit_done(now, &mut self.rng);
+            Event::TxReport(report) => self.on_tx_report(now, report),
+            Event::CadDone { busy } => {
+                self.cad.on_cad(now, busy);
                 self.flush_tx(now)
             }
-            Event::ChannelBusy => {
+            Event::CadFailed => {
+                self.cad.on_cad_failed(now);
+                self.flush_tx(now)
+            }
+        }
+    }
+
+    pub fn on_tx_report(&mut self, now: Instant, report: TxReport) -> Option<Effect<'_>> {
+        let merged = if self.cad.is_tx_wait() {
+            self.cad.on_tx_leg(now, report.merge())
+        } else {
+            report.merge()
+        };
+        match merged {
+            Leg::Sent => {
+                self.router.transmit_complete(now, report.lora == Leg::Sent);
+                self.cad.reset();
+                self.flush_tx(now)
+            }
+            Leg::Busy => {
                 self.router.channel_busy(now, &mut self.rng);
-                None
+                if self.cad.is_idle() {
+                    None
+                } else {
+                    self.flush_tx(now)
+                }
+            }
+            Leg::Failed => {
+                if self.cad.is_idle() {
+                    self.router.transmit_failed();
+                    self.flush_tx(now)
+                } else {
+                    self.router.clear_on_air();
+                    self.flush_tx(now)
+                }
+            }
+            Leg::Inhibited => {
+                self.router.transmit_failed();
+                self.cad.reset();
+                self.flush_tx(now)
             }
         }
     }
@@ -184,7 +229,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
-        self.router.next_wake()
+        self.cad.next_wake().or_else(|| self.router.next_wake())
     }
 
     fn on_received(&mut self, now: Instant, bytes: &[u8], signal: Signal) -> Option<Effect<'_>> {
@@ -234,8 +279,34 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
     }
 
     fn flush_tx(&mut self, now: Instant) -> Option<Effect<'_>> {
-        let frame = self.router.transmit_due(now)?;
-        Some(Effect::Transmit(frame))
+        self.cad.on_tick(now);
+        if let Some(leg) = self.cad.take_done() {
+            return self.on_tx_report(now, TxReport::lora_only(leg));
+        }
+        match self.cad.action() {
+            Some(CadAction::RunCad) => return Some(Effect::Cad),
+            Some(CadAction::Transmit) => {
+                if !self.router.has_due(now) {
+                    self.cad.reset();
+                    return None;
+                }
+                self.cad.begin_tx();
+                return match self.router.transmit_due(now) {
+                    Some(frame) => Some(Effect::Transmit(frame)),
+                    None => {
+                        self.cad.reset();
+                        None
+                    }
+                };
+            }
+            Some(CadAction::Listen) => return None,
+            None => {}
+        }
+        if self.cad.is_idle() && self.router.has_due(now) {
+            self.cad.start();
+            return self.flush_tx(now);
+        }
+        None
     }
 
     fn next_packet_id(&mut self) -> PacketId {
@@ -299,6 +370,21 @@ mod tests {
         }
     }
 
+    fn tick_clear_cad<'a, C, S, R, const H: usize>(
+        n: &'a mut Node<C, S, R, H>,
+        now: Instant,
+    ) -> Option<Effect<'a>>
+    where
+        C: Cipher,
+        S: NodeStore,
+        R: Rng,
+    {
+        if !matches!(n.step(now, Event::Tick), Some(Effect::Cad) | None) {
+            panic!("expected cad or none");
+        }
+        n.step(now, Event::CadDone { busy: false })
+    }
+
     fn node() -> Node<NoopCipher, Slot, Seq> {
         let num = NodeNum::new(2).expect("node");
         Node::new(
@@ -320,9 +406,14 @@ mod tests {
             signal: Signal::from_snr(Snr::from_db(0)),
         };
         match ev {
-            Event::Received { .. } | Event::TransmitDone | Event::ChannelBusy | Event::Tick => {}
+            Event::Received { .. }
+            | Event::TxReport(_)
+            | Event::CadDone { .. }
+            | Event::CadFailed
+            | Event::Tick => {}
         }
         let _ = Effect::Transmit;
+        let _ = Effect::Cad;
         let _ = SendError::QueueFull;
     }
 
@@ -331,8 +422,14 @@ mod tests {
         let mut n = node();
         let now = Instant::from_millis(0);
         assert!(n.step(now, Event::Tick).is_none());
-        assert!(n.step(now, Event::TransmitDone).is_none());
-        assert!(n.step(now, Event::ChannelBusy).is_none());
+        assert!(
+            n.step(now, Event::TxReport(TxReport::lora_only(Leg::Sent)))
+                .is_none()
+        );
+        assert!(
+            n.step(now, Event::TxReport(TxReport::lora_only(Leg::Busy)))
+                .is_none()
+        );
         assert!(
             n.step(
                 now,
@@ -439,7 +536,7 @@ mod tests {
         };
         let id = n.send(Instant::ZERO, &msg).expect("id");
         let wake = n.next_wake().expect("wake");
-        match n.step(wake, Event::Tick) {
+        match tick_clear_cad(&mut n, wake) {
             Some(Effect::Transmit(frame)) => {
                 let header = frame.header().expect("header");
                 assert_eq!(header.id, Some(id));
@@ -484,7 +581,7 @@ mod tests {
         a.send(Instant::ZERO, &msg).expect("send");
         let wake = a.next_wake().expect("wake");
         let mut bytes = [0u8; MAX_FRAME];
-        let n = match a.step(wake, Event::Tick) {
+        let n = match tick_clear_cad(&mut a, wake) {
             Some(Effect::Transmit(frame)) => {
                 let n = frame.len();
                 bytes
@@ -511,5 +608,60 @@ mod tests {
             }
             other => panic!("expected deliver, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tx_report_busy_requeues_failed_and_inhibited_do_not() {
+        let msg = Outgoing {
+            dest: Destination::BROADCAST,
+            hop_limit: Hops::DEFAULT,
+            want_ack: false,
+            payload: b"tx",
+        };
+        let mut busy = node();
+        busy.send(Instant::ZERO, &msg).expect("send");
+        let wake = busy.next_wake().expect("wake");
+        assert!(matches!(
+            tick_clear_cad(&mut busy, wake),
+            Some(Effect::Transmit(_))
+        ));
+        assert!(
+            busy.step(wake, Event::TxReport(TxReport::lora_only(Leg::Busy)))
+                .is_none()
+        );
+        assert!(busy.next_wake().is_some());
+
+        let mut failed = node();
+        failed.send(Instant::ZERO, &msg).expect("send");
+        let wake = failed.next_wake().expect("wake");
+        assert!(matches!(
+            tick_clear_cad(&mut failed, wake),
+            Some(Effect::Transmit(_))
+        ));
+        assert!(matches!(
+            failed.step(wake, Event::TxReport(TxReport::lora_only(Leg::Failed))),
+            Some(Effect::Cad)
+        ));
+        assert!(failed.next_wake().is_some());
+
+        let mut inhibited = node();
+        inhibited.send(Instant::ZERO, &msg).expect("send");
+        let wake = inhibited.next_wake().expect("wake");
+        assert!(matches!(
+            tick_clear_cad(&mut inhibited, wake),
+            Some(Effect::Transmit(_))
+        ));
+        assert!(
+            inhibited
+                .step(
+                    wake,
+                    Event::TxReport(TxReport {
+                        lora: Leg::Inhibited,
+                        udp: Leg::Inhibited,
+                    })
+                )
+                .is_none()
+        );
+        assert!(inhibited.next_wake().is_none());
     }
 }

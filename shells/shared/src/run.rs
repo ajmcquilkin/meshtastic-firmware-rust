@@ -3,12 +3,28 @@ use core::future::{Future, pending, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 
-use mesh_node::{Cipher, Effect, Event, Node, NodeStore, Rng};
+use mesh_node::{Cipher, Effect, Event, Leg, Node, NodeStore, Rng, TxReport};
 use mesh_wire::Frame;
 
 use crate::{ClientInterface, Clock, Radio};
 
 const TX_BURST: usize = 16;
+
+struct Pending {
+    tx: Option<Frame>,
+    cad: bool,
+}
+
+impl Pending {
+    const NONE: Self = Self {
+        tx: None,
+        cad: false,
+    };
+
+    fn is_some(&self) -> bool {
+        self.cad || self.tx.is_some()
+    }
+}
 
 enum Either3<A, B, C> {
     First(A),
@@ -47,14 +63,21 @@ async fn sleep_wake<Clk: Clock>(clock: &Clk, wake: Option<mesh_node::Instant>) {
     }
 }
 
-fn take_tx(effect: Option<Effect<'_>>, client: &mut impl ClientInterface) -> Option<Frame> {
+fn take_tx(effect: Option<Effect<'_>>, client: &mut impl ClientInterface) -> Pending {
     match effect {
-        Some(Effect::Transmit(frame)) => Some(*frame),
+        Some(Effect::Transmit(frame)) => Pending {
+            tx: Some(*frame),
+            cad: false,
+        },
+        Some(Effect::Cad) => Pending {
+            tx: None,
+            cad: true,
+        },
         Some(Effect::Deliver(delivery)) => {
             client.deliver(delivery);
-            None
+            Pending::NONE
         }
-        None => None,
+        None => Pending::NONE,
     }
 }
 
@@ -65,14 +88,14 @@ async fn drain_pending<Rad: Radio>(
     mut pending_tx: Option<Frame>,
     burst: usize,
     mut on_done: impl FnMut() -> Option<Frame>,
-    mut on_busy: impl FnMut(),
+    mut on_fail: impl FnMut(),
 ) -> Option<Frame> {
     for _ in 0..burst {
         let frame = pending_tx?;
         match radio.start_transmit(&frame).await {
-            Ok(()) => pending_tx = on_done(),
-            Err(_) => {
-                on_busy();
+            Ok(report) if report.merge() == Leg::Sent => pending_tx = on_done(),
+            Ok(_) | Err(_) => {
+                on_fail();
                 return None;
             }
         }
@@ -85,8 +108,8 @@ async fn drain_tx<C, S, R, Rad, Clk, Cli, const HISTORY: usize>(
     radio: &mut Rad,
     clock: &Clk,
     client: &mut Cli,
-    mut pending_tx: Option<Frame>,
-) -> Option<Frame>
+    mut pending: Pending,
+) -> Pending
 where
     C: Cipher,
     S: NodeStore,
@@ -96,18 +119,32 @@ where
     Cli: ClientInterface,
 {
     for _ in 0..TX_BURST {
-        let frame = pending_tx?;
-        match radio.start_transmit(&frame).await {
-            Ok(()) => {
-                pending_tx = take_tx(node.step(clock.now(), Event::TransmitDone), client);
-            }
-            Err(_) => {
-                let _ = node.step(clock.now(), Event::ChannelBusy);
-                return None;
-            }
+        if pending.cad {
+            let event = match radio.detect_cad().await {
+                Ok(busy) => Event::CadDone { busy },
+                Err(_) => Event::CadFailed,
+            };
+            pending = take_tx(node.step(clock.now(), event), client);
+            continue;
         }
+        let Some(frame) = pending.tx else {
+            return Pending::NONE;
+        };
+        pending = take_tx(
+            node.step(
+                clock.now(),
+                Event::TxReport(match radio.start_transmit(&frame).await {
+                    Ok(report) => report,
+                    Err(_) => TxReport {
+                        lora: Leg::Failed,
+                        udp: Leg::Failed,
+                    },
+                }),
+            ),
+            client,
+        );
     }
-    pending_tx
+    pending
 }
 
 /// Select among radio RX, client request, and `next_wake`. No protocol logic.
@@ -125,7 +162,7 @@ where
     Clk: Clock,
     Cli: ClientInterface,
 {
-    let mut leftover = None;
+    let mut leftover = Pending::NONE;
     loop {
         leftover = drain_tx(node, radio, clock, client, leftover).await;
         if leftover.is_some() {
@@ -228,9 +265,9 @@ mod tests {
     impl Radio for TestRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error> {
             self.sent.push(*frame);
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -282,8 +319,8 @@ mod tests {
     impl Radio for RxRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
-            Ok(())
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -329,9 +366,9 @@ mod tests {
     impl Radio for ReadyTimerAndRx {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
             self.tx = self.tx.saturating_add(1);
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {
@@ -409,7 +446,8 @@ mod tests {
         .expect("send");
         let wake = tx.next_wake().expect("wake");
         let mut bytes = [0u8; mesh_wire::MAX_FRAME];
-        let n = match tx.step(wake, Event::Tick) {
+        assert!(matches!(tx.step(wake, Event::Tick), Some(Effect::Cad)));
+        let n = match tx.step(wake, Event::CadDone { busy: false }) {
             Some(Effect::Transmit(frame)) => {
                 let n = frame.len();
                 bytes
@@ -558,7 +596,8 @@ mod tests {
         .expect("send");
         let wake = tx.next_wake().expect("wake");
         let mut bytes = [0u8; mesh_wire::MAX_FRAME];
-        let n = match tx.step(wake, Event::Tick) {
+        assert!(matches!(tx.step(wake, Event::Tick), Some(Effect::Cad)));
+        let n = match tx.step(wake, Event::CadDone { busy: false }) {
             Some(Effect::Transmit(frame)) => {
                 let n = frame.len();
                 bytes
@@ -607,9 +646,9 @@ mod tests {
     impl Radio for CancelRadio {
         type Error = ();
 
-        async fn start_transmit(&mut self, _frame: &Frame) -> Result<(), Self::Error> {
+        async fn start_transmit(&mut self, _frame: &Frame) -> Result<TxReport, Self::Error> {
             self.sent.set(self.sent.get().saturating_add(1));
-            Ok(())
+            Ok(TxReport::lora_only(Leg::Sent))
         }
 
         async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

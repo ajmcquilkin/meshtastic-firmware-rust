@@ -7,7 +7,9 @@ mod node_store;
 mod radio;
 mod rng;
 
-use mesh_node::{ChannelCipher, Delivery, Effect, Event, Node, Outgoing, Rng, Signal};
+use mesh_node::{
+    ChannelCipher, Delivery, Effect, Event, Leg, Node, Outgoing, Rng, Signal, TxReport,
+};
 use mesh_router::Modem;
 
 pub use client::{LoggedDelivery, LoggedTx, decode_text, parse_frame};
@@ -78,6 +80,10 @@ impl Sim {
         self.radio.collisions
     }
 
+    pub fn air_records(&self) -> usize {
+        self.radio.air_len()
+    }
+
     pub fn send_text(
         &mut self,
         i: usize,
@@ -122,10 +128,22 @@ impl Sim {
                 break;
             }
             match ev.kind {
-                Kind::Wake(i) => self.apply(i, ev.at, Event::Tick),
+                Kind::Wake(i) => {
+                    let wake = self.nodes.get(i).and_then(|n| n.next_wake());
+                    match wake {
+                        None => {}
+                        Some(w) if w > ev.at => self.clock.push(w, Kind::Wake(i)),
+                        Some(_) => self.apply(i, ev.at, Event::Tick),
+                    }
+                }
                 Kind::TxDone { sender, bytes } => {
-                    self.apply(sender, ev.at, Event::TransmitDone);
+                    self.apply(
+                        sender,
+                        ev.at,
+                        Event::TxReport(TxReport::lora_only(Leg::Sent)),
+                    );
                     self.spread(sender, ev.at, &bytes);
+                    self.radio.prune(ev.at);
                 }
                 Kind::Rx { node, bytes, snr } => self.apply(
                     node,
@@ -137,6 +155,7 @@ impl Sim {
                 ),
             }
         }
+        self.radio.prune(until);
     }
 
     pub fn tx_count(&self) -> usize {
@@ -216,6 +235,11 @@ impl Sim {
             None,
         }
         let pending = match node.step(now, event) {
+            Some(Effect::Cad) => {
+                let busy = self.radio.cad_busy(i, now);
+                self.apply(i, now, Event::CadDone { busy });
+                return;
+            }
             Some(Effect::Transmit(frame)) => Pending::Tx {
                 bytes: frame.as_bytes().to_vec(),
                 air: modem.airtime_ms(frame.len()),
@@ -236,10 +260,7 @@ impl Sim {
                 header,
                 sender,
             } => {
-                if self.radio.cad_busy(i, now) {
-                    self.apply(i, now, Event::ChannelBusy);
-                    return;
-                }
+                self.radio.prune(now);
                 if let Some(header) = header {
                     self.txs.push(LoggedTx {
                         at: now,
@@ -272,10 +293,9 @@ impl Sim {
         let Some(node) = self.nodes.get(i) else {
             return;
         };
-        if let Some(w) = node.next_wake()
-            && w >= now
-        {
-            self.clock.push(w, Kind::Wake(i));
+        if let Some(w) = node.next_wake() {
+            let at = if w < now { now } else { w };
+            self.clock.push(at, Kind::Wake(i));
         }
     }
 }

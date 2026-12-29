@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Stock Meshtastic parity pin. Baseline is the firmware the SF mesh and our
+# live T-LoRa run. Adopt develop/2.8 only as a named divergence below.
+
+baseline = "2.7.26"
+baseline_tag = "v2.7.26.54e0d8d"
+baseline_commit = "54e0d8d0ab2ff56b3a9ce967e53f79e49af560fb"
+develop_ref = "develop"
+
+[[scenarios]]
+name = "tx_after_set_once_at_enqueue"
+stock_version = "2.7.26"
+stock_file = "src/mesh/RadioLibInterface.cpp"
+stock_line = 414
+kind = "router-timing"
+
+[[scenarios]]
+name = "tx_after_not_rerolled_on_overhear"
+stock_version = "2.7.26"
+stock_file = "src/mesh/RadioLibInterface.cpp"
+stock_line = 428
+kind = "router-timing"
+
+[[scenarios]]
+name = "busy_channel_requeues"
+stock_version = "2.7.26"
+stock_file = "src/mesh/RadioLibInterface.cpp"
+stock_line = 392
+kind = "router-timing"
+
+[[scenarios]]
+name = "client_relay_offset_two_cwmax_slots"
+stock_version = "2.7.26"
+stock_file = "src/mesh/RadioInterface.cpp"
+stock_line = 632
+kind = "relay-rules"
+
+[[scenarios]]
+name = "queue_prefers_non_late_then_priority"
+stock_version = "2.7.26"
+stock_file = "src/mesh/MeshPacketQueue.cpp"
+stock_line = 21
+kind = "relay-rules"
+
+[[scenarios]]
+name = "channel_util_counts_rx_and_tx"
+stock_version = "2.7.26"
+stock_file = "src/airtime.cpp"
+stock_line = 31
+kind = "router-timing"
+
+[[scenarios]]
+name = "cad_busy_returns_to_rx"
+stock_version = "2.7.26"
+stock_file = "src/mesh/RadioLibInterface.cpp"
+stock_line = 392
+kind = "router-timing"
+
+[[divergences]]
+name = "tx_after_deadline_not_extended_on_rx"
+baseline = "2.7.26"
+baseline_file = "src/mesh/RadioLibInterface.cpp"
+baseline_line = 428
+develop_file = "src/mesh/RadioLibInterface.cpp"
+develop_line = 329
+rationale = """
+2.7.26 setTransmitDelay extends p->tx_after by another contention draw on every
+RX/TX IRQ (min/max with getTxDelayMsecWeightedWorst). Under load that starves
+queued packets. develop/2.8 only allows shortening the pending timer when the
+queue front changes, and otherwise reschedules the existing deadline. We set
+tx_after once at enqueue and never reroll it on overheard frames.
+"""
+
+[[divergences]]
+name = "per_slot_tx_after_instead_of_single_timer"
+baseline = "2.7.26"
+baseline_file = "src/mesh/RadioLibInterface.cpp"
+baseline_line = 414
+develop_file = "src/mesh/RadioLibInterface.cpp"
+develop_line = 732
+rationale = """
+Stock keeps one TRANSMIT_DELAY_COMPLETED timer plus an optional late-window
+tx_after. Per-slot deadlines are equivalent for a CLIENT and avoid rerolling
+the front packet when a lower-priority frame is overheard. develop's
+allowShorten=false on enqueue-behind is the same idea.
+"""
