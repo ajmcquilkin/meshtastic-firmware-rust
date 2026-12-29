@@ -155,6 +155,62 @@ stock_file = "src/mesh/ReliableRouter.cpp"
 stock_line = 43
 kind = "relay-rules"
 
+[[scenarios]]
+name = "neighbor_direct_hops_away_zero"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 173
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_get_hops_away"
+stock_version = "2.7.26"
+stock_file = "src/mesh/NodeDB.cpp"
+stock_line = 1675
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_capacity_ten"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.h"
+stock_line = 3
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_age_twice_interval"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 95
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_evict_when_full"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 251
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_snr_last_rx"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.cpp"
+stock_line = 223
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_skip_mqtt"
+stock_version = "2.7.26"
+stock_file = "src/modules/NeighborInfoModule.h"
+stock_line = 68
+kind = "relay-rules"
+
+[[scenarios]]
+name = "neighbor_interval_default_six_hours"
+stock_version = "2.7.26"
+stock_file = "src/mesh/Default.h"
+stock_line = 29
+kind = "relay-rules"
+
 [[divergences]]
 name = "text_cancel_threshold_two"
 baseline = "2.7.26"
@@ -210,4 +266,44 @@ startRetransmission on want_ack, and :43-70 cancel when p->from == getNodeNum().
 FloodingRouter.cpp:139 perhapsCancelDupe only drops a queued relay; it does not
 retransmit after TX. Opt-in relay retry on missing neighbor echo (3 slot listen,
 4-8 slot single retry, hop_limit>0, polite 25% util) is off by default.
+"""
+
+[[divergences]]
+name = "neighbor_evict_oldest_heard_not_fifo"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 251
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 261
+rationale = """
+2.7.26 getOrCreateNeighbor erases neighbors.begin() (insertion FIFO) when full.
+NodeTable reuses oldest last_heard eviction; a re-heard neighbor is kept.
+"""
+
+[[divergences]]
+name = "neighbor_age_uses_default_interval"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 244
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 254
+rationale = """
+2.7.26 promiscuous inserts store raw moduleConfig.neighbor_info.update_interval
+(0 when unset), so cleanUpNeighbors can expire on the next second. We age every
+entry at 2 * default_neighbor_info_broadcast_secs (12 h) and do not store a
+per-neighbor interval until NeighborInfo receive lands.
+"""
+
+[[divergences]]
+name = "neighbor_relay_node_last_hop"
+baseline = "2.7.26"
+baseline_file = "src/modules/NeighborInfoModule.cpp"
+baseline_line = 173
+develop_file = "src/modules/NeighborInfoModule.cpp"
+develop_line = 195
+rationale = """
+2.7.26 promiscuous non-NeighborInfo packets record only mp.from when
+getHopsAway==0. Multi-hop last-hop uses NeighborInfo last_sent_by_id (next PR).
+We attribute a unique existing neighbor matching header.relay_node, matching
+develop lastTransmitter/resolveLastByte(requireDirectNeighbor).
 """
