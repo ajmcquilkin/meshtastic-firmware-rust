@@ -6,6 +6,6 @@ alwaysApply: false
 - Push protocol logic into `#![no_std]` `core/`. Core code takes events and returns effects. A shell does the I/O. `shells/shared` is the async pump and traits, not protocol logic.
 - Read time from the `Clock` trait and randomness from the `Rng` trait. The same events, clock readings, and seed must produce the same effects.
 - Give every queue, table, and buffer a `heapless` type and a named capacity constant. Decide what happens when it is full (drop, evict, or return an error), and test that case.
-- Do not add `extern crate alloc`. It compiles for `thumbv7em-none-eabihf`, so `scripts/verify.sh` does not catch it.
+- Do not add `extern crate alloc`. `scripts/source_gates.py` rejects it in `core/`. Thumb cross-check does not: alloc compiles for `thumbv7em-none-eabihf`.
 - Golden vectors for wire/crypto/codec: `REVIEW.md`.
 - Clippy `#[expect]` / no `#[allow]` / production forbids / core DAG: `AGENTS.md` table.

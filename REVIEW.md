@@ -54,7 +54,7 @@ Draft PRs may omit that section. `scripts/pr_live_verify.py` fails a non-draft P
 
 ## Core purity
 
-Sans-IO, bounded memory, no `extern crate alloc`, events in and effects out: `.cursor/rules/no-std-core.mdc`.
+Sans-IO, bounded memory, events in and effects out: `.cursor/rules/no-std-core.mdc`.
 
 ## Thin core
 
