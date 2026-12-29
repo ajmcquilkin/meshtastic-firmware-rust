@@ -8,7 +8,7 @@ Excluded from the host workspace. Own `Cargo.lock` and `[lints]`.
 
 WisBlock IO SPI to W5100S on **SPIM2** (not SPIM3 — nRF52840 erratum 198 corrupts SPIM3 TX): SCK `P0.03`, MISO `P0.29`, MOSI `P0.30`, CS `P0.26`, RST `P0.21` (WB_IO3), INT `P0.10` (WB_IO6, NFC pad — crate sets `nfc-pins-as-gpio`). `P1.02` (WB_IO2) must be high for 3V3_S.
 
-On-board SX1262 on **SPIM1** (`TWISPI1`; Meshtastic `variants/nrf52840/rak4631/variant.h`): SCK `P1.11`, MOSI `P1.12`, MISO `P1.13`, NSS `P1.10`, RESET `P1.06`, BUSY `P1.14`, DIO1 `P1.15`, antenna power `P1.05`. DIO2 is RF switch (do not drive `P1.07` / TXEN). DIO3 is 1.8 V TCXO. US LongFast: 906.875 MHz, SF11, BW250, CR 4/5, sync `0x2b` → SX126x `0x24B4`, preamble 16. LoRa TX is **inhibited** until `POST /lora/tx` with body `arm` (needs an antenna). UDP mesh TX is unaffected.
+On-board SX1262 on **SPIM1** (`TWISPI1`; Meshtastic `variants/nrf52840/rak4631/variant.h`): SCK `P1.11`, MOSI `P1.12`, MISO `P1.13`, NSS `P1.10`, RESET `P1.06`, BUSY `P1.14`, DIO1 `P1.15`, antenna power `P1.05`. DIO2 is RF switch (do not drive `P1.07` / TXEN). DIO3 is 1.8 V TCXO. US LongFast: 906.875 MHz, SF11, BW250, CR 4/5, sync `0x2b` → SX126x `0x24B4`, preamble 16. LoRa TX is **inhibited** until the control interface arms it (`POST /lora/tx` body `arm`, or PhoneAPI `AdminMessage.set_config` `lora.tx_enabled`; needs an antenna). UDP mesh TX is unaffected.
 
 Adafruit nRF52 + S140 own `0x0..0x26000` and `0xF4000..0x100000`. embassy-boot is the Adafruit application at `0x26000`; ACTIVE `0x2D000` (392K), DFU `0x8F000` (396K).
 
@@ -54,8 +54,8 @@ The new image pets the 30 s bootloader WDT only after `mark_booted` succeeds (DH
 
 DHCP on W5100S. Then:
 
-- TCP `:80` — `GET /`, `GET /logs`, `POST /send`, `POST /lora/tx` (`arm` / `inhibit`), `POST /ota` (MOTA frame, `Content-Length`), `POST /reboot`
-- TCP `:4404` — live log stream
-- USB CDC-ACM — same MOTA frame as `/ota`
+- TCP `:80` — thin HTTP adapter over the same control interface: `GET /`, `GET /logs`, `POST /send`, `POST /lora/tx` (`arm` / `inhibit`), `POST /ota` (MOTA frame, `Content-Length`), `POST /reboot`
+- TCP `:4404` — live log stream, or framed PhoneAPI (`0x94 0xC3` `ToRadio`/`FromRadio`) if the client starts with that magic
+- USB CDC-ACM — MOTA OTA (`scripts/ota-usb`) or framed PhoneAPI; first bytes demux
 - UDP `224.0.0.69:4403` and `239.0.0.69:4403` — protobuf `MeshPacket` (LongFast / `AQ==`)
 - LoRa SX1262 — raw Meshtastic frames; `MuxRadio` fans TX to both, router history dedups RX echo

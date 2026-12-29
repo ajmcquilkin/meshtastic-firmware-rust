@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+mesh-data = { path = "../../core/data" }
 mesh-node = { path = "../../core/node" }
 mesh-router = { path = "../../core/router" }
 mesh-wire = { path = "../../core/wire" }

@@ -37,7 +37,7 @@ impl<'a> MeshPacket<'a> {
             Some(pb::MeshPacket_::PayloadVariant::Encrypted(ref ct)) => {
                 Some(borrow_bytes(bytes, ct.as_slice()))
             }
-            None => None,
+            Some(pb::MeshPacket_::PayloadVariant::Decoded(_)) | None => None,
         };
         Ok(Self {
             from: msg.from,
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn decoded_payload_is_ignored() {
-        let wire = [0x22, 0x03, 0x08, 0x01, 0x12, 0x0D, 0x02, 0x00, 0x00, 0x00];
+        let wire = [0x22, 0x02, 0x08, 0x01, 0x0D, 0x02, 0x00, 0x00, 0x00];
         let msg = MeshPacket::decode(&wire).expect("d");
         assert_eq!(msg.encrypted, None);
         assert_eq!(msg.from, 2);

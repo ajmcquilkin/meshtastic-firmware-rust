@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `meshtastic.Data` and `meshtastic.MeshPacket` codecs via `micropb`.
+//! `meshtastic.Data`, `MeshPacket`, and PhoneAPI codecs via `micropb`.
 //!
 //! Encode matches nanopb 0.4.9.3. `Data.bitfield` is proto3 `optional` and
 //! preserves [`Some(0)`]. `MeshPacket` matches firmware `30ff12ee` UDP multicast.
@@ -7,8 +7,16 @@
 #![forbid(unsafe_code)]
 
 mod packet;
+mod phone;
 
 pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
+pub use phone::{
+    FrameDecoder, FrameError, FromRadio, HEADER_LEN as PHONE_HEADER_LEN, MAX_TO_FROM_RADIO,
+    MOTA_MAGIC, START1, START2, ToRadio, decode_to_radio, encode_frame, encode_from_radio,
+    encode_to_radio_get_lora_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
+    encode_to_radio_set_lora_tx, encode_to_radio_text, encode_to_radio_want_config,
+    looks_like_mota, looks_like_phoneapi,
+};
 
 use mesh_pb::meshtastic_ as pb;
 use micropb::{DecodeError as PbDecodeError, MessageDecode, MessageEncode, PbEncoder};

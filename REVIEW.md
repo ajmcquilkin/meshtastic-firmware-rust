@@ -37,3 +37,21 @@ Generated-code crates (`core/pb` / `mesh-pb`) that expand `#[allow(...)]` must s
 ## Shell contract tests
 
 Invariants relied on by `core/node` or `shells/shared` go in `shells/shared/src/contract.rs`. Transport- or chip-specific invariants stay in that shell's tests.
+
+## Transport-agnostic control
+
+Device control, config, and commands live behind a `#![no_std]` interface (`shells/shared` `control`, with PhoneAPI `ToRadio`/`FromRadio`/`AdminMessage` codecs in `core/data`). HTTP, USB CDC serial, TCP, BLE, and mesh are thin adapters that decode into that interface and apply `Outcome`s. Do not invent per-transport command endpoints (`POST /lora/tx` mutating radio state in `net.rs`). USB CDC keeps MOTA OTA on `ImageSource` and framed Meshtastic PhoneAPI (`0x94 0xC3`) on the same CDC stream.
+
+## `main` is completely working
+
+`main` is known-good: `./scripts/verify.sh` plus live hardware when the change can affect a device. Partial, untested, or follow-up-needed work stays on a branch or a draft PR.
+
+### Merge checklist (device PRs)
+
+A PR that touches `shells/rak4631/**`, `scripts/ota-*`, or `scripts/sign-ota*` is not ready to mark ready or merge until:
+
+- `./scripts/verify.sh` is green
+- Live HTTP and USB serial verification on `192.168.2.5` is done (and T-LoRa when LoRa is touched)
+- Results are recorded in a `## Live verification` section of the PR body (not TBD / pending / placeholder)
+
+Draft PRs may omit that section. `scripts/pr_live_verify.py` fails a non-draft PR that still lacks it. Non-PR `push` runs never run that check.

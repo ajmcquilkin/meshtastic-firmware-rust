@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+pub mod control;
 pub mod mux;
 mod run;
 pub mod sx1262;

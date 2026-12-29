@@ -5,6 +5,7 @@ use core::future::poll_fn;
 use core::pin::pin;
 use core::task::Poll;
 
+use crate::control::{Command, ControlError, Device, Outcome, handle};
 use crate::{ClientInterface, Clock, Radio};
 use mesh_node::{Delivery, PacketId, SendError};
 use mesh_router::Instant;
@@ -12,6 +13,7 @@ use mesh_router::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContractError {
     ClockWentBackwards,
+    ControlMismatch,
 }
 
 pub fn assert_clock_now_monotonic<C: Clock>(
@@ -66,5 +68,23 @@ pub fn assert_client_accepts_delivery<I: ClientInterface>(
     delivery: Delivery<'_>,
 ) -> Result<(), ContractError> {
     client.deliver(delivery);
+    Ok(())
+}
+
+pub fn assert_control_boot_tx_inhibited<D: Device>(dev: &D) -> Result<(), ContractError> {
+    if dev.lora_tx_armed() {
+        return Err(ContractError::ControlMismatch);
+    }
+    Ok(())
+}
+
+pub fn assert_control_handle<D: Device>(
+    dev: &mut D,
+    cmd: Command<'_>,
+    want: Result<Outcome, ControlError>,
+) -> Result<(), ContractError> {
+    if handle(dev, cmd) != want {
+        return Err(ContractError::ControlMismatch);
+    }
     Ok(())
 }
