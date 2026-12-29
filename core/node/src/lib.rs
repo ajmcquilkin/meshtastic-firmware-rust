@@ -6,7 +6,7 @@
 mod cipher;
 mod store;
 
-use mesh_data::{Data, PortNum};
+use mesh_data::{Addressing, Data, HeardIds, HeardSlot, PortNum, RxMeta};
 use mesh_router::{DEFAULT_HISTORY, Router};
 
 pub use cipher::{ChannelCipher, Cipher, KeySlot, NoopCipher, PAYLOAD_CAP, PayloadBuf, SealError};
@@ -37,6 +37,53 @@ pub struct Delivery<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassifiedRx<'a> {
+    pub addressing: Addressing,
+    pub meta: RxMeta,
+    pub header: Header,
+    pub payload: &'a [u8],
+    pub decrypted: bool,
+}
+
+impl<'a> ClassifiedRx<'a> {
+    pub fn stock_delivery(&self) -> Option<Delivery<'a>> {
+        if self.meta.duplicate || !self.decrypted {
+            return None;
+        }
+        if !matches!(self.addressing, Addressing::ToUs | Addressing::Broadcast) {
+            return None;
+        }
+        let data = Data::decode(self.payload).ok()?;
+        let recent = self.header.hop_start.as_u8() > 0 || data.bitfield.is_some();
+        recent.then_some(Delivery {
+            header: self.header,
+            plaintext: self.payload,
+        })
+    }
+
+    pub fn to_slot(&self) -> Option<HeardSlot> {
+        HeardSlot::new(
+            self.addressing,
+            self.meta,
+            self.decrypted,
+            HeardIds {
+                from: self.header.from.get(),
+                to: self.header.to.as_u32(),
+                id: PacketId::to_wire(self.header.id),
+                channel: self.header.channel.as_u8(),
+                hop_limit: self.header.hop_limit.as_u8(),
+                hop_start: self.header.hop_start.as_u8(),
+                want_ack: self.header.want_ack,
+                via_mqtt: self.header.via_mqtt,
+                next_hop: RelayByte::to_wire(self.header.next_hop),
+                relay_node: RelayByte::to_wire(self.header.relay_node),
+            },
+            self.payload,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outgoing<'a> {
     pub dest: Destination,
     pub hop_limit: Hops,
@@ -63,7 +110,7 @@ pub enum Event<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect<'a> {
     Transmit(&'a Frame),
-    Deliver(Delivery<'a>),
+    Received(ClassifiedRx<'a>),
 }
 
 pub struct Node<C, S, R, const HISTORY: usize = DEFAULT_HISTORY> {
@@ -193,6 +240,7 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         if header.from == self.num {
             return None;
         }
+        let relayed_by_us = header.relay_node == Some(self.num.relay_byte());
         let sender = self.store.get(header.from).copied();
         let opened = {
             let sender_ref = sender.as_ref();
@@ -207,28 +255,54 @@ impl<C: Cipher, S: NodeStore, R: Rng, const HISTORY: usize> Node<C, S, R, HISTOR
         };
         match opened {
             None => {
+                let duplicate = header
+                    .id
+                    .is_some_and(|id| self.router.opaque_seen(header.from.get(), id.get()));
+                self.scratch.fill_from_slice(frame.payload()).ok()?;
                 self.router
                     .hear_opaque(now, &frame, signal.snr, &mut self.rng);
-                None
+                Some(Effect::Received(ClassifiedRx {
+                    addressing: Addressing::Opaque,
+                    meta: RxMeta {
+                        duplicate,
+                        relayed_by_us,
+                        rssi_dbm: signal.rssi_dbm,
+                        snr_quarter_db: signal.snr.quarter_db(),
+                    },
+                    header,
+                    payload: self.scratch.as_slice(),
+                    decrypted: false,
+                }))
             }
             Some(_) => {
                 let data = Data::decode(self.scratch.as_slice()).ok()?;
                 let class = tx_class_for(&data);
-                let first = if header.id.is_some() {
+                let duplicate = if header.id.is_some() {
                     self.router
                         .hear(now, &frame, signal.snr, class, &mut self.rng)
-                        == Receipt::Heard
+                        == Receipt::Duplicate
                 } else {
-                    true
+                    false
                 };
-                if first && should_deliver(&header, &data, self.num) {
-                    Some(Effect::Deliver(Delivery {
-                        header,
-                        plaintext: self.scratch.as_slice(),
-                    }))
+                let addressing = if header.to.as_u32() == self.num.get() {
+                    Addressing::ToUs
+                } else if header.to.is_broadcast() {
+                    Addressing::Broadcast
                 } else {
-                    None
-                }
+                    Addressing::Overheard
+                };
+                Some(Effect::Received(ClassifiedRx {
+                    addressing,
+                    meta: RxMeta {
+                        duplicate,
+                        relayed_by_us,
+                        rssi_dbm: signal.rssi_dbm,
+                        snr_quarter_db: signal.snr.quarter_db(),
+                    },
+                    header,
+                    payload: self.scratch.as_slice(),
+                    decrypted: true,
+                }))
             }
         }
     }
@@ -262,12 +336,6 @@ fn tx_class_for(data: &Data<'_>) -> TxClass {
         PortNum::TextMessageApp | PortNum::TextMessageCompressedApp => TxClass::text(),
         _ => TxClass::once(Priority::DEFAULT),
     }
-}
-
-fn should_deliver(header: &Header, data: &Data<'_>, us: NodeNum) -> bool {
-    let for_us = header.to.is_broadcast() || header.to.as_u32() == us.get();
-    let recent = header.hop_start.as_u8() > 0 || data.bitfield.is_some();
-    for_us && recent
 }
 
 #[cfg(test)]
@@ -503,13 +571,159 @@ mod tests {
                 signal: Signal::from_snr(Snr::from_db(0)),
             },
         ) {
-            Some(Effect::Deliver(d)) => {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::Broadcast);
+                assert!(!rx.meta.duplicate);
+                let d = rx.stock_delivery().expect("stock");
                 let data = Data::decode(d.plaintext).expect("data");
                 assert_eq!(data.portnum, PortNum::TEXT_MESSAGE_APP);
                 assert_eq!(data.payload, b"hi");
                 assert_eq!(data.bitfield, Some(0));
             }
-            other => panic!("expected deliver, got {other:?}"),
+            other => panic!("expected received, got {other:?}"),
+        }
+    }
+
+    fn rx_signal() -> Signal {
+        Signal {
+            snr: Snr::from_quarter_db(20),
+            rssi_dbm: -73,
+        }
+    }
+
+    fn text_frame(from: u32, to: Destination, id: u32, relay: Option<RelayByte>) -> Frame {
+        let header = Header {
+            to,
+            from: NodeNum::new(from).expect("from"),
+            id: PacketId::new(id),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(0),
+            next_hop: None,
+            relay_node: relay,
+        };
+        let data = Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"hi",
+            bitfield: Some(0),
+            ..Data::default()
+        };
+        let mut buf = [0u8; 64];
+        let n = data.encode(&mut buf).expect("data");
+        Frame::new(&header, buf.get(..n).expect("pl")).expect("frame")
+    }
+
+    #[test]
+    fn classifies_tous_broadcast_overheard_opaque_and_rxmeta() {
+        let mut n = node();
+        let us = n.num();
+        let now = Instant::ZERO;
+        let sig = rx_signal();
+
+        let bcast = text_frame(9, Destination::BROADCAST, 1, None);
+        match n.step(
+            now,
+            Event::Received {
+                bytes: bcast.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::Broadcast);
+                assert!(!rx.meta.duplicate);
+                assert!(!rx.meta.relayed_by_us);
+                assert_eq!(rx.meta.rssi_dbm, -73);
+                assert_eq!(rx.meta.snr_quarter_db, 20);
+                assert!(rx.stock_delivery().is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        match n.step(
+            Instant::from_millis(1),
+            Event::Received {
+                bytes: bcast.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert!(rx.meta.duplicate);
+                assert!(rx.stock_delivery().is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let tous = text_frame(9, Destination::from(us), 2, Some(us.relay_byte()));
+        match n.step(
+            Instant::from_millis(2),
+            Event::Received {
+                bytes: tous.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::ToUs);
+                assert!(rx.meta.relayed_by_us);
+                assert!(rx.stock_delivery().is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let other = NodeNum::new(8).expect("other");
+        let overheard = text_frame(9, Destination::from(other), 3, None);
+        match n.step(
+            Instant::from_millis(3),
+            Event::Received {
+                bytes: overheard.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::Overheard);
+                assert!(rx.stock_delivery().is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let opaque_hdr = Header {
+            to: Destination::BROADCAST,
+            from: NodeNum::new(9).expect("from"),
+            id: PacketId::new(4),
+            hop_limit: Hops::DEFAULT,
+            hop_start: Hops::DEFAULT,
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        };
+        let opaque = Frame::new(&opaque_hdr, b"\xffnot-data").expect("opaque");
+        match n.step(
+            Instant::from_millis(4),
+            Event::Received {
+                bytes: opaque.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => {
+                assert_eq!(rx.addressing, Addressing::Opaque);
+                assert!(!rx.decrypted);
+                assert_eq!(rx.payload, b"\xffnot-data");
+                assert!(rx.stock_delivery().is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        match n.step(
+            Instant::from_millis(5),
+            Event::Received {
+                bytes: opaque.as_bytes(),
+                signal: sig,
+            },
+        ) {
+            Some(Effect::Received(rx)) => assert!(rx.meta.duplicate),
+            other => panic!("{other:?}"),
         }
     }
 }

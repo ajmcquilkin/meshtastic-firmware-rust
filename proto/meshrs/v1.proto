@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+syntax = "proto3";
+
+package meshrs.v1;
+
+enum FirehoseMode {
+  FIREHOSE_MODE_ADDRESSED = 0;
+  FIREHOSE_MODE_ALL = 1;
+}
+
+enum Addressing {
+  ADDRESSING_TO_US = 0;
+  ADDRESSING_BROADCAST = 1;
+  ADDRESSING_OVERHEARD = 2;
+  ADDRESSING_OPAQUE = 3;
+}
+
+message Hello {
+  uint32 version = 1;
+}
+
+message ConfigExt {
+  FirehoseMode firehose_mode = 1;
+}
+
+message RxMeta {
+  bool duplicate = 1;
+  bool relayed_by_us = 2;
+  sint32 rssi = 3;
+  sint32 snr = 4;
+}
+
+message Heard {
+  bytes packet = 1;
+  Addressing addressing = 2;
+  RxMeta meta = 3;
+}
+
+message ToRadio {
+  oneof payload {
+    Hello hello = 1;
+    ConfigExt set_config = 2;
+    bool get_config = 3;
+  }
+}
+
+message FromRadio {
+  oneof payload {
+    Hello hello = 1;
+    ConfigExt config = 2;
+    Heard heard = 3;
+    uint32 drop_count = 4;
+  }
+}

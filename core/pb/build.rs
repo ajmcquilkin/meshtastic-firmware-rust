@@ -389,9 +389,7 @@ fn main() {
         .configure_many(
             &[
                 ".meshtastic.MeshPacket.rx_time",
-                ".meshtastic.MeshPacket.rx_snr",
                 ".meshtastic.MeshPacket.priority",
-                ".meshtastic.MeshPacket.rx_rssi",
                 ".meshtastic.MeshPacket.delayed",
                 ".meshtastic.MeshPacket.public_key",
                 ".meshtastic.MeshPacket.pki_encrypted",
@@ -431,6 +429,36 @@ fn main() {
     strip_proto_docs(&out);
     strip_eq_parens(&out);
     reorder_mesh_packet_encode(&out);
+    compile_meshrs(&manifest);
+}
+
+fn compile_meshrs(manifest: &Path) {
+    let proto_root = req_io(
+        manifest.join("../../proto/meshrs").canonicalize(),
+        "proto/meshrs",
+    );
+    let proto = proto_root.join("v1.proto");
+    let out = PathBuf::from(req_var("OUT_DIR")).join("meshrs.rs");
+    println!("cargo:rerun-if-changed={}", proto_root.display());
+    println!("cargo:rerun-if-changed={}", proto.display());
+
+    let mut generator = Generator::new();
+    generator
+        .comments_to_docs(false)
+        .calculate_max_size(false)
+        .use_container_heapless()
+        .configure(".meshrs.v1.Heard.packet", Config::new().max_bytes(512))
+        .add_protoc_arg("-I")
+        .add_protoc_arg(proto_root.as_os_str())
+        .add_protoc_arg("-I")
+        .add_protoc_arg("/usr/include");
+
+    req_io(
+        generator.compile_protos(&[proto], &out),
+        "micropb-gen meshrs",
+    );
+    strip_proto_docs(&out);
+    strip_eq_parens(&out);
 }
 
 fn strip_eq_parens(path: &Path) {

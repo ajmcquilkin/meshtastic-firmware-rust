@@ -6,20 +6,30 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod classify;
 mod config;
+mod meshrs;
 mod packet;
 mod phone;
 
+pub use classify::{
+    Addressing, HEARD_PAYLOAD_MAX, HeardIds, HeardSlot, OFFLINE_CAP, OfflineFifo, RxMeta,
+};
 pub use config::{
-    ConfigStore, DeviceConfig, LoRaConfig, ModemPreset, PERSIST_MAX, PersistError, RamConfigStore,
-    RegionCode,
+    ConfigExt, ConfigStore, DeviceConfig, FirehoseMode, LoRaConfig, ModemPreset, PERSIST_MAX,
+    PersistError, RamConfigStore, RegionCode,
+};
+pub use meshrs::{
+    MESHRS_VERSION, MeshrsFromRadio, MeshrsToRadio, decode_meshrs_from_radio_drop_count,
+    decode_meshrs_heard, decode_meshrs_to_radio, encode_meshrs_from_radio, encode_meshrs_heard,
+    encode_meshrs_to_radio, encode_stock_packet,
 };
 pub use packet::{MAX_ENCRYPTED, MAX_MESH_PACKET, MeshPacket};
 pub use phone::{
-    ConfigKind, DecodedFromRadio, FrameDecoder, FrameError, FromRadio,
+    ConfigKind, DecodedFrame, DecodedFromRadio, FrameDecoder, FrameError, FrameKind, FromRadio,
     HEADER_LEN as PHONE_HEADER_LEN, HW_MODEL_RAK4631, MAX_TO_FROM_RADIO, MOTA_MAGIC, START1,
-    START2, StreamKind, StreamScan, ToRadio, WANT_CONFIG_FRAMES, decode_from_radio,
-    decode_to_radio, encode_frame, encode_from_radio, encode_from_radio_id,
+    START2, START2_MESHR, StreamKind, StreamScan, ToRadio, WANT_CONFIG_FRAMES, decode_from_radio,
+    decode_to_radio, encode_frame, encode_frame_kind, encode_from_radio, encode_from_radio_id,
     encode_to_radio_get_config, encode_to_radio_heartbeat, encode_to_radio_reboot,
     encode_to_radio_set_config, encode_to_radio_text, encode_to_radio_want_config, looks_like_mota,
     looks_like_phoneapi,

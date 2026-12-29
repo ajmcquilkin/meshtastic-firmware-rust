@@ -2,7 +2,7 @@
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use mesh_data::{Data, PortNum};
-use mesh_node::{Delivery, Outgoing, PacketId, SendError};
+use mesh_node::{ClassifiedRx, Delivery, Outgoing, PacketId, SendError};
 use mesh_shell_shared::ClientInterface;
 use mesh_wire::{Destination, Hops};
 
@@ -83,5 +83,11 @@ impl ClientInterface for ChannelClient {
             return;
         };
         logbuf::log_rx(from, text);
+    }
+
+    fn hear(&mut self, rx: ClassifiedRx<'_>) {
+        if let Some(slot) = rx.to_slot() {
+            crate::heard::push(slot);
+        }
     }
 }

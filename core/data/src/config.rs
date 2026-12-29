@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 const MAGIC: &[u8; 4] = b"MCFG";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const HEADER_LEN: usize = 12;
-const PAYLOAD_V1: usize = 3;
+const PAYLOAD: usize = 4;
 
 pub const PERSIST_MAX: usize = 16;
 pub const REGION_MAX: u8 = 37;
@@ -51,6 +51,37 @@ impl ModemPreset {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirehoseMode(u8);
+
+impl FirehoseMode {
+    pub const ADDRESSED: Self = Self(0);
+    pub const ALL: Self = Self(1);
+
+    pub const fn from_u8(n: u8) -> Option<Self> {
+        match n {
+            0 => Some(Self::ADDRESSED),
+            1 => Some(Self::ALL),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigExt {
+    pub firehose_mode: FirehoseMode,
+}
+
+impl ConfigExt {
+    pub const FACTORY: Self = Self {
+        firehose_mode: FirehoseMode::ADDRESSED,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoRaConfig {
     pub tx_enabled: bool,
     pub region: RegionCode,
@@ -60,6 +91,7 @@ pub struct LoRaConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub lora: LoRaConfig,
+    pub ext: ConfigExt,
 }
 
 impl DeviceConfig {
@@ -69,27 +101,30 @@ impl DeviceConfig {
             region: RegionCode::US,
             modem_preset: ModemPreset::LONG_FAST,
         },
+        ext: ConfigExt::FACTORY,
     };
 
     pub fn validate(&self) -> Result<(), PersistError> {
         RegionCode::from_u8(self.lora.region.as_u8()).ok_or(PersistError::Invalid)?;
         ModemPreset::from_u8(self.lora.modem_preset.as_u8()).ok_or(PersistError::Invalid)?;
+        FirehoseMode::from_u8(self.ext.firehose_mode.as_u8()).ok_or(PersistError::Invalid)?;
         Ok(())
     }
 
     pub fn encode_persist(&self, out: &mut [u8]) -> Result<usize, PersistError> {
         self.validate()?;
-        let total = HEADER_LEN.saturating_add(PAYLOAD_V1);
+        let total = HEADER_LEN.saturating_add(PAYLOAD);
         let dst = out.get_mut(..total).ok_or(PersistError::BufferFull)?;
         let payload = [
             u8::from(self.lora.tx_enabled),
             self.lora.region.as_u8(),
             self.lora.modem_preset.as_u8(),
+            self.ext.firehose_mode.as_u8(),
         ];
         let crc = crc32(&payload);
         copy_at(dst, 0, MAGIC)?;
         copy_at(dst, 4, &VERSION.to_le_bytes())?;
-        copy_at(dst, 6, &(PAYLOAD_V1 as u16).to_le_bytes())?;
+        copy_at(dst, 6, &(PAYLOAD as u16).to_le_bytes())?;
         copy_at(dst, 8, &crc.to_le_bytes())?;
         copy_at(dst, HEADER_LEN, &payload)?;
         Ok(total)
@@ -105,7 +140,7 @@ impl DeviceConfig {
             return Err(PersistError::Corrupt);
         }
         let plen = u16::from_le_bytes([get(hdr, 6)?, get(hdr, 7)?]) as usize;
-        if plen != PAYLOAD_V1 {
+        if plen != PAYLOAD {
             return Err(PersistError::Corrupt);
         }
         let crc = u32::from_le_bytes([get(hdr, 8)?, get(hdr, 9)?, get(hdr, 10)?, get(hdr, 11)?]);
@@ -120,11 +155,16 @@ impl DeviceConfig {
             .ok_or(PersistError::Invalid)?;
         let preset = ModemPreset::from_u8(*payload.get(2).ok_or(PersistError::Corrupt)?)
             .ok_or(PersistError::Invalid)?;
+        let mode = FirehoseMode::from_u8(*payload.get(3).ok_or(PersistError::Corrupt)?)
+            .ok_or(PersistError::Invalid)?;
         let cfg = Self {
             lora: LoRaConfig {
                 tx_enabled: tx != 0,
                 region,
                 modem_preset: preset,
+            },
+            ext: ConfigExt {
+                firehose_mode: mode,
             },
         };
         cfg.validate()?;
@@ -252,6 +292,9 @@ mod tests {
                 region: RegionCode::from_u8(3).unwrap(),
                 modem_preset: ModemPreset::from_u8(6).unwrap(),
             },
+            ext: ConfigExt {
+                firehose_mode: FirehoseMode::ALL,
+            },
         };
         let mut buf = [0u8; PERSIST_MAX];
         let n = cfg.encode_persist(&mut buf).unwrap();
@@ -284,7 +327,7 @@ mod tests {
         );
         let n = cfg.encode_persist(&mut buf).unwrap();
         if let Some(b) = buf.get_mut(4) {
-            *b = 2;
+            *b = 1;
         }
         assert_eq!(
             DeviceConfig::decode_persist(buf.get(..n).unwrap()),
@@ -318,11 +361,40 @@ mod tests {
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
             },
+            ext: ConfigExt {
+                firehose_mode: FirehoseMode::ALL,
+            },
         };
         store.save(&cfg).unwrap();
         assert_eq!(store.load(), cfg);
         store.write_raw(&[0xFF; 8]).unwrap();
         assert_eq!(store.load(), DeviceConfig::FACTORY);
+    }
+
+    #[test]
+    fn version_mismatch_is_factory_not_migrated() {
+        let mut store = RamConfigStore::new();
+        let mut v1 = [0u8; PERSIST_MAX];
+        v1[0] = b'M';
+        v1[1] = b'C';
+        v1[2] = b'F';
+        v1[3] = b'G';
+        v1[4] = 1;
+        v1[6] = 3;
+        let payload = [1u8, 1, 0];
+        let crc = crc32(&payload);
+        let crc_b = crc.to_le_bytes();
+        v1[8] = crc_b[0];
+        v1[9] = crc_b[1];
+        v1[10] = crc_b[2];
+        v1[11] = crc_b[3];
+        v1[12] = 1;
+        v1[13] = 1;
+        v1[14] = 0;
+        store.write_raw(&v1).unwrap();
+        assert_eq!(store.load(), DeviceConfig::FACTORY);
+        assert!(!store.load().lora.tx_enabled);
+        assert_eq!(store.load().ext.firehose_mode, FirehoseMode::ADDRESSED);
     }
 
     #[test]
@@ -334,6 +406,7 @@ mod tests {
                 region: RegionCode::from_u8(1).unwrap(),
                 modem_preset: ModemPreset::LONG_FAST,
             },
+            ..DeviceConfig::FACTORY
         };
         a.save(&cfg).unwrap();
         let b = a;

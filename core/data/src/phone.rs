@@ -6,6 +6,7 @@ use micropb::MessageDecode;
 
 pub const START1: u8 = 0x94;
 pub const START2: u8 = 0xC3;
+pub const START2_MESHR: u8 = 0xC4;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_TO_FROM_RADIO: usize = 512;
 
@@ -22,6 +23,35 @@ pub enum FrameError {
     Truncated,
     Oversize,
     Magic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    PhoneApi,
+    Meshrs,
+}
+
+impl FrameKind {
+    pub const fn start2(self) -> u8 {
+        match self {
+            Self::PhoneApi => START2,
+            Self::Meshrs => START2_MESHR,
+        }
+    }
+
+    const fn from_start2(b: u8) -> Option<Self> {
+        match b {
+            START2 => Some(Self::PhoneApi),
+            START2_MESHR => Some(Self::Meshrs),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedFrame<'a> {
+    pub kind: FrameKind,
+    pub payload: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +370,7 @@ fn device_config_from_pb(cfg: &pb::Config) -> Result<DeviceConfig, DecodeError> 
                     region,
                     modem_preset,
                 },
+                ext: crate::ConfigExt::FACTORY,
             };
             cfg.validate().map_err(map_persist)?;
             Ok(cfg)
@@ -390,6 +421,14 @@ fn encode_to_radio_decoded(
 }
 
 pub fn encode_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, FrameError> {
+    encode_frame_kind(FrameKind::PhoneApi, payload, out)
+}
+
+pub fn encode_frame_kind(
+    kind: FrameKind,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, FrameError> {
     if payload.len() > MAX_TO_FROM_RADIO {
         return Err(FrameError::Oversize);
     }
@@ -403,7 +442,7 @@ pub fn encode_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, FrameError>
         *b = START1;
     }
     if let Some(b) = dst.get_mut(1) {
-        *b = START2;
+        *b = kind.start2();
     }
     if let Some(b) = dst.get_mut(2) {
         *b = hi;
@@ -430,6 +469,7 @@ enum FrameState {
 
 pub struct FrameDecoder {
     state: FrameState,
+    kind: FrameKind,
     len: usize,
     fill: usize,
     buf: [u8; MAX_TO_FROM_RADIO],
@@ -445,6 +485,7 @@ impl FrameDecoder {
     pub const fn new() -> Self {
         Self {
             state: FrameState::Start1,
+            kind: FrameKind::PhoneApi,
             len: 0,
             fill: 0,
             buf: [0; MAX_TO_FROM_RADIO],
@@ -455,7 +496,7 @@ impl FrameDecoder {
         *self = Self::new();
     }
 
-    pub fn push(&mut self, byte: u8) -> Result<Option<&[u8]>, FrameError> {
+    pub fn push(&mut self, byte: u8) -> Result<Option<DecodedFrame<'_>>, FrameError> {
         match self.state {
             FrameState::Start1 => {
                 if byte == START1 {
@@ -464,7 +505,8 @@ impl FrameDecoder {
                 Ok(None)
             }
             FrameState::Start2 => {
-                if byte == START2 {
+                if let Some(kind) = FrameKind::from_start2(byte) {
+                    self.kind = kind;
                     self.state = FrameState::LenHi;
                     Ok(None)
                 } else if byte == START1 {
@@ -502,7 +544,11 @@ impl FrameDecoder {
                     let n = self.len;
                     self.fill = 0;
                     self.len = 0;
-                    return Ok(self.buf.get(..n));
+                    let payload = self.buf.get(..n).ok_or(FrameError::Truncated)?;
+                    return Ok(Some(DecodedFrame {
+                        kind: self.kind,
+                        payload,
+                    }));
                 }
                 Ok(None)
             }
@@ -514,7 +560,7 @@ pub const MOTA_MAGIC: &[u8; 4] = b"MOTA";
 
 pub fn looks_like_phoneapi(prefix: &[u8]) -> bool {
     match prefix {
-        [START1, START2, ..] => true,
+        [START1, START2, ..] | [START1, START2_MESHR, ..] => true,
         [START1] => false,
         _ => false,
     }
@@ -527,6 +573,7 @@ pub fn looks_like_mota(prefix: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamKind {
     PhoneApi,
+    Meshrs,
     Mota,
 }
 
@@ -561,6 +608,7 @@ impl StreamScan {
         match self.phone {
             0 if byte == START1 => self.phone = 1,
             1 if byte == START2 => return Some(StreamKind::PhoneApi),
+            1 if byte == START2_MESHR => return Some(StreamKind::Meshrs),
             1 if byte == START1 => {}
             _ => self.phone = 0,
         }
@@ -608,6 +656,7 @@ mod tests {
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
             },
+            ..DeviceConfig::FACTORY
         };
         round_trip_to(ToRadio::SetConfig(on));
         round_trip_to(ToRadio::SetConfig(DeviceConfig::FACTORY));
@@ -636,7 +685,29 @@ mod tests {
         for b in framed.get(..flen).unwrap() {
             got = dec.push(*b).unwrap();
         }
-        assert_eq!(got, Some(payload));
+        let frame = got.expect("frame");
+        assert_eq!(frame.kind, FrameKind::PhoneApi);
+        assert_eq!(frame.payload, payload);
+    }
+
+    #[test]
+    fn c4_frame_round_trip_and_c3_unchanged() {
+        let payload = b"\x18\x01";
+        let mut c3 = [0u8; 16];
+        let n3 = encode_frame(payload, &mut c3).unwrap();
+        assert_eq!(c3.get(1).copied(), Some(START2));
+        let mut c4 = [0u8; 16];
+        let n4 = encode_frame_kind(FrameKind::Meshrs, payload, &mut c4).unwrap();
+        assert_eq!(c4.get(1).copied(), Some(START2_MESHR));
+        assert_ne!(c3.get(..n3).unwrap(), c4.get(..n4).unwrap());
+        let mut dec = FrameDecoder::new();
+        let mut got = None;
+        for b in c4.get(..n4).unwrap() {
+            got = dec.push(*b).unwrap();
+        }
+        let frame = got.expect("c4");
+        assert_eq!(frame.kind, FrameKind::Meshrs);
+        assert_eq!(frame.payload, payload);
     }
 
     #[test]
@@ -660,6 +731,7 @@ mod tests {
         assert!(looks_like_mota(b"MOTAxxxx"));
         assert!(!looks_like_mota(b"\x94\xc3\x00\x01"));
         assert!(looks_like_phoneapi(&[START1, START2, 0, 1]));
+        assert!(looks_like_phoneapi(&[START1, START2_MESHR, 0, 1]));
         assert!(!looks_like_phoneapi(b"MOTA"));
     }
 
@@ -672,6 +744,7 @@ mod tests {
                 region: RegionCode::US,
                 modem_preset: ModemPreset::LONG_FAST,
             },
+            ..DeviceConfig::FACTORY
         };
         let n = encode_from_radio(FromRadio::Config(cfg), &mut buf).unwrap();
         let mut msg = pb::FromRadio::default();
@@ -697,6 +770,13 @@ mod tests {
         }
         assert_eq!(scan.push(START1), None);
         assert_eq!(scan.push(START2), Some(StreamKind::PhoneApi));
+    }
+
+    #[test]
+    fn stream_scan_meshrs() {
+        let mut scan = StreamScan::new();
+        assert_eq!(scan.push(START1), None);
+        assert_eq!(scan.push(START2_MESHR), Some(StreamKind::Meshrs));
     }
 
     #[test]
