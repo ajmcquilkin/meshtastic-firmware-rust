@@ -230,6 +230,7 @@ impl Sx1262Radio {
     }
 
     async fn emit_tx(&mut self, frame: &Frame) -> Result<(), RadioError> {
+        self.idle_for_tx().await?;
         let bytes = frame.as_bytes();
         let len = u8::try_from(bytes.len()).map_err(|_| RadioError)?;
         self.write_buffer(bytes).await?;
@@ -251,45 +252,6 @@ impl Sx1262Radio {
         } else {
             Ok(())
         }
-    }
-
-    async fn cad_then_tx(&mut self, frame: &Frame) -> Leg {
-        logbuf::log(b"lora tx");
-        if let Ok(header) = frame.header()
-            && let Some(id) = header.id
-        {
-            logbuf::log_u32(b"lora tx id=", id.get());
-        }
-        let mut saw_tx_fail = false;
-        for round in 0..6u8 {
-            if self.idle_for_tx().await.is_err() {
-                logbuf::log(b"lora tx dio stuck");
-                Timer::after(Duration::from_millis(20)).await;
-                continue;
-            }
-            if round < 4 {
-                match self.run_cad().await {
-                    Ok(true) => {
-                        logbuf::log(b"lora cad busy");
-                        Timer::after(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        logbuf::log(b"lora cad timeout");
-                        continue;
-                    }
-                }
-            }
-            if self.emit_tx(frame).await.is_ok() {
-                logbuf::log(b"lora tx ok");
-                let _ = self.enter_rx().await;
-                return Leg::Sent;
-            }
-            saw_tx_fail = true;
-        }
-        let _ = self.enter_rx().await;
-        if saw_tx_fail { Leg::Failed } else { Leg::Busy }
     }
 
     async fn take_rx(&mut self) -> Result<bool, RadioError> {
@@ -335,7 +297,44 @@ impl Radio for Sx1262Radio {
         if !tx_armed() || !self.ready {
             return Ok(TxReport::lora_only(Leg::Inhibited));
         }
-        Ok(TxReport::lora_only(self.cad_then_tx(frame).await))
+        logbuf::log(b"lora tx");
+        if let Ok(header) = frame.header()
+            && let Some(id) = header.id
+        {
+            logbuf::log_u32(b"lora tx id=", id.get());
+        }
+        let leg = if self.emit_tx(frame).await.is_ok() {
+            logbuf::log(b"lora tx ok");
+            Leg::Sent
+        } else {
+            Leg::Failed
+        };
+        let _ = self.enter_rx().await;
+        Ok(TxReport::lora_only(leg))
+    }
+
+    async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+        if !tx_armed() || !self.ready {
+            return Ok(false);
+        }
+        if self.idle_for_tx().await.is_err() {
+            logbuf::log(b"lora tx dio stuck");
+            return Err(RadioError);
+        }
+        match self.run_cad().await {
+            Ok(busy) => {
+                if busy {
+                    logbuf::log(b"lora cad busy");
+                }
+                let _ = self.enter_rx().await;
+                Ok(busy)
+            }
+            Err(_) => {
+                logbuf::log(b"lora cad timeout");
+                let _ = self.enter_rx().await;
+                Err(RadioError)
+            }
+        }
     }
 
     async fn next_event(&mut self) -> Result<Event<'_>, Self::Error> {

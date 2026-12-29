@@ -32,7 +32,11 @@ fn node(n: u32) -> Node<NoopCipher, RamNodeStore<16>, Seq> {
 }
 
 fn take_tx(n: &mut Node<NoopCipher, RamNodeStore<16>, Seq>, now: Instant) -> Option<Frame> {
-    match n.step(now, Event::Tick) {
+    let effect = match n.step(now, Event::Tick) {
+        Some(Effect::Cad) => n.step(now, Event::CadDone { busy: false }),
+        other => other,
+    };
+    match effect {
         Some(Effect::Transmit(frame)) => {
             let frame = *frame;
             let _ = n.step(now, Event::TxReport(TxReport::lora_only(Leg::Sent)));
@@ -180,7 +184,11 @@ fn host_routing_ack_retries_implicit_and_max_retransmit() {
         let Some(wake) = n.next_wake() else {
             break;
         };
-        match n.step(wake, Event::Tick) {
+        let effect = match n.step(wake, Event::Tick) {
+            Some(Effect::Cad) => n.step(wake, Event::CadDone { busy: false }),
+            other => other,
+        };
+        match effect {
             Some(Effect::Transmit(frame)) => {
                 assert_eq!(frame.header().unwrap().id, Some(id));
                 txs = txs.saturating_add(1);
@@ -195,7 +203,7 @@ fn host_routing_ack_retries_implicit_and_max_retransmit() {
                 nak = true;
                 break;
             }
-            None => {}
+            Some(Effect::Cad) | None => {}
         }
     }
     assert_eq!(txs, ACK_RETRIES.saturating_add(1));

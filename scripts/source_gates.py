@@ -677,12 +677,7 @@ def check_stock_parity() -> int:
     return errors
 
 
-RAK_POLICY_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "shells/rak4631/src/lora.rs:cad_then_tx",
-        "shells/rak4631/src/lora.rs:cad_retry_loop",
-    }
-)
+RAK_POLICY_ALLOWLIST: frozenset[str] = frozenset()
 RAK_POLICY_PATTERNS = (
     (re.compile(r"\bcad_then_tx\b"), "cad_then_tx"),
     (re.compile(r"\bfor round in 0\.\."), "cad_retry_loop"),

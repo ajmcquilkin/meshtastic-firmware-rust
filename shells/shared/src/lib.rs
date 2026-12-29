@@ -30,6 +30,15 @@ pub trait Radio {
     )]
     async fn start_transmit(&mut self, frame: &Frame) -> Result<TxReport, Self::Error>;
 
+    /// `true` if the channel is occupied. UDP/host default: clear.
+    #[expect(
+        async_fn_in_trait,
+        reason = "Embassy's executor is not Send. Host and Embassy share one async fn signature."
+    )]
+    async fn detect_cad(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     /// Cancel-safe: dropping the future must not lose a later datagram.
     #[expect(
         async_fn_in_trait,
