@@ -121,6 +121,7 @@ pub struct Sim {
     rf_last: Vec<Vec<Option<Instant>>>,
     ever_link: Vec<Vec<bool>>,
     last_expired: Vec<Option<Instant>>,
+    nodeinfo_interval_ms: Vec<u64>,
 }
 
 impl Sim {
@@ -141,6 +142,7 @@ impl Sim {
             rf_last: Vec::new(),
             ever_link: Vec::new(),
             last_expired: Vec::new(),
+            nodeinfo_interval_ms: Vec::new(),
         }
     }
 
@@ -336,6 +338,14 @@ impl Sim {
     }
 
     pub fn set_nodeinfo_interval_ms(&mut self, i: usize, interval_ms: u64) {
+        let resolved = if interval_ms == 0 {
+            NODEINFO_INTERVAL_MS
+        } else {
+            interval_ms
+        };
+        if let Some(slot) = self.nodeinfo_interval_ms.get_mut(i) {
+            *slot = resolved;
+        }
         if let Some(node) = self.nodes.get_mut(i) {
             node.set_nodeinfo_interval_ms(interval_ms);
         }
@@ -839,6 +849,7 @@ impl Sim {
         }
         self.ever_link.push(vec![false; n]);
         self.last_expired.push(None);
+        self.nodeinfo_interval_ms.push(NODEINFO_INTERVAL_MS);
     }
 
     fn connect_directed(

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{
     ChannelHash, Churn, Destination, Header, Hops, Instant, LoadSchedule, LoggedTx, MAX_NEIGHBORS,
-    NodeModules, NodeNum, PacketId, RelayByte, Scenario, ScenarioLink, ScenarioNode, Sim, Snr,
-    TickInvariant, TrafficEvent, Violation, ViolationDetail, max_age_ms, protocol_kinds,
-    run_with_invariants,
+    NODEINFO_INTERVAL_MS, NodeModules, NodeNum, PacketId, PortNum, RelayByte, Scenario,
+    ScenarioLink, ScenarioNode, Sim, Snr, TickInvariant, TrafficEvent, Violation, ViolationDetail,
+    max_age_ms, protocol_kinds, run_with_invariants,
 };
 
 fn armed() -> NodeModules {
@@ -921,6 +921,112 @@ fn next_hop_wire_table() {
                 name: case.name,
                 kinds: protocol_kinds(&check),
                 relays,
+                violations: check,
+            }
+        })
+        .collect();
+    let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
+}
+
+fn inject_ni_tx(at_ms: u64, sender: u32, origin: u32, id: u32, dest: Destination) -> LoggedTx {
+    let mut tx = inject_tx(sender, origin, id, 3, 3);
+    tx.at = Instant::from_millis(at_ms);
+    tx.header.to = dest;
+    tx.portnum = Some(PortNum::NODEINFO_APP);
+    tx
+}
+
+#[test]
+fn nodeinfo_interval_wire_table() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snap {
+        name: &'static str,
+        kinds: Vec<TickInvariant>,
+        origin_broadcasts: usize,
+        violations: Vec<Violation>,
+    }
+    struct Case {
+        name: &'static str,
+        scenario: Scenario,
+        inject: bool,
+        want: Snap,
+    }
+    let cases = [
+        Case {
+            name: "legal_periodic",
+            scenario: line(2, ni_only(), 20_000),
+            inject: false,
+            want: Snap {
+                name: "legal_periodic",
+                kinds: Vec::new(),
+                origin_broadcasts: 8,
+                violations: Vec::new(),
+            },
+        },
+        Case {
+            name: "too_soon_inject",
+            scenario: flood_line(),
+            inject: true,
+            want: Snap {
+                name: "too_soon_inject",
+                kinds: vec![TickInvariant::NodeInfoInterval],
+                origin_broadcasts: 2,
+                violations: vec![Violation {
+                    at_ms: 1,
+                    node: 1,
+                    invariant: TickInvariant::NodeInfoInterval,
+                    detail: ViolationDetail::NodeInfoInterval {
+                        packet_id: 9,
+                        prev_ms: 0,
+                        gap_ms: 1,
+                        interval_ms: NODEINFO_INTERVAL_MS,
+                    },
+                }],
+            },
+        },
+    ];
+    let got: Vec<Snap> = cases
+        .iter()
+        .map(|case| {
+            let (mut sim, violations) = run_with_invariants(&case.scenario, 1).expect(case.name);
+            if case.inject {
+                sim.txs
+                    .push(inject_ni_tx(0, 1, 1, 8, Destination::BROADCAST));
+                sim.txs
+                    .push(inject_ni_tx(1, 1, 1, 9, Destination::BROADCAST));
+            }
+            let now = if case.inject {
+                Instant::from_millis(1)
+            } else {
+                Instant::from_millis(case.scenario.load.duration_ms)
+            };
+            let check: Vec<Violation> = if case.inject {
+                sim.check_invariants(now)
+                    .into_iter()
+                    .filter(|v| v.invariant == TickInvariant::NodeInfoInterval)
+                    .collect()
+            } else {
+                violations
+                    .iter()
+                    .filter(|v| v.invariant == TickInvariant::NodeInfoInterval)
+                    .cloned()
+                    .collect()
+            };
+            let origin_broadcasts = sim
+                .txs
+                .iter()
+                .filter(|t| {
+                    t.at <= now
+                        && t.portnum == Some(PortNum::NODEINFO_APP)
+                        && t.sender == t.header.from
+                        && t.header.to.is_broadcast()
+                })
+                .count();
+            Snap {
+                name: case.name,
+                kinds: protocol_kinds(&check),
+                origin_broadcasts,
                 violations: check,
             }
         })

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use mesh_data::PortNum;
 use mesh_node::{
-    AIRTIME_LIMIT_PERCENT, Instant, MAX_NEIGHBORS, NeighborEntry, Neighbors, max_age_ms,
+    AIRTIME_LIMIT_PERCENT, Instant, MAX_NEIGHBORS, NODEINFO_INTERVAL_MS, NeighborEntry, Neighbors,
+    max_age_ms,
 };
 use mesh_router::UTIL_WINDOW_MS;
 use mesh_wire::{NodeNum, PacketId, RelayByte};
@@ -22,6 +24,7 @@ pub enum TickInvariant {
     HopLimit,
     RelayNode,
     NextHop,
+    NodeInfoInterval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +75,12 @@ pub enum ViolationDetail {
         got: u8,
         want: u8,
     },
+    NodeInfoInterval {
+        packet_id: u32,
+        prev_ms: u64,
+        gap_ms: u64,
+        interval_ms: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +108,8 @@ fn detail_peer(detail: ViolationDetail) -> u32 {
         | ViolationDetail::EventCap { .. } => 0,
         ViolationDetail::HopLimit { packet_id, .. }
         | ViolationDetail::RelayNode { packet_id, .. }
-        | ViolationDetail::NextHop { packet_id, .. } => packet_id,
+        | ViolationDetail::NextHop { packet_id, .. }
+        | ViolationDetail::NodeInfoInterval { packet_id, .. } => packet_id,
     }
 }
 
@@ -312,6 +322,64 @@ fn relay_node_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
     out
 }
 
+fn interval_ms_for(num: NodeNum, nums: &[NodeNum], intervals: &[u64]) -> u64 {
+    let Some(i) = nums.iter().position(|n| *n == num) else {
+        return NODEINFO_INTERVAL_MS;
+    };
+    match intervals.get(i).copied() {
+        Some(0) | None => NODEINFO_INTERVAL_MS,
+        Some(ms) => ms,
+    }
+}
+
+fn nodeinfo_interval_violations(
+    txs: &[LoggedTx],
+    now: Instant,
+    nums: &[NodeNum],
+    intervals: &[u64],
+) -> Vec<Violation> {
+    let mut last: Vec<(NodeNum, u64, u32)> = Vec::new();
+    let mut out = Vec::new();
+    for tx in txs {
+        if tx.at > now {
+            continue;
+        }
+        if tx.portnum != Some(PortNum::NODEINFO_APP) {
+            continue;
+        }
+        if tx.sender != tx.header.from {
+            continue;
+        }
+        if !tx.header.to.is_broadcast() {
+            continue;
+        }
+        let at_ms = tx.at.as_millis();
+        let interval_ms = interval_ms_for(tx.sender, nums, intervals);
+        let Some((_, prev_ms, count)) = last.iter_mut().find(|(n, _, _)| *n == tx.sender) else {
+            last.push((tx.sender, at_ms, 1));
+            continue;
+        };
+        *count = count.saturating_add(1);
+        let max_ok = 1u32.saturating_add(u32::try_from(at_ms / interval_ms).unwrap_or(u32::MAX));
+        let gap_ms = at_ms.saturating_sub(*prev_ms);
+        if *count > max_ok {
+            out.push(Violation {
+                at_ms,
+                node: tx.sender.get(),
+                invariant: TickInvariant::NodeInfoInterval,
+                detail: ViolationDetail::NodeInfoInterval {
+                    packet_id: PacketId::to_wire(tx.header.id),
+                    prev_ms: *prev_ms,
+                    gap_ms,
+                    interval_ms,
+                },
+            });
+        }
+        *prev_ms = at_ms;
+    }
+    out
+}
+
 fn next_hop_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
     let mut out = Vec::new();
     for tx in txs {
@@ -352,6 +420,12 @@ impl Sim {
         let mut out = hop_limit_violations(&self.txs, now);
         out.extend(relay_node_violations(&self.txs, now));
         out.extend(next_hop_violations(&self.txs, now));
+        out.extend(nodeinfo_interval_violations(
+            &self.txs,
+            now,
+            &nums,
+            &self.nodeinfo_interval_ms,
+        ));
         if self.truncated {
             out.push(Violation {
                 at_ms: now.as_millis(),
@@ -432,6 +506,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_data::PortNum;
     use mesh_node::{NEIGHBOR_MAX_AGE_MS, NeighborHear, Snr};
     use mesh_wire::{ChannelHash, Destination, Header, Hops, PacketId, RelayByte};
 
@@ -1012,6 +1087,240 @@ mod tests {
                 (
                     case.name,
                     next_hop_violations(&case.txs, Instant::from_millis(case.now_ms)),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| (case.name, case.want.clone()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    fn logged_ni_tx(
+        at_ms: u64,
+        sender: u32,
+        origin: u32,
+        id: u32,
+        dest: Destination,
+        portnum: Option<PortNum>,
+    ) -> LoggedTx {
+        let mut tx = logged_tx(at_ms, sender, origin, id, 3, 3);
+        tx.header.to = dest;
+        tx.portnum = portnum;
+        tx
+    }
+
+    fn ni_violation(
+        at_ms: u64,
+        node: u32,
+        packet_id: u32,
+        prev_ms: u64,
+        gap_ms: u64,
+        interval_ms: u64,
+    ) -> Violation {
+        Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::NodeInfoInterval,
+            detail: ViolationDetail::NodeInfoInterval {
+                packet_id,
+                prev_ms,
+                gap_ms,
+                interval_ms,
+            },
+        }
+    }
+
+    #[test]
+    fn nodeinfo_interval_table() {
+        struct Case {
+            name: &'static str,
+            now_ms: u64,
+            nums: Vec<u32>,
+            intervals: Vec<u64>,
+            txs: Vec<LoggedTx>,
+            want: Vec<Violation>,
+        }
+        let ni = Some(PortNum::NODEINFO_APP);
+        let bcast = Destination::BROADCAST;
+        let uni = Destination::from(n(2));
+        let interval = 15_000;
+        let cases = [
+            Case {
+                name: "boot_only",
+                now_ms: 1,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![logged_ni_tx(0, 1, 1, 7, bcast, ni)],
+                want: Vec::new(),
+            },
+            Case {
+                name: "periodic_at_interval",
+                now_ms: interval,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(interval, 1, 1, 8, bcast, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "periodic_after_interval",
+                now_ms: interval.saturating_add(1),
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(interval.saturating_add(1), 1, 1, 8, bcast, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "too_soon",
+                now_ms: interval,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(interval.saturating_sub(1), 1, 1, 8, bcast, ni),
+                ],
+                want: vec![ni_violation(
+                    interval.saturating_sub(1),
+                    1,
+                    8,
+                    0,
+                    interval.saturating_sub(1),
+                    interval,
+                )],
+            },
+            Case {
+                name: "unknown_unicast_skipped",
+                now_ms: 200,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(100, 1, 1, 8, uni, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "unicast_does_not_reset_gap",
+                now_ms: interval,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(100, 1, 1, 8, uni, ni),
+                    logged_ni_tx(interval, 1, 1, 9, bcast, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "relay_not_counted",
+                now_ms: 20,
+                nums: vec![1, 2],
+                intervals: vec![interval, interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(10, 2, 1, 7, bcast, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "other_port_skipped",
+                now_ms: 20,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(10, 1, 1, 8, bcast, Some(PortNum::POSITION_APP)),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "future_tx_ignored",
+                now_ms: 5,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(10, 1, 1, 8, bcast, ni),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "missing_portnum_skipped",
+                now_ms: 20,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(10, 1, 1, 8, bcast, None),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "default_interval",
+                now_ms: NODEINFO_INTERVAL_MS,
+                nums: vec![1],
+                intervals: vec![],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(NODEINFO_INTERVAL_MS.saturating_sub(1), 1, 1, 8, bcast, ni),
+                ],
+                want: vec![ni_violation(
+                    NODEINFO_INTERVAL_MS.saturating_sub(1),
+                    1,
+                    8,
+                    0,
+                    NODEINFO_INTERVAL_MS.saturating_sub(1),
+                    NODEINFO_INTERVAL_MS,
+                )],
+            },
+            Case {
+                name: "per_node_intervals",
+                now_ms: 20_000,
+                nums: vec![1, 2],
+                intervals: vec![15_000, 5_000],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(0, 2, 2, 8, bcast, ni),
+                    logged_ni_tx(5_000, 2, 2, 9, bcast, ni),
+                    logged_ni_tx(14_999, 1, 1, 10, bcast, ni),
+                ],
+                want: vec![ni_violation(14_999, 1, 10, 0, 14_999, 15_000)],
+            },
+            Case {
+                name: "every_tick",
+                now_ms: 3,
+                nums: vec![1],
+                intervals: vec![interval],
+                txs: vec![
+                    logged_ni_tx(0, 1, 1, 7, bcast, ni),
+                    logged_ni_tx(1, 1, 1, 8, bcast, ni),
+                    logged_ni_tx(2, 1, 1, 9, bcast, ni),
+                ],
+                want: vec![
+                    ni_violation(1, 1, 8, 0, 1, interval),
+                    ni_violation(2, 1, 9, 1, 1, interval),
+                ],
+            },
+        ];
+        let got: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| {
+                let nums: Vec<NodeNum> = case.nums.iter().copied().map(n).collect();
+                (
+                    case.name,
+                    nodeinfo_interval_violations(
+                        &case.txs,
+                        Instant::from_millis(case.now_ms),
+                        &nums,
+                        &case.intervals,
+                    ),
                 )
             })
             .collect();
