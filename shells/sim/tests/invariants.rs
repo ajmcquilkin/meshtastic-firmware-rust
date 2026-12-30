@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::decode_routing;
 use mesh_sim::{
-    ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, Outgoing,
-    PacketId, PortNum, RoutingError, ScaleSpec, geometric_topology, hop_distances,
+    ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, NodeNum, Outgoing,
+    PacketId, PortNum, RoutingError, ScaleSpec, Sim, Snr, geometric_topology, hop_distances,
     receive_hop_budget,
 };
 
@@ -17,6 +17,7 @@ struct FloodCheck {
     hop_ball: usize,
     hop_accounted: usize,
     lossless_loss_misses: usize,
+    lossless_silent_misses: usize,
     partition: usize,
     component: usize,
     drained: bool,
@@ -29,7 +30,20 @@ struct HopSplit {
     miss_range: usize,
     miss_coll: usize,
     miss_loss: usize,
+    miss_silent: usize,
     beyond: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChainFlood {
+    hop_limit: u8,
+    hop_ball: usize,
+    hop_delivered: usize,
+    miss_silent: usize,
+    miss_coll: usize,
+    miss_loss: usize,
+    hop_accounted: usize,
+    flood_tx: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +152,11 @@ fn flood_pair(spec: ScaleSpec) -> (FloodCheck, FloodCheck) {
         } else {
             0
         },
+        lossless_silent_misses: if spec.geom.loss_percent == 0 {
+            m.miss_silent
+        } else {
+            0
+        },
         partition: m
             .hop_ball
             .saturating_add(m.miss_out_of_range)
@@ -155,6 +174,7 @@ fn flood_pair(spec: ScaleSpec) -> (FloodCheck, FloodCheck) {
         hop_ball: want_ball,
         hop_accounted: want_ball,
         lossless_loss_misses: 0,
+        lossless_silent_misses: 0,
         partition: m.component,
         component: m.component,
         drained: true,
@@ -170,7 +190,54 @@ fn hop_split(spec: ScaleSpec) -> HopSplit {
         miss_range: m.miss_out_of_range,
         miss_coll: m.miss_collision,
         miss_loss: m.miss_loss,
+        miss_silent: m.miss_silent,
         beyond: m.beyond_hop_delivered,
+    }
+}
+
+fn n(v: u32) -> NodeNum {
+    NodeNum::new(v).unwrap_or(NodeNum::ONE)
+}
+
+fn chain3_flood(hop: u8) -> ChainFlood {
+    let hop_limit = Hops::new(hop).unwrap_or(Hops::DEFAULT);
+    let mut sim = Sim::new(0xC0FF_EE01);
+    let ia = sim.add_node(n(0x11), 11, &[1]).unwrap_or(0);
+    let ib = sim.add_node(n(0x22), 22, &[1]).unwrap_or(0);
+    let ic = sim.add_node(n(0x33), 33, &[1]).unwrap_or(0);
+    sim.link(ia, ib, Snr::from_db(-8), 0, 0);
+    sim.link(ib, ic, Snr::from_db(-8), 0, 0);
+    let flood_id = sim
+        .send_text(
+            ia,
+            Instant::ZERO,
+            Destination::BROADCAST,
+            hop_limit,
+            b"flood",
+        )
+        .unwrap_or(PacketId::ONE);
+    sim.run_until(Instant::from_millis(20_000));
+    let geom = GeomSpec {
+        n: 3,
+        seed: 1,
+        field: 100,
+        radius: 1,
+        loss_percent: 0,
+        delay_ms: 0,
+    };
+    let m = Metrics::collect(&sim, geom, ia, hop_limit, flood_id);
+    ChainFlood {
+        hop_limit: hop,
+        hop_ball: m.hop_ball,
+        hop_delivered: m.hop_ball_delivered,
+        miss_silent: m.miss_silent,
+        miss_coll: m.miss_collision,
+        miss_loss: m.miss_loss,
+        hop_accounted: m
+            .hop_ball_delivered
+            .saturating_add(m.miss_collision)
+            .saturating_add(m.miss_loss),
+        flood_tx: m.flood_tx_total,
     }
 }
 
@@ -263,6 +330,7 @@ fn mesh8_hop_split_table() {
         miss_range: 0,
         miss_coll: 0,
         miss_loss: 0,
+        miss_silent: 0,
         beyond: 0,
     };
     for &(name, n, seed, loss, delay) in FAST {
@@ -295,6 +363,7 @@ fn always_connected_pair_hop_split() {
             miss_range: 0,
             miss_coll: 0,
             miss_loss: 0,
+            miss_silent: 0,
             beyond: 0,
         }
     );
@@ -305,6 +374,49 @@ fn flood_invariants_fast_table() {
     for &(name, n, seed, loss, delay) in FAST {
         let (actual, expected) = flood_pair(spec_for(n, seed, loss, delay));
         assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn chain3_hop_limit_table() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Case {
+        name: &'static str,
+        hop: u8,
+        want: ChainFlood,
+    }
+    let cases = [
+        Case {
+            name: "hop_limit_1",
+            hop: 1,
+            want: ChainFlood {
+                hop_limit: 1,
+                hop_ball: 2,
+                hop_delivered: 2,
+                miss_silent: 0,
+                miss_coll: 0,
+                miss_loss: 0,
+                hop_accounted: 2,
+                flood_tx: 2,
+            },
+        },
+        Case {
+            name: "hop_limit_3",
+            hop: 3,
+            want: ChainFlood {
+                hop_limit: 3,
+                hop_ball: 2,
+                hop_delivered: 2,
+                miss_silent: 0,
+                miss_coll: 0,
+                miss_loss: 0,
+                hop_accounted: 2,
+                flood_tx: 3,
+            },
+        },
+    ];
+    for case in cases {
+        assert_eq!(chain3_flood(case.hop), case.want, "{}", case.name);
     }
 }
 
