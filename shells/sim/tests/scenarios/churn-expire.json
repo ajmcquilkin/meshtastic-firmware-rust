@@ -1,0 +1,68 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "position": {
+        "x": 10,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5
+      }
+    },
+    {
+      "id": 2,
+      "position": {
+        "x": 20,
+        "y": 0
+      },
+      "modules": {
+        "hop_limit": 3,
+        "tx_enabled": true,
+        "neighbor_info_interval_secs": 5
+      }
+    }
+  ],
+  "links": [
+    {
+      "src": 0,
+      "dst": 1,
+      "snr_db": 8
+    },
+    {
+      "src": 1,
+      "dst": 0,
+      "snr_db": 8
+    }
+  ],
+  "churn": [
+    {
+      "at_ms": 50000,
+      "op": {
+        "kind": "link_down",
+        "src": 0,
+        "dst": 1
+      }
+    },
+    {
+      "at_ms": 50000,
+      "op": {
+        "kind": "link_down",
+        "src": 1,
+        "dst": 0
+      }
+    },
+    {
+      "at_ms": 50000,
+      "op": {
+        "kind": "offline",
+        "node": 1
+      }
+    }
+  ],
+  "load": {
+    "duration_ms": 65000
+  }
+}

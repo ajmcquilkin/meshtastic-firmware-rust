@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use mesh_sim::{
     BREAK_SEEDS_FULL, COMPARE_SEEDS, ChurnEvent, ChurnOp, GeomSpec, LoadSchedule, MAX_NEIGHBORS,
     NodeModules, Scenario, ScenarioLink, ScenarioNode, SendError, Sim, TickInvariant, TrafficEvent,
-    Xy, protocol_kinds,
+    Xy, max_age_ms, protocol_kinds,
 };
 
 const SAMPLE_DIR: &str = "tests/scenarios";
@@ -52,6 +52,17 @@ fn ni_focus() -> NodeModules {
         position_interval_secs: None,
         telemetry_interval_secs: None,
         nodeinfo_interval_secs: Some(5),
+    }
+}
+
+fn expire_modules() -> NodeModules {
+    NodeModules {
+        hop_limit: Some(3),
+        tx_enabled: true,
+        neighbor_info_interval_secs: Some(5),
+        position_interval_secs: None,
+        telemetry_interval_secs: None,
+        nodeinfo_interval_secs: None,
     }
 }
 
@@ -256,6 +267,35 @@ fn churn() -> Scenario {
     }
 }
 
+fn churn_expire() -> Scenario {
+    let modules = expire_modules();
+    let interval_secs = modules.neighbor_info_interval_secs.unwrap_or(0);
+    let unlink_ms: u64 = 50_000;
+    let duration_ms = unlink_ms.saturating_add(max_age_ms(interval_secs).saturating_add(5_000));
+    Scenario {
+        nodes: nodes(2, modules, 10),
+        links: line_links(2, 8),
+        churn: vec![
+            ChurnEvent {
+                at_ms: unlink_ms,
+                op: ChurnOp::LinkDown { src: 0, dst: 1 },
+            },
+            ChurnEvent {
+                at_ms: unlink_ms,
+                op: ChurnOp::LinkDown { src: 1, dst: 0 },
+            },
+            ChurnEvent {
+                at_ms: unlink_ms,
+                op: ChurnOp::Offline { node: 1 },
+            },
+        ],
+        load: LoadSchedule {
+            duration_ms,
+            events: Vec::new(),
+        },
+    }
+}
+
 fn arm_mesh(n: usize, modules: NodeModules, duration_ms: u64) -> Scenario {
     let mut scenario = Scenario::from_geom_spec(GeomSpec::mesh(n, 1, 6));
     for node in &mut scenario.nodes {
@@ -289,12 +329,13 @@ fn nodeinfo_frequent() -> Scenario {
     }
 }
 
-fn samples() -> [(&'static str, Scenario); 7] {
+fn samples() -> [(&'static str, Scenario); 8] {
     [
         ("line.json", line()),
         ("dense.json", dense()),
         ("sf.json", sf()),
         ("churn.json", churn()),
+        ("churn-expire.json", churn_expire()),
         ("ni25.json", ni25()),
         ("ni50.json", ni50()),
         ("nodeinfo-frequent.json", nodeinfo_frequent()),
@@ -349,6 +390,15 @@ struct MeshSnap {
     kinds: Vec<TickInvariant>,
     no_self: bool,
     within_cap: bool,
+    neighbors: Option<Vec<Vec<u32>>>,
+}
+
+fn pin_expire_neighbors(name: &str) -> bool {
+    name == "churn-expire.json"
+}
+
+fn want_expire_neighbors(name: &str) -> Option<Vec<Vec<u32>>> {
+    pin_expire_neighbors(name).then_some(vec![vec![], vec![1]])
 }
 
 fn mesh_snap(name: &'static str, seed: u32, scenario: &Scenario) -> Option<MeshSnap> {
@@ -360,6 +410,7 @@ fn mesh_snap(name: &'static str, seed: u32, scenario: &Scenario) -> Option<MeshS
         kinds: protocol_kinds(&violations),
         no_self: no_self(&neighbors),
         within_cap: within_cap(&neighbors),
+        neighbors: pin_expire_neighbors(name).then_some(neighbors),
     })
 }
 
@@ -370,6 +421,7 @@ fn want_snap(name: &'static str, seed: u32) -> MeshSnap {
         kinds: Vec::new(),
         no_self: true,
         within_cap: true,
+        neighbors: want_expire_neighbors(name),
     }
 }
 
