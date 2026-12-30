@@ -557,7 +557,7 @@ impl Sim {
                 let kind = match reason {
                     DropReason::Loss => KIND_DROP_LOSS,
                     DropReason::Collision => KIND_DROP_COLLISION,
-                    DropReason::Silent => continue,
+                    DropReason::NoOffer | DropReason::Silent => continue,
                 };
                 self.log.event(LogEvent {
                     packet_id: PacketId::to_wire(packet_id),

@@ -30,6 +30,7 @@ struct HopSplit {
     miss_range: usize,
     miss_coll: usize,
     miss_loss: usize,
+    miss_no_offer: usize,
     miss_silent: usize,
     beyond: usize,
 }
@@ -42,6 +43,7 @@ struct ChainFlood {
     miss_silent: usize,
     miss_coll: usize,
     miss_loss: usize,
+    miss_no_offer: usize,
     hop_accounted: usize,
     flood_tx: u64,
 }
@@ -145,7 +147,8 @@ fn flood_pair(spec: ScaleSpec) -> (FloodCheck, FloodCheck) {
         hop_accounted: m
             .hop_ball_delivered
             .saturating_add(m.miss_collision)
-            .saturating_add(m.miss_loss),
+            .saturating_add(m.miss_loss)
+            .saturating_add(m.miss_no_offer),
         lossless_loss_misses: if spec.geom.loss_percent == 0 {
             m.miss_loss
         } else {
@@ -189,6 +192,7 @@ fn hop_split(spec: ScaleSpec) -> HopSplit {
         miss_range: m.miss_out_of_range,
         miss_coll: m.miss_collision,
         miss_loss: m.miss_loss,
+        miss_no_offer: m.miss_no_offer,
         miss_silent: m.miss_silent,
         beyond: m.beyond_hop_delivered,
     }
@@ -232,10 +236,12 @@ fn chain3_flood(hop: u8) -> ChainFlood {
         miss_silent: m.miss_silent,
         miss_coll: m.miss_collision,
         miss_loss: m.miss_loss,
+        miss_no_offer: m.miss_no_offer,
         hop_accounted: m
             .hop_ball_delivered
             .saturating_add(m.miss_collision)
-            .saturating_add(m.miss_loss),
+            .saturating_add(m.miss_loss)
+            .saturating_add(m.miss_no_offer),
         flood_tx: m.flood_tx_total,
     }
 }
@@ -407,6 +413,7 @@ fn mesh8_hop_split_table() {
         miss_range: 0,
         miss_coll: 0,
         miss_loss: 0,
+        miss_no_offer: 0,
         miss_silent: 0,
         beyond: 0,
     };
@@ -440,6 +447,7 @@ fn always_connected_pair_hop_split() {
             miss_range: 0,
             miss_coll: 0,
             miss_loss: 0,
+            miss_no_offer: 0,
             miss_silent: 0,
             beyond: 0,
         }
@@ -473,6 +481,7 @@ fn chain3_hop_limit_table() {
                 miss_silent: 0,
                 miss_coll: 0,
                 miss_loss: 0,
+                miss_no_offer: 0,
                 hop_accounted: 2,
                 flood_tx: 2,
             },
@@ -487,6 +496,7 @@ fn chain3_hop_limit_table() {
                 miss_silent: 0,
                 miss_coll: 0,
                 miss_loss: 0,
+                miss_no_offer: 0,
                 hop_accounted: 2,
                 flood_tx: 3,
             },

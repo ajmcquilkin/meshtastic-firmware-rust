@@ -26,6 +26,7 @@ pub struct Metrics {
     pub miss_out_of_range: usize,
     pub miss_collision: usize,
     pub miss_loss: usize,
+    pub miss_no_offer: usize,
     pub miss_silent: usize,
     pub beyond_hop_delivered: usize,
     pub flood_tx_total: u64,
@@ -142,7 +143,7 @@ impl Metrics {
                         *flag = true;
                     }
                 }
-                DropReason::Silent => {}
+                DropReason::NoOffer | DropReason::Silent => {}
             }
         }
 
@@ -151,6 +152,7 @@ impl Metrics {
         let mut miss_out_of_range = 0usize;
         let mut miss_collision = 0usize;
         let mut miss_loss = 0usize;
+        let mut miss_no_offer = 0usize;
         let mut miss_silent = 0usize;
         let mut beyond_hop_delivered = 0usize;
         for i in 0..n {
@@ -178,13 +180,19 @@ impl Metrics {
                 hop_ball_delivered = hop_ball_delivered.saturating_add(1);
                 continue;
             }
+            let neighbor_tx = sim
+                .neighbors(i)
+                .iter()
+                .any(|link| flood_tx_per_node.get(link.peer).copied().unwrap_or(0) > 0);
             match classify_hop_miss(
                 saw_collision.get(i).copied().unwrap_or(false),
                 saw_loss.get(i).copied().unwrap_or(false),
                 geom.loss_percent,
+                neighbor_tx,
             ) {
                 DropReason::Collision => miss_collision = miss_collision.saturating_add(1),
                 DropReason::Loss => miss_loss = miss_loss.saturating_add(1),
+                DropReason::NoOffer => miss_no_offer = miss_no_offer.saturating_add(1),
                 DropReason::Silent => miss_silent = miss_silent.saturating_add(1),
             }
         }
@@ -216,6 +224,7 @@ impl Metrics {
             miss_out_of_range,
             miss_collision,
             miss_loss,
+            miss_no_offer,
             miss_silent,
             beyond_hop_delivered,
             flood_tx_total: flood_tx_per_node.iter().copied().sum(),
@@ -249,7 +258,7 @@ impl Metrics {
     }
 
     pub fn markdown_header() -> &'static str {
-        "| n | seed | loss% | delay_ms | radius | degree | hops | links | comp | delivered | ratio | hop_ball | hop_deliv | hop_ratio | beyond | miss_range | miss_coll | miss_loss | miss_silent | flood_tx | tx_min | tx_max | dups | coll | p50_ms | p95_ms | max_ms | air_ms | horizon_ms | util‰ | events | trunc |"
+        "| n | seed | loss% | delay_ms | radius | degree | hops | links | comp | delivered | ratio | hop_ball | hop_deliv | hop_ratio | beyond | miss_range | miss_coll | miss_loss | miss_no_offer | miss_silent | flood_tx | tx_min | tx_max | dups | coll | p50_ms | p95_ms | max_ms | air_ms | horizon_ms | util‰ | events | trunc |"
     }
 
     pub fn markdown_row(&self) -> String {
@@ -275,7 +284,7 @@ impl Metrics {
             self.mean_degree_milli % 1000
         );
         format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             self.n,
             self.seed,
             self.loss_percent,
@@ -294,6 +303,7 @@ impl Metrics {
             self.miss_out_of_range,
             self.miss_collision,
             self.miss_loss,
+            self.miss_no_offer,
             self.miss_silent,
             self.flood_tx_total,
             self.flood_tx_min(),
@@ -371,11 +381,18 @@ pub fn receive_hop_budget(hop_limit: Hops) -> u32 {
     u32::from(hop_limit.as_u8()).saturating_add(1)
 }
 
-pub fn classify_hop_miss(saw_collision: bool, saw_loss: bool, loss_percent: u8) -> DropReason {
+pub fn classify_hop_miss(
+    saw_collision: bool,
+    saw_loss: bool,
+    loss_percent: u8,
+    neighbor_tx: bool,
+) -> DropReason {
     if saw_collision {
         DropReason::Collision
     } else if saw_loss || loss_percent > 0 {
         DropReason::Loss
+    } else if !neighbor_tx {
+        DropReason::NoOffer
     } else {
         DropReason::Silent
     }
@@ -549,6 +566,7 @@ mod tests {
             coll: bool,
             loss: bool,
             loss_percent: u8,
+            neighbor_tx: bool,
             want: DropReason,
         }
         let cases = [
@@ -557,6 +575,7 @@ mod tests {
                 coll: true,
                 loss: false,
                 loss_percent: 0,
+                neighbor_tx: true,
                 want: DropReason::Collision,
             },
             Case {
@@ -564,6 +583,7 @@ mod tests {
                 coll: true,
                 loss: true,
                 loss_percent: 10,
+                neighbor_tx: true,
                 want: DropReason::Collision,
             },
             Case {
@@ -571,6 +591,7 @@ mod tests {
                 coll: false,
                 loss: true,
                 loss_percent: 0,
+                neighbor_tx: true,
                 want: DropReason::Loss,
             },
             Case {
@@ -578,19 +599,29 @@ mod tests {
                 coll: false,
                 loss: false,
                 loss_percent: 10,
+                neighbor_tx: false,
                 want: DropReason::Loss,
             },
             Case {
-                name: "lossless_no_offer",
+                name: "lossless_cancel_no_neighbor_tx",
                 coll: false,
                 loss: false,
                 loss_percent: 0,
+                neighbor_tx: false,
+                want: DropReason::NoOffer,
+            },
+            Case {
+                name: "lossless_neighbor_tx_unexplained",
+                coll: false,
+                loss: false,
+                loss_percent: 0,
+                neighbor_tx: true,
                 want: DropReason::Silent,
             },
         ];
         for case in cases {
             assert_eq!(
-                classify_hop_miss(case.coll, case.loss, case.loss_percent),
+                classify_hop_miss(case.coll, case.loss, case.loss_percent, case.neighbor_tx),
                 case.want,
                 "{}",
                 case.name
