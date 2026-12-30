@@ -126,6 +126,8 @@ fn flood(at_ms: u64, from: usize, payload: &str) -> TrafficEvent {
         dest: None,
         hop_limit: 3,
         next_hop: None,
+        want_ack: false,
+        inject: None,
         payload: payload.into(),
     }
 }
@@ -137,6 +139,8 @@ fn named(at_ms: u64, from: usize, next_hop: usize, payload: &str) -> TrafficEven
         dest: None,
         hop_limit: 3,
         next_hop: Some(next_hop),
+        want_ack: false,
+        inject: None,
         payload: payload.into(),
     }
 }

@@ -5,7 +5,7 @@ use crate::clock::Churn;
 use crate::topology::{GeomGraph, GeomSpec};
 use crate::{
     ChannelHash, Destination, Frame, Header, Hops, Instant, LocSource, NeighborInfoConfig, NodeNum,
-    PacketId, SavedPosition, SendError, Sim, Snr, TelemetryConfig,
+    Outgoing, PacketId, SavedPosition, SendError, Sim, Snr, TelemetryConfig,
 };
 
 const DEFAULT_PSK: &[u8] = &[1];
@@ -149,7 +149,21 @@ pub struct TrafficEvent {
     pub hop_limit: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_hop: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub want_ack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<InjectKind>,
     pub payload: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectKind {
+    Empty,
+    ShortHeader,
+    JunkHeader,
+    TruncatedPayload,
+    HopLimitGtStart,
 }
 
 fn default_hop_limit() -> u8 {
@@ -378,6 +392,9 @@ impl Sim {
         event: &TrafficEvent,
         at: Instant,
     ) -> Result<(), SendError> {
+        if let Some(kind) = event.inject {
+            return self.inject_adversarial(event, at, kind);
+        }
         if let Some(next_idx) = event.next_hop {
             return self.inject_named_next_hop(event, at, next_idx);
         }
@@ -386,7 +403,26 @@ impl Sim {
             Some(idx) => Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
         };
         let hop_limit = Hops::new(event.hop_limit).unwrap_or(Hops::DEFAULT);
-        self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+        if event.want_ack {
+            let mut msg = Outgoing::text(dest, hop_limit, event.payload.as_bytes());
+            msg.want_ack = true;
+            self.send(event.from, at, &msg)?;
+        } else {
+            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn inject_adversarial(
+        &mut self,
+        event: &TrafficEvent,
+        at: Instant,
+        kind: InjectKind,
+    ) -> Result<(), SendError> {
+        let from = self.node(event.from).ok_or(SendError::Dest)?.num();
+        let target = event.dest.unwrap_or(event.from);
+        let bytes = adversarial_bytes(kind, from);
+        self.inject_rx(target, at, &bytes, Snr::from_db(8));
         Ok(())
     }
 
@@ -427,6 +463,41 @@ impl Sim {
             self.inject_rx(peer, at, frame.as_bytes(), snr);
         }
         Ok(())
+    }
+}
+
+fn write_u32_le(buf: &mut [u8], at: usize, v: u32) {
+    let bytes = v.to_le_bytes();
+    if let Some(dst) = buf.get_mut(at..at.saturating_add(4))
+        && dst.len() == bytes.len()
+    {
+        dst.copy_from_slice(&bytes);
+    }
+}
+
+fn adversarial_bytes(kind: InjectKind, from: NodeNum) -> Vec<u8> {
+    match kind {
+        InjectKind::Empty => Vec::new(),
+        InjectKind::ShortHeader => vec![0; 7],
+        InjectKind::JunkHeader => vec![0xFF; 16],
+        InjectKind::TruncatedPayload => {
+            let mut buf = vec![0u8; 20];
+            write_u32_le(&mut buf, 4, from.get());
+            buf
+        }
+        InjectKind::HopLimitGtStart => {
+            let mut buf = vec![0u8; 16];
+            write_u32_le(&mut buf, 0, Destination::BROADCAST.as_u32());
+            write_u32_le(&mut buf, 4, from.get());
+            write_u32_le(&mut buf, 8, 1);
+            if let Some(slot) = buf.get_mut(12) {
+                *slot = 7 | (1 << 5);
+            }
+            if let Some(slot) = buf.get_mut(13) {
+                *slot = 8;
+            }
+            buf
+        }
     }
 }
 

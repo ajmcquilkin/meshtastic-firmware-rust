@@ -45,10 +45,13 @@ pub use radio::{DropReason, Link};
 pub use rng::XorShift32;
 pub use scale::{ScaleOutcome, ScaleSpec, mesh_radius, run_scale};
 pub use scenario::{
-    ChurnEvent, ChurnOp, LoadSchedule, NodeModules, Scenario, ScenarioLink, ScenarioNode,
-    TrafficEvent, Xy, run_scenario,
+    ChurnEvent, ChurnOp, InjectKind, LoadSchedule, NodeModules, Scenario, ScenarioLink,
+    ScenarioNode, TrafficEvent, Xy, run_scenario,
 };
-pub use scenario_gen::{CorpusCase, GenSpec, generate, protocol_kinds, shrink, shrink_with};
+pub use scenario_gen::{
+    CorpusCase, GenSpec, HarshClass, Recipe, generate, generate_with_recipe, protocol_kinds,
+    shrink, shrink_with,
+};
 pub use sweep::{
     AggMetrics, BREAK_SEEDS_CI, BREAK_SEEDS_FULL, BreakSummary, COMPARE_IMPAIRMENTS, COMPARE_SEEDS,
     COMPARE_SIZES, CompareFp, CurvePoint, DeltaStats, GuardFail, HOP_UPGRADE_SLACK, Invariant,
