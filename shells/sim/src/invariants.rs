@@ -3,7 +3,7 @@ use mesh_node::{
     AIRTIME_LIMIT_PERCENT, Instant, MAX_NEIGHBORS, NeighborEntry, Neighbors, max_age_ms,
 };
 use mesh_router::UTIL_WINDOW_MS;
-use mesh_wire::{NodeNum, PacketId};
+use mesh_wire::{NodeNum, PacketId, RelayByte};
 use serde::{Deserialize, Serialize};
 
 use crate::client::LoggedTx;
@@ -20,6 +20,7 @@ pub enum TickInvariant {
     AirtimeBudget,
     Truncated,
     HopLimit,
+    RelayNode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,12 @@ pub enum ViolationDetail {
         hop_start: u8,
         prev_limit: Option<u8>,
     },
+    RelayNode {
+        packet_id: u32,
+        hop_start: u8,
+        got: u8,
+        want: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +91,8 @@ fn detail_peer(detail: ViolationDetail) -> u32 {
         ViolationDetail::Len { .. }
         | ViolationDetail::TxAir { .. }
         | ViolationDetail::EventCap { .. } => 0,
-        ViolationDetail::HopLimit { packet_id, .. } => packet_id,
+        ViolationDetail::HopLimit { packet_id, .. }
+        | ViolationDetail::RelayNode { packet_id, .. } => packet_id,
     }
 }
 
@@ -269,6 +277,34 @@ fn hop_limit_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
     out
 }
 
+fn relay_node_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for tx in txs {
+        if tx.at > now {
+            continue;
+        }
+        if tx.hop_start == 0 {
+            continue;
+        }
+        let want = tx.sender.relay_byte();
+        if tx.header.relay_node == Some(want) {
+            continue;
+        }
+        out.push(Violation {
+            at_ms: tx.at.as_millis(),
+            node: tx.sender.get(),
+            invariant: TickInvariant::RelayNode,
+            detail: ViolationDetail::RelayNode {
+                packet_id: PacketId::to_wire(tx.header.id),
+                hop_start: tx.hop_start,
+                got: RelayByte::to_wire(tx.header.relay_node),
+                want: want.get(),
+            },
+        });
+    }
+    out
+}
+
 impl Sim {
     pub fn check_invariants(&self, now: Instant) -> Vec<Violation> {
         self.check_invariants_inner(now, true)
@@ -277,6 +313,7 @@ impl Sim {
     pub(crate) fn check_invariants_inner(&self, now: Instant, check_stale: bool) -> Vec<Violation> {
         let nums: Vec<NodeNum> = self.nodes.iter().map(|n| n.num()).collect();
         let mut out = hop_limit_violations(&self.txs, now);
+        out.extend(relay_node_violations(&self.txs, now));
         if self.truncated {
             out.push(Violation {
                 at_ms: now.as_millis(),
@@ -363,7 +400,7 @@ impl Sim {
 mod tests {
     use super::*;
     use mesh_node::{NEIGHBOR_MAX_AGE_MS, NeighborHear, Snr};
-    use mesh_wire::{ChannelHash, Destination, Header, Hops, PacketId};
+    use mesh_wire::{ChannelHash, Destination, Header, Hops, PacketId, RelayByte};
 
     fn n(v: u32) -> NodeNum {
         NodeNum::new(v).expect("node")
@@ -729,6 +766,118 @@ mod tests {
                 (
                     case.name,
                     hop_limit_violations(&case.txs, Instant::from_millis(case.now_ms)),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| (case.name, case.want.clone()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    fn logged_relay_tx(
+        at_ms: u64,
+        sender: u32,
+        origin: u32,
+        id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        relay: Option<u8>,
+    ) -> LoggedTx {
+        let mut tx = logged_tx(at_ms, sender, origin, id, hop_limit, hop_start);
+        tx.header.relay_node = relay.and_then(RelayByte::from_wire);
+        tx
+    }
+
+    fn relay_violation(
+        at_ms: u64,
+        node: u32,
+        packet_id: u32,
+        hop_start: u8,
+        got: u8,
+        want: u8,
+    ) -> Violation {
+        Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::RelayNode,
+            detail: ViolationDetail::RelayNode {
+                packet_id,
+                hop_start,
+                got,
+                want,
+            },
+        }
+    }
+
+    #[test]
+    fn relay_node_table() {
+        struct Case {
+            name: &'static str,
+            now_ms: u64,
+            txs: Vec<LoggedTx>,
+            want: Vec<Violation>,
+        }
+        let origin = n(1).relay_byte().get();
+        let relay = n(2).relay_byte().get();
+        let other = n(9).relay_byte().get();
+        let cases = [
+            Case {
+                name: "origin_stamps_self",
+                now_ms: 1,
+                txs: vec![logged_relay_tx(0, 1, 1, 7, 3, 3, Some(origin))],
+                want: Vec::new(),
+            },
+            Case {
+                name: "relay_stamps_self",
+                now_ms: 20,
+                txs: vec![
+                    logged_relay_tx(0, 1, 1, 7, 3, 3, Some(origin)),
+                    logged_relay_tx(10, 2, 1, 7, 2, 3, Some(relay)),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "hop_start_zero_skipped",
+                now_ms: 1,
+                txs: vec![logged_relay_tx(0, 1, 1, 7, 0, 0, None)],
+                want: Vec::new(),
+            },
+            Case {
+                name: "hop_start_zero_even_if_stamped",
+                now_ms: 1,
+                txs: vec![logged_relay_tx(0, 1, 1, 7, 0, 0, Some(origin))],
+                want: Vec::new(),
+            },
+            Case {
+                name: "mismatch_zero",
+                now_ms: 1,
+                txs: vec![logged_relay_tx(0, 2, 1, 7, 2, 3, None)],
+                want: vec![relay_violation(0, 2, 7, 3, 0, relay)],
+            },
+            Case {
+                name: "mismatch_other",
+                now_ms: 20,
+                txs: vec![
+                    logged_relay_tx(0, 1, 1, 7, 3, 3, Some(origin)),
+                    logged_relay_tx(10, 2, 1, 7, 2, 3, Some(other)),
+                ],
+                want: vec![relay_violation(10, 2, 7, 3, other, relay)],
+            },
+            Case {
+                name: "future_tx_ignored",
+                now_ms: 5,
+                txs: vec![logged_relay_tx(10, 2, 1, 7, 2, 3, None)],
+                want: Vec::new(),
+            },
+        ];
+        let got: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.name,
+                    relay_node_violations(&case.txs, Instant::from_millis(case.now_ms)),
                 )
             })
             .collect();

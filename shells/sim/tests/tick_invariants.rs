@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{
     ChannelHash, Churn, Destination, Header, Hops, Instant, LoadSchedule, LoggedTx, MAX_NEIGHBORS,
-    NodeModules, NodeNum, PacketId, Scenario, ScenarioLink, ScenarioNode, Sim, Snr, TickInvariant,
-    TrafficEvent, Violation, ViolationDetail, max_age_ms, protocol_kinds, run_with_invariants,
+    NodeModules, NodeNum, PacketId, RelayByte, Scenario, ScenarioLink, ScenarioNode, Sim, Snr,
+    TickInvariant, TrafficEvent, Violation, ViolationDetail, max_age_ms, protocol_kinds,
+    run_with_invariants,
 };
 
 fn armed() -> NodeModules {
@@ -688,6 +689,113 @@ fn hop_limit_wire_table() {
                 kinds: protocol_kinds(&check),
                 hop_increased: sim.hop_limit_increased(),
                 hops,
+                violations: check,
+            }
+        })
+        .collect();
+    let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
+}
+
+fn inject_relay_tx(
+    sender: u32,
+    origin: u32,
+    id: u32,
+    hop_limit: u8,
+    hop_start: u8,
+    relay: Option<u8>,
+) -> LoggedTx {
+    let mut tx = inject_tx(sender, origin, id, hop_limit, hop_start);
+    tx.header.relay_node = relay.and_then(RelayByte::from_wire);
+    tx
+}
+
+#[test]
+fn relay_node_wire_table() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snap {
+        name: &'static str,
+        kinds: Vec<TickInvariant>,
+        stamps: Vec<(u32, u32, u8)>,
+        violations: Vec<Violation>,
+    }
+    struct Case {
+        name: &'static str,
+        inject: Option<u8>,
+        want: Snap,
+    }
+    let chain_stamps = vec![(1, 1, 1), (2, 1, 2), (3, 1, 3)];
+    let cases = [
+        Case {
+            name: "origin_and_relay_stamp_sender",
+            inject: None,
+            want: Snap {
+                name: "origin_and_relay_stamp_sender",
+                kinds: Vec::new(),
+                stamps: chain_stamps.clone(),
+                violations: Vec::new(),
+            },
+        },
+        Case {
+            name: "mismatch_zero",
+            inject: Some(0),
+            want: Snap {
+                name: "mismatch_zero",
+                kinds: vec![TickInvariant::RelayNode],
+                stamps: {
+                    let mut stamps = chain_stamps;
+                    stamps.push((2, 1, 0));
+                    stamps
+                },
+                violations: vec![Violation {
+                    at_ms: 1,
+                    node: 2,
+                    invariant: TickInvariant::RelayNode,
+                    detail: ViolationDetail::RelayNode {
+                        packet_id: 9,
+                        hop_start: 3,
+                        got: 0,
+                        want: 2,
+                    },
+                }],
+            },
+        },
+    ];
+    let got: Vec<Snap> = cases
+        .iter()
+        .map(|case| {
+            let (mut sim, violations) = run_with_invariants(&flood_line(), 1).expect(case.name);
+            if let Some(relay) = case.inject {
+                sim.txs.push(inject_relay_tx(2, 1, 9, 2, 3, Some(relay)));
+            }
+            let stamps: Vec<(u32, u32, u8)> = sim
+                .txs
+                .iter()
+                .filter(|t| t.header.from == n(1))
+                .map(|t| {
+                    (
+                        t.sender.get(),
+                        t.header.from.get(),
+                        RelayByte::to_wire(t.header.relay_node),
+                    )
+                })
+                .collect();
+            let check: Vec<Violation> = if case.inject.is_some() {
+                sim.check_invariants(Instant::from_millis(1))
+                    .into_iter()
+                    .filter(|v| v.invariant == TickInvariant::RelayNode)
+                    .collect()
+            } else {
+                violations
+                    .iter()
+                    .filter(|v| v.invariant == TickInvariant::RelayNode)
+                    .cloned()
+                    .collect()
+            };
+            Snap {
+                name: case.name,
+                kinds: protocol_kinds(&check),
+                stamps,
                 violations: check,
             }
         })
