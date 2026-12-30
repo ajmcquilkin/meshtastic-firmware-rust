@@ -98,6 +98,15 @@ impl Modem {
         cad_symbols: 4,
     };
 
+    /// ShortFast SX126x (SF7 / 250 kHz / CR4/5).
+    pub const SHORT_FAST: Self = Self {
+        spreading_factor: 7,
+        bandwidth_hz: 250_000,
+        coding_rate: 5,
+        preamble_symbols: 8,
+        cad_symbols: 4,
+    };
+
     /// `(max(2.25, cad+0.5))*Ts + 7.6 ms`, truncated. LongFast SX126x is 44.
     pub fn slot_time_ms(&self) -> u32 {
         let sf = u32::from(self.spreading_factor);
@@ -118,12 +127,48 @@ impl Modem {
         u32::try_from(total_usec / 1_000).unwrap_or(u32::MAX)
     }
 
+    /// Semtech AN1200.13 / RadioLib `getTimeOnAir` in µs.
+    /// Stock 2.7.26 `RadioLibInterface.h:327`; preamble 16 (`RadioInterface.h:98`).
+    pub fn airtime_us(&self, frame_len: usize) -> u32 {
+        let sf = u32::from(self.spreading_factor);
+        let Some(chips) = 1u64.checked_shl(sf) else {
+            return u32::MAX;
+        };
+        let bw = u64::from(self.bandwidth_hz.max(1));
+        let tsym_us = chips.saturating_mul(1_000_000) / bw;
+        if tsym_us == 0 {
+            return 0;
+        }
+        let de = u32::from(tsym_us > 16_000);
+        let cr = u64::from(self.coding_rate.max(1));
+        let pl = u64::try_from(frame_len).unwrap_or(u64::MAX);
+        let num = i64::try_from(pl.saturating_mul(8))
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::from(sf.saturating_mul(4)))
+            .saturating_add(28 + 16);
+        let den = i64::from(4u32.saturating_mul(sf.saturating_sub(de.saturating_mul(2))));
+        let n_coded = if num <= 0 || den <= 0 {
+            0u64
+        } else {
+            u64::try_from(num.saturating_add(den.saturating_sub(1)) / den).unwrap_or(0)
+        };
+        let n_payload = 8u64.saturating_add(n_coded.saturating_mul(cr));
+        let n_symbol_x4 = n_payload
+            .saturating_mul(4)
+            .saturating_add(u64::from(LORA_TOA_PREAMBLE).saturating_mul(4))
+            .saturating_add(17);
+        let us = tsym_us.saturating_mul(n_symbol_x4) / 4;
+        u32::try_from(us).unwrap_or(u32::MAX)
+    }
+
+    /// RadioLibInterface `getTimeOnAir(pl) / 1000` (µs truncated to ms).
     pub fn airtime_ms(&self, frame_len: usize) -> u32 {
-        let slot = self.slot_time_ms();
-        let chunks = u32::try_from(frame_len / 16).unwrap_or(u32::MAX);
-        slot.saturating_mul(2u32.saturating_add(chunks))
+        self.airtime_us(frame_len) / 1_000
     }
 }
+
+/// Stock 2.7.26 `RadioInterface.h:98` `preambleLength` for ToA (not CAD `preamble_symbols`).
+const LORA_TOA_PREAMBLE: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Receipt {
@@ -1433,9 +1478,102 @@ mod tests {
     }
 
     #[test]
-    fn modem_airtime_and_map_helpers() {
-        assert_eq!(Modem::LONG_FAST.airtime_ms(0), 88);
-        assert_eq!(Modem::LONG_FAST.airtime_ms(16), 132);
+    fn semtech_airtime_table() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Case {
+            name: &'static str,
+            modem: Modem,
+            pl: usize,
+            tenths_ms: u32,
+            ms: u32,
+        }
+        let long_slow = Modem {
+            spreading_factor: 12,
+            bandwidth_hz: 125_000,
+            coding_rate: 8,
+            preamble_symbols: 8,
+            cad_symbols: 4,
+        };
+        let cases = [
+            Case {
+                name: "longfast_16",
+                modem: Modem::LONG_FAST,
+                pl: 16,
+                tenths_ms: 3543,
+                ms: 354,
+            },
+            Case {
+                name: "longfast_50",
+                modem: Modem::LONG_FAST,
+                pl: 50,
+                tenths_ms: 6410,
+                ms: 641,
+            },
+            Case {
+                name: "longfast_100",
+                modem: Modem::LONG_FAST,
+                pl: 100,
+                tenths_ms: 10097,
+                ms: 1009,
+            },
+            Case {
+                name: "longfast_255",
+                modem: Modem::LONG_FAST,
+                pl: 255,
+                tenths_ms: 21565,
+                ms: 2156,
+            },
+            Case {
+                name: "shortfast_16",
+                modem: Modem::SHORT_FAST,
+                pl: 16,
+                tenths_ms: 298,
+                ms: 29,
+            },
+            Case {
+                name: "shortfast_50",
+                modem: Modem::SHORT_FAST,
+                pl: 50,
+                tenths_ms: 529,
+                ms: 52,
+            },
+            Case {
+                name: "shortfast_100",
+                modem: Modem::SHORT_FAST,
+                pl: 100,
+                tenths_ms: 913,
+                ms: 91,
+            },
+            Case {
+                name: "shortfast_255",
+                modem: Modem::SHORT_FAST,
+                pl: 255,
+                tenths_ms: 2039,
+                ms: 203,
+            },
+            Case {
+                name: "longslow_16_ldro",
+                modem: long_slow,
+                pl: 16,
+                tenths_ms: 19743,
+                ms: 1974,
+            },
+        ];
+        for case in cases {
+            let us = case.modem.airtime_us(case.pl);
+            let got = Case {
+                name: case.name,
+                modem: case.modem,
+                pl: case.pl,
+                tenths_ms: us.saturating_add(50) / 100,
+                ms: case.modem.airtime_ms(case.pl),
+            };
+            assert_eq!(got, case, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn modem_map_helpers() {
         assert_eq!(map_i32(50, 0, 100, CW_MIN, CW_MAX), 5);
         assert_eq!(map_i32(0, 0, 0, 3, 8), 3);
         assert_eq!(pow2_cw(0), 1);
@@ -1453,6 +1591,7 @@ mod tests {
             cad_symbols: 4,
         };
         assert_ne!(zero_bw.slot_time_ms(), 0);
+        assert_ne!(zero_bw.airtime_ms(16), 0);
     }
 
     #[test]

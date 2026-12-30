@@ -244,22 +244,22 @@ fn same_scenario_runtime_seed_is_bit_identical() {
         RunPin {
             name: "pair_s1",
             runtime_seed: 1,
-            digest: EventLogHash::from_u64(0xbaab_d9ad_718e_2a52),
+            digest: EventLogHash::from_u64(0x8684_cdfe_aa6f_a776),
         },
         RunPin {
             name: "pair_s99",
             runtime_seed: 99,
-            digest: EventLogHash::from_u64(0x6d63_862b_7d01_2f5e),
+            digest: EventLogHash::from_u64(0x0db6_a366_fbc2_81f9),
         },
         RunPin {
             name: "kitchen_s7",
             runtime_seed: 7,
-            digest: EventLogHash::from_u64(0x83ff_4c68_4cee_4d1d),
+            digest: EventLogHash::from_u64(0xe391_14be_23ca_36ff),
         },
         RunPin {
             name: "legacy_n8_deadbeef",
             runtime_seed: 0xDEAD_BEEF,
-            digest: EventLogHash::from_u64(0x2e46_4bdd_c68c_34a2),
+            digest: EventLogHash::from_u64(0x5945_d863_5c45_8e96),
         },
     ];
     let scenarios = [

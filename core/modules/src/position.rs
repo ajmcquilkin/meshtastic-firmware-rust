@@ -7,9 +7,7 @@ use mesh_data::{
 use mesh_router::Instant;
 use mesh_wire::Destination;
 
-use crate::broadcast::{
-    Broadcast, BroadcastPolicy, BroadcastSkip, POSITION_RETRY_MS, PeriodicGates,
-};
+use crate::broadcast::{Broadcast, BroadcastPolicy, BroadcastSkip, PeriodicGates};
 use crate::port::{PortEvent, PortGates, PortModule, PortTx};
 
 pub trait PositionSource {
@@ -132,8 +130,7 @@ impl PortModule for Position {
             PortEvent::Tick => match self.periodic_tx(now, gates) {
                 Ok(tx) => Some(tx),
                 Err(BroadcastSkip::ChannelUtil | BroadcastSkip::AirUtil) => {
-                    self.broadcast
-                        .arm(now.saturating_add_millis(POSITION_RETRY_MS));
+                    self.broadcast.defer_util(now);
                     None
                 }
                 Err(_) => None,
@@ -154,7 +151,9 @@ impl PortModule for Position {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broadcast::{POSITION_INTERVAL_MS, POSITION_UTIL_PERCENT, PRIMARY_CHANNEL};
+    use crate::broadcast::{
+        POSITION_INTERVAL_MS, POSITION_RETRY_MS, POSITION_UTIL_PERCENT, PRIMARY_CHANNEL,
+    };
     use mesh_data::{LocSource, apply_precision};
 
     fn quiet() -> PortGates {

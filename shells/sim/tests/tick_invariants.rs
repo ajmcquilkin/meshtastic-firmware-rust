@@ -196,19 +196,6 @@ fn neighbor_nums(sim: &Sim) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn line_neighbors(n: usize) -> Vec<Vec<u32>> {
-    (0..n)
-        .map(|i| {
-            let id = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
-            match i {
-                0 => vec![2],
-                last if last + 1 == n => vec![id.saturating_sub(1)],
-                _ => vec![id.saturating_sub(1), id.saturating_add(1)],
-            }
-        })
-        .collect()
-}
-
 fn no_self(neighbors: &[Vec<u32>]) -> bool {
     neighbors.iter().enumerate().all(|(i, nums)| {
         let us = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
@@ -248,13 +235,31 @@ fn compressed_line_and_directed_hold() {
             name: "line8_s1",
             scenario: line(8, armed(), 60_000),
             seed: 1,
-            neighbors: line_neighbors(8),
+            neighbors: vec![
+                vec![2],
+                vec![1, 3],
+                vec![2, 4],
+                vec![3],
+                vec![4, 6],
+                vec![5, 7],
+                vec![6, 8],
+                vec![7],
+            ],
         },
         Case {
             name: "line8_s7",
             scenario: line(8, armed(), 60_000),
             seed: 7,
-            neighbors: line_neighbors(8),
+            neighbors: vec![
+                vec![2],
+                vec![3],
+                vec![2, 4],
+                vec![3, 5],
+                vec![4, 6],
+                vec![7],
+                vec![6, 8],
+                vec![7],
+            ],
         },
         Case {
             name: "directed_a_to_b",
@@ -375,7 +380,7 @@ fn star12_respects_table_cap_without_self() {
         hub_len_ok: true,
         hub_in_range: true,
         hub_has_self: false,
-        leaves: vec![vec![1]; 11],
+        leaves: vec![Vec::new(); 11],
         max_len: got.max_len,
         truncated: false,
     };

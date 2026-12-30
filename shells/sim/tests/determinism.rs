@@ -93,7 +93,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 20_000,
-        digest: EventLogHash::from_u64(0xa102_3483_09d7_e772),
+        digest: EventLogHash::from_u64(0x5645_a83e_f702_2daf),
     },
     Pin {
         name: "chain_s33334444",
@@ -103,7 +103,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 20_000,
-        digest: EventLogHash::from_u64(0x51ec_4af5_69ba_5eef),
+        digest: EventLogHash::from_u64(0x3f47_644a_a1d9_0185),
     },
     Pin {
         name: "legacy_n8_deadbeef",
@@ -113,7 +113,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 30_000,
-        digest: EventLogHash::from_u64(0x2e46_4bdd_c68c_34a2),
+        digest: EventLogHash::from_u64(0x5945_d863_5c45_8e96),
     },
     Pin {
         name: "legacy_n8_s42",
@@ -123,7 +123,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 30_000,
-        digest: EventLogHash::from_u64(0x1ef3_be2d_a719_c1ad),
+        digest: EventLogHash::from_u64(0x276d_8bf6_c39c_2d8a),
     },
     Pin {
         name: "legacy_n4_s42",
@@ -133,7 +133,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 30_000,
-        digest: EventLogHash::from_u64(0x90c2_c0f1_5f00_08b1),
+        digest: EventLogHash::from_u64(0xf2ce_4c39_9000_0d4d),
     },
     Pin {
         name: "mesh6_n8_s1",
@@ -143,7 +143,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 60_000,
-        digest: EventLogHash::from_u64(0x12a3_834c_46bc_59f9),
+        digest: EventLogHash::from_u64(0xa2e1_3678_a0f4_2fad),
     },
     Pin {
         name: "mesh6_n8_s7",
@@ -153,7 +153,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 60_000,
-        digest: EventLogHash::from_u64(0x687b_143f_c459_dcf8),
+        digest: EventLogHash::from_u64(0x10b1_bf28_463d_20ca),
     },
     Pin {
         name: "mesh6_n8_s99",
@@ -163,7 +163,7 @@ const PINS: &[Pin] = &[
         loss_percent: 0,
         delay_ms: 0,
         until_ms: 60_000,
-        digest: EventLogHash::from_u64(0x2a51_2d84_4389_dc42),
+        digest: EventLogHash::from_u64(0xb02a_c470_f830_08e0),
     },
     Pin {
         name: "mesh6_n8_s1_loss10",
@@ -173,7 +173,7 @@ const PINS: &[Pin] = &[
         loss_percent: 10,
         delay_ms: 25,
         until_ms: 60_000,
-        digest: EventLogHash::from_u64(0x964b_76ec_f3b2_2bf9),
+        digest: EventLogHash::from_u64(0x1d52_6ea5_9470_8bae),
     },
 ];
 

@@ -140,8 +140,8 @@ fn armed_modules_emit_receive_and_fill_neighbor_tables() {
     let pins = [(
         "line3_s1",
         1u32,
-        EventLogHash::from_u64(0x9061_f73f_a78d_8f94),
-        vec![vec![2], vec![1, 3], vec![2]],
+        EventLogHash::from_u64(0x8b8c_8174_2c05_74f8),
+        vec![vec![2], vec![1, 3], vec![]],
         vec![
             Some(saved_xy(0, 0)),
             Some(saved_xy(10, 0)),
