@@ -3,9 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use mesh_sim::{
-    ChurnEvent, ChurnOp, CorpusCase, GenSpec, LoadSchedule, NodeModules, Scenario, ScenarioLink,
-    ScenarioNode, TickInvariant, TrafficEvent, Xy, generate, protocol_kinds, run_with_invariants,
-    shrink,
+    ChurnEvent, ChurnOp, CorpusCase, GenSpec, HarshClass, LoadSchedule, NodeModules, Recipe,
+    Scenario, ScenarioLink, ScenarioNode, TickInvariant, TrafficEvent, Xy, generate,
+    generate_with_recipe, protocol_kinds, run_with_invariants, shrink,
 };
 
 const PR_GEN_SEEDS: [u32; 4] = [1, 7, 13, 19];
@@ -47,6 +47,11 @@ fn indices_ok(scenario: &Scenario) -> bool {
             if !in_range(dest) || dest == event.from || dest_id == 1 {
                 return false;
             }
+        }
+        if let Some(next) = event.next_hop
+            && !in_range(next)
+        {
+            return false;
         }
     }
     true
@@ -100,13 +105,17 @@ fn generated_scenarios_are_valid_diverse_and_stable() {
             (*seed, indices_ok(&a) && a == b && a == round, a != b, a)
         })
         .collect();
+    let random: Vec<Scenario> = seeds
+        .iter()
+        .map(|seed| generate_with_recipe(*seed, GenSpec::pr(), Recipe::Random))
+        .collect();
     let flags = Mix {
-        directed: got.iter().any(|(_, _, _, s)| mix_of(s).directed),
-        churn: got.iter().any(|(_, _, _, s)| mix_of(s).churn),
-        modules: got.iter().any(|(_, _, _, s)| mix_of(s).modules),
-        loss: got.iter().any(|(_, _, _, s)| mix_of(s).loss),
-        delay: got.iter().any(|(_, _, _, s)| mix_of(s).delay),
-        traffic: got.iter().any(|(_, _, _, s)| mix_of(s).traffic),
+        directed: random.iter().any(|s| mix_of(s).directed),
+        churn: random.iter().any(|s| mix_of(s).churn),
+        modules: random.iter().any(|s| mix_of(s).modules),
+        loss: random.iter().any(|s| mix_of(s).loss),
+        delay: random.iter().any(|s| mix_of(s).delay),
+        traffic: random.iter().any(|s| mix_of(s).traffic),
     };
     let want_rows: Vec<(u32, bool, bool, Scenario)> = got
         .iter()
@@ -122,6 +131,46 @@ fn generated_scenarios_are_valid_diverse_and_stable() {
             loss: true,
             delay: true,
             traffic: true,
+        }
+    );
+}
+
+#[test]
+fn generate_with_recipe_covers_harsh_classes() {
+    let got = Recipe::ALL
+        .iter()
+        .fold(HarshClass::default(), |acc, recipe| {
+            let spec = if *recipe == Recipe::Star {
+                GenSpec::sweep()
+            } else {
+                GenSpec::pr()
+            };
+            let sc = generate_with_recipe(1, spec, *recipe);
+            let class = HarshClass::detect(&sc);
+            HarshClass {
+                star_over_cap: acc.star_over_cap || class.star_over_cap,
+                named_next_hop: acc.named_next_hop || class.named_next_hop,
+                want_ack_1hop: acc.want_ack_1hop || class.want_ack_1hop,
+                expire_window: acc.expire_window || class.expire_window,
+                partition_heal: acc.partition_heal || class.partition_heal,
+                asymmetric: acc.asymmetric || class.asymmetric,
+                adversarial: acc.adversarial || class.adversarial,
+                no_gps: acc.no_gps || class.no_gps,
+                hop1_chain: acc.hop1_chain || class.hop1_chain,
+            }
+        });
+    assert_eq!(
+        got,
+        HarshClass {
+            star_over_cap: true,
+            named_next_hop: true,
+            want_ack_1hop: true,
+            expire_window: true,
+            partition_heal: true,
+            asymmetric: true,
+            adversarial: true,
+            no_gps: true,
+            hop1_chain: true,
         }
     );
 }
@@ -269,6 +318,8 @@ fn directed_loss() -> Scenario {
                 dest: None,
                 hop_limit: 3,
                 next_hop: None,
+                want_ack: false,
+                inject: None,
                 payload: "flood".into(),
             }],
         },
@@ -349,6 +400,8 @@ fn idle_pair() -> Scenario {
                 dest: None,
                 hop_limit: 3,
                 next_hop: None,
+                want_ack: false,
+                inject: None,
                 payload: "ping".into(),
             }],
         },

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use mesh_node::NEIGHBORINFO_START_DELAY_MS;
 use mesh_router::Rng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::invariants::{TickInvariant, run_with_invariants};
 use crate::rng::XorShift32;
 use crate::scenario::{
-    ChurnEvent, ChurnOp, LoadSchedule, NodeModules, Scenario, ScenarioLink, ScenarioNode,
-    TrafficEvent, Xy,
+    ChurnEvent, ChurnOp, InjectKind, LoadSchedule, NodeModules, Scenario, ScenarioLink,
+    ScenarioNode, TrafficEvent, Xy,
 };
-use crate::{SendError, Sim};
+use crate::{MAX_NEIGHBORS, SendError, Sim, max_age_ms};
 
 const SNR_DB: [i8; 5] = [-4, 0, 4, 8, 12];
 const LOSS_PERCENT: [u8; 3] = [0, 10, 25];
@@ -21,6 +22,17 @@ const SHRINK_DURATIONS: [u64; 9] = [30_000, 20_000, 15_000, 10_000, 5_000, 2_000
 const SHRINK_SEEDS: [u32; 4] = [1, 7, 13, 99];
 const PR_MAX_NODES: usize = 8;
 const SWEEP_MAX_NODES: usize = 12;
+const STAR_GAP_MS: u64 = 200;
+const EXPIRE_INTERVAL_SECS: u32 = 5;
+const EXPIRE_UNLINK_MS: u64 = NEIGHBORINFO_START_DELAY_MS.saturating_add(20_000);
+const EXPIRE_SLACK_MS: u64 = 5_000;
+const INJECT_KINDS: [InjectKind; 5] = [
+    InjectKind::Empty,
+    InjectKind::ShortHeader,
+    InjectKind::JunkHeader,
+    InjectKind::TruncatedPayload,
+    InjectKind::HopLimitGtStart,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenSpec {
@@ -30,6 +42,7 @@ pub struct GenSpec {
     pub max_traffic: usize,
     pub min_duration_ms: u64,
     pub max_duration_ms: u64,
+    pub harsh: bool,
 }
 
 impl GenSpec {
@@ -41,6 +54,7 @@ impl GenSpec {
             max_traffic: 2,
             min_duration_ms: 15_000,
             max_duration_ms: 30_000,
+            harsh: true,
         }
     }
 
@@ -52,8 +66,228 @@ impl GenSpec {
             max_traffic: 3,
             min_duration_ms: 15_000,
             max_duration_ms: 45_000,
+            harsh: true,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recipe {
+    Random,
+    Star,
+    NamedNextHop,
+    WantAckDm,
+    Expire,
+    Partition,
+    Asymmetric,
+    Adversarial,
+    NoGpsClock,
+    Hop1Chain,
+}
+
+impl Recipe {
+    pub const ALL: [Self; 10] = [
+        Self::Random,
+        Self::Star,
+        Self::NamedNextHop,
+        Self::WantAckDm,
+        Self::Expire,
+        Self::Partition,
+        Self::Asymmetric,
+        Self::Adversarial,
+        Self::NoGpsClock,
+        Self::Hop1Chain,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HarshClass {
+    pub star_over_cap: bool,
+    pub named_next_hop: bool,
+    pub want_ack_1hop: bool,
+    pub expire_window: bool,
+    pub partition_heal: bool,
+    pub asymmetric: bool,
+    pub adversarial: bool,
+    pub no_gps: bool,
+    pub hop1_chain: bool,
+}
+
+impl HarshClass {
+    pub fn detect(scenario: &Scenario) -> Self {
+        Self {
+            star_over_cap: star_over_cap(scenario),
+            named_next_hop: named_next_hop(scenario),
+            want_ack_1hop: want_ack_1hop(scenario),
+            expire_window: expire_window(scenario),
+            partition_heal: partition_heal(scenario),
+            asymmetric: asymmetric(scenario),
+            adversarial: adversarial(scenario),
+            no_gps: no_gps(scenario),
+            hop1_chain: hop1_chain(scenario),
+        }
+    }
+
+    pub fn shrink_keep(self) -> Self {
+        Self {
+            star_over_cap: self.star_over_cap,
+            named_next_hop: self.named_next_hop,
+            want_ack_1hop: self.want_ack_1hop,
+            expire_window: self.expire_window,
+            partition_heal: self.partition_heal,
+            adversarial: self.adversarial,
+            asymmetric: false,
+            no_gps: false,
+            hop1_chain: false,
+        }
+    }
+
+    pub fn holds(self, scenario: &Scenario) -> bool {
+        let got = Self::detect(scenario);
+        (!self.star_over_cap || got.star_over_cap)
+            && (!self.named_next_hop || got.named_next_hop)
+            && (!self.want_ack_1hop || got.want_ack_1hop)
+            && (!self.expire_window || got.expire_window)
+            && (!self.partition_heal || got.partition_heal)
+            && (!self.asymmetric || got.asymmetric)
+            && (!self.adversarial || got.adversarial)
+            && (!self.no_gps || got.no_gps)
+            && (!self.hop1_chain || got.hop1_chain)
+    }
+}
+
+pub fn star_over_cap(scenario: &Scenario) -> bool {
+    let n = scenario.nodes.len();
+    (0..n).any(|i| in_degree(scenario, i) > MAX_NEIGHBORS)
+}
+
+pub fn named_next_hop(scenario: &Scenario) -> bool {
+    scenario.load.events.iter().any(|e| e.next_hop.is_some())
+}
+
+pub fn want_ack_1hop(scenario: &Scenario) -> bool {
+    scenario.load.events.iter().any(|e| {
+        e.want_ack
+            && e.dest.is_some()
+            && e.hop_limit <= 1
+            && e.inject.is_none()
+            && e.next_hop.is_none()
+    })
+}
+
+pub fn expire_window(scenario: &Scenario) -> bool {
+    let Some(interval) = ni_only_interval(scenario) else {
+        return false;
+    };
+    let Some(at) = both_dir_unlink_at(scenario) else {
+        return false;
+    };
+    scenario.load.duration_ms > at.saturating_add(max_age_ms(interval))
+}
+
+pub fn partition_heal(scenario: &Scenario) -> bool {
+    for down in &scenario.churn {
+        let ChurnOp::LinkDown { src, dst } = down.op else {
+            continue;
+        };
+        let healed = scenario.churn.iter().any(|up| {
+            up.at_ms > down.at_ms
+                && matches!(
+                    up.op,
+                    ChurnOp::LinkUp {
+                        src: a,
+                        dst: b,
+                        ..
+                    } if a == src && b == dst
+                )
+        });
+        if healed {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn asymmetric(scenario: &Scenario) -> bool {
+    scenario
+        .links
+        .iter()
+        .any(|l| !has_link(&scenario.links, l.dst, l.src))
+}
+
+pub fn adversarial(scenario: &Scenario) -> bool {
+    scenario.load.events.iter().any(|e| e.inject.is_some())
+}
+
+pub fn no_gps(scenario: &Scenario) -> bool {
+    scenario
+        .nodes
+        .iter()
+        .any(|n| n.position.is_none() && n.modules.position_interval_secs.is_some())
+}
+
+pub fn hop1_chain(scenario: &Scenario) -> bool {
+    is_line(scenario)
+        && scenario.load.events.iter().any(|e| {
+            e.hop_limit == 1 && e.dest.is_none() && e.next_hop.is_none() && e.inject.is_none()
+        })
+}
+
+fn in_degree(scenario: &Scenario, node: usize) -> usize {
+    scenario.links.iter().filter(|l| l.dst == node).count()
+}
+
+fn ni_only_interval(scenario: &Scenario) -> Option<u32> {
+    let mut interval = None;
+    for node in &scenario.nodes {
+        let m = node.modules;
+        if m.position_interval_secs.is_some()
+            || m.telemetry_interval_secs.is_some()
+            || m.nodeinfo_interval_secs.is_some()
+        {
+            return None;
+        }
+        match (interval, m.neighbor_info_interval_secs) {
+            (_, None) => return None,
+            (None, Some(v)) => interval = Some(v),
+            (Some(a), Some(b)) if a == b => {}
+            _ => return None,
+        }
+    }
+    interval
+}
+
+fn both_dir_unlink_at(scenario: &Scenario) -> Option<u64> {
+    for event in &scenario.churn {
+        let ChurnOp::LinkDown { src, dst } = event.op else {
+            continue;
+        };
+        let reverse = scenario.churn.iter().any(|other| {
+            other.at_ms == event.at_ms
+                && matches!(other.op, ChurnOp::LinkDown { src: a, dst: b } if a == dst && b == src)
+        });
+        if reverse {
+            return Some(event.at_ms);
+        }
+    }
+    None
+}
+
+fn is_line(scenario: &Scenario) -> bool {
+    let n = scenario.nodes.len();
+    if n < 3 {
+        return false;
+    }
+    let mut want = 0usize;
+    for i in 0..n.saturating_sub(1) {
+        if !has_link(&scenario.links, i, i.saturating_add(1))
+            || !has_link(&scenario.links, i.saturating_add(1), i)
+        {
+            return false;
+        }
+        want = want.saturating_add(2);
+    }
+    scenario.links.len() == want
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +466,22 @@ fn gen_link(rng: &mut GenRng, src: usize, dst: usize) -> ScenarioLink {
     }
 }
 
+fn lossless(src: usize, dst: usize) -> ScenarioLink {
+    ScenarioLink {
+        src,
+        dst,
+        snr_db: 8,
+        rssi: 0,
+        loss_percent: 0,
+        delay_ms: 0,
+    }
+}
+
+fn push_bidir(links: &mut Vec<ScenarioLink>, a: usize, b: usize) {
+    links.push(lossless(a, b));
+    links.push(lossless(b, a));
+}
+
 fn has_link(links: &[ScenarioLink], src: usize, dst: usize) -> bool {
     links.iter().any(|l| l.src == src && l.dst == dst)
 }
@@ -327,6 +577,46 @@ fn gen_churn(
     out
 }
 
+fn text_event(
+    at_ms: u64,
+    from: usize,
+    dest: Option<usize>,
+    hop_limit: u8,
+    payload: &str,
+) -> TrafficEvent {
+    TrafficEvent {
+        at_ms,
+        from,
+        dest,
+        hop_limit,
+        next_hop: None,
+        want_ack: false,
+        inject: None,
+        payload: payload.into(),
+    }
+}
+
+fn id_nodes(
+    n: usize,
+    modules: NodeModules,
+    position: impl Fn(usize) -> Option<Xy>,
+) -> Vec<ScenarioNode> {
+    (0..n)
+        .map(|i| ScenarioNode {
+            id: node_id(i),
+            position: position(i),
+            modules,
+        })
+        .collect()
+}
+
+fn pos_x(i: usize) -> Option<Xy> {
+    Some(Xy {
+        x: node_id(i).saturating_mul(10),
+        y: 0,
+    })
+}
+
 fn gen_load(rng: &mut GenRng, n: usize, spec: GenSpec) -> LoadSchedule {
     let mut duration_ms = pick_copy(rng, &DURATION_MS, 20_000);
     duration_ms = duration_ms.clamp(spec.min_duration_ms, spec.max_duration_ms);
@@ -351,18 +641,13 @@ fn gen_load(rng: &mut GenRng, n: usize, spec: GenSpec) -> LoadSchedule {
         } else {
             u64::from(rng.below(u32::try_from(duration_ms.saturating_div(2).max(1)).unwrap_or(1)))
         };
-        events.push(TrafficEvent {
+        events.push(text_event(
             at_ms,
             from,
             dest,
-            hop_limit: pick_copy(rng, &HOP_LIMITS, 3),
-            next_hop: None,
-            payload: if dest.is_some() {
-                "dm".into()
-            } else {
-                "flood".into()
-            },
-        });
+            pick_copy(rng, &HOP_LIMITS, 3),
+            if dest.is_some() { "dm" } else { "flood" },
+        ));
     }
     LoadSchedule {
         duration_ms,
@@ -370,8 +655,7 @@ fn gen_load(rng: &mut GenRng, n: usize, spec: GenSpec) -> LoadSchedule {
     }
 }
 
-pub fn generate(seed: u32, spec: GenSpec) -> Scenario {
-    let mut rng = GenRng::new(seed);
+fn gen_random(rng: &mut GenRng, spec: GenSpec) -> Scenario {
     let min_n = spec.min_nodes.max(1);
     let max_n = spec.max_nodes.max(min_n);
     let n = rng.usize_incl(min_n, max_n);
@@ -384,18 +668,281 @@ pub fn generate(seed: u32, spec: GenSpec) -> Scenario {
         nodes.push(ScenarioNode {
             id: node_id(i),
             position,
-            modules: gen_modules(&mut rng),
+            modules: gen_modules(rng),
         });
     }
-    let links = gen_links(&mut rng, n);
-    let load = gen_load(&mut rng, n, spec);
-    let churn = gen_churn(&mut rng, n, &links, load.duration_ms, spec.max_churn);
+    let links = gen_links(rng, n);
+    let load = gen_load(rng, n, spec);
+    let churn = gen_churn(rng, n, &links, load.duration_ms, spec.max_churn);
     Scenario {
         nodes,
         links,
         churn,
         load,
     }
+}
+
+fn gen_star(spec: GenSpec) -> Scenario {
+    let n = spec.max_nodes.max(2);
+    let mut links = Vec::new();
+    let mut events = Vec::new();
+    for leaf in 1..n {
+        links.push(lossless(leaf, 0));
+        let at_ms = u64::try_from(leaf)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(STAR_GAP_MS);
+        events.push(text_event(at_ms, leaf, None, 0, "hi"));
+    }
+    let duration_ms = u64::try_from(n)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(STAR_GAP_MS)
+        .saturating_add(2_000);
+    Scenario {
+        nodes: id_nodes(n, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms,
+            events,
+        },
+    }
+}
+
+fn gen_named_next_hop() -> Scenario {
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    push_bidir(&mut links, 0, 2);
+    Scenario {
+        nodes: id_nodes(3, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 10_000,
+            events: vec![{
+                let mut ev = text_event(0, 0, None, 3, "named");
+                ev.next_hop = Some(1);
+                ev
+            }],
+        },
+    }
+}
+
+fn gen_want_ack_dm() -> Scenario {
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    Scenario {
+        nodes: id_nodes(2, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 15_000,
+            events: vec![{
+                let mut ev = text_event(0, 0, Some(1), 1, "dm");
+                ev.want_ack = true;
+                ev
+            }],
+        },
+    }
+}
+
+fn expire_modules() -> NodeModules {
+    NodeModules {
+        hop_limit: Some(3),
+        tx_enabled: true,
+        neighbor_info_interval_secs: Some(EXPIRE_INTERVAL_SECS),
+        position_interval_secs: None,
+        telemetry_interval_secs: None,
+        nodeinfo_interval_secs: None,
+    }
+}
+
+fn gen_expire() -> Scenario {
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    let duration_ms = EXPIRE_UNLINK_MS
+        .saturating_add(max_age_ms(EXPIRE_INTERVAL_SECS))
+        .saturating_add(EXPIRE_SLACK_MS);
+    Scenario {
+        nodes: id_nodes(2, expire_modules(), pos_x),
+        links,
+        churn: vec![
+            ChurnEvent {
+                at_ms: EXPIRE_UNLINK_MS,
+                op: ChurnOp::LinkDown { src: 0, dst: 1 },
+            },
+            ChurnEvent {
+                at_ms: EXPIRE_UNLINK_MS,
+                op: ChurnOp::LinkDown { src: 1, dst: 0 },
+            },
+        ],
+        load: LoadSchedule {
+            duration_ms,
+            events: Vec::new(),
+        },
+    }
+}
+
+fn gen_partition() -> Scenario {
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    push_bidir(&mut links, 2, 3);
+    push_bidir(&mut links, 1, 2);
+    Scenario {
+        nodes: id_nodes(4, NodeModules::default(), pos_x),
+        links,
+        churn: vec![
+            ChurnEvent {
+                at_ms: 5_000,
+                op: ChurnOp::LinkDown { src: 1, dst: 2 },
+            },
+            ChurnEvent {
+                at_ms: 5_000,
+                op: ChurnOp::LinkDown { src: 2, dst: 1 },
+            },
+            ChurnEvent {
+                at_ms: 10_000,
+                op: ChurnOp::LinkUp {
+                    src: 1,
+                    dst: 2,
+                    snr_db: 8,
+                    rssi: 0,
+                    loss_percent: 0,
+                    delay_ms: 0,
+                },
+            },
+            ChurnEvent {
+                at_ms: 10_000,
+                op: ChurnOp::LinkUp {
+                    src: 2,
+                    dst: 1,
+                    snr_db: 8,
+                    rssi: 0,
+                    loss_percent: 0,
+                    delay_ms: 0,
+                },
+            },
+        ],
+        load: LoadSchedule {
+            duration_ms: 15_000,
+            events: vec![text_event(6_000, 0, None, 3, "part")],
+        },
+    }
+}
+
+fn gen_asymmetric(spec: GenSpec) -> Scenario {
+    let n = spec.max_nodes.clamp(3, 6);
+    let mut links = Vec::new();
+    for leaf in 1..n {
+        links.push(lossless(0, leaf));
+    }
+    Scenario {
+        nodes: id_nodes(n, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 10_000,
+            events: vec![text_event(0, 0, None, 3, "asym")],
+        },
+    }
+}
+
+fn gen_adversarial() -> Scenario {
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    let events = INJECT_KINDS
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            let mut ev = text_event(
+                u64::try_from(i).unwrap_or(0).saturating_mul(10),
+                0,
+                Some(1),
+                3,
+                "junk",
+            );
+            ev.inject = Some(*kind);
+            ev
+        })
+        .collect();
+    Scenario {
+        nodes: id_nodes(2, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 5_000,
+            events,
+        },
+    }
+}
+
+fn gen_no_gps_clock() -> Scenario {
+    let modules = NodeModules {
+        hop_limit: Some(3),
+        tx_enabled: true,
+        neighbor_info_interval_secs: None,
+        position_interval_secs: Some(10),
+        telemetry_interval_secs: None,
+        nodeinfo_interval_secs: None,
+    };
+    let mut links = Vec::new();
+    push_bidir(&mut links, 0, 1);
+    push_bidir(&mut links, 1, 2);
+    Scenario {
+        nodes: id_nodes(3, modules, |i| if i == 0 { pos_x(i) } else { None }),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 15_000,
+            events: vec![text_event(0, 0, None, 3, "gps")],
+        },
+    }
+}
+
+fn gen_hop1_chain() -> Scenario {
+    let n = 4usize;
+    let mut links = Vec::new();
+    for i in 0..n.saturating_sub(1) {
+        push_bidir(&mut links, i, i.saturating_add(1));
+    }
+    Scenario {
+        nodes: id_nodes(n, NodeModules::default(), pos_x),
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 10_000,
+            events: vec![text_event(0, 0, None, 1, "hop1")],
+        },
+    }
+}
+
+fn generate_recipe(rng: &mut GenRng, spec: GenSpec, recipe: Recipe) -> Scenario {
+    match recipe {
+        Recipe::Random => gen_random(rng, spec),
+        Recipe::Star => gen_star(spec),
+        Recipe::NamedNextHop => gen_named_next_hop(),
+        Recipe::WantAckDm => gen_want_ack_dm(),
+        Recipe::Expire => gen_expire(),
+        Recipe::Partition => gen_partition(),
+        Recipe::Asymmetric => gen_asymmetric(spec),
+        Recipe::Adversarial => gen_adversarial(),
+        Recipe::NoGpsClock => gen_no_gps_clock(),
+        Recipe::Hop1Chain => gen_hop1_chain(),
+    }
+}
+
+pub fn generate(seed: u32, spec: GenSpec) -> Scenario {
+    let mut rng = GenRng::new(seed);
+    let recipe = if spec.harsh {
+        pick_copy(&mut rng, &Recipe::ALL, Recipe::Random)
+    } else {
+        Recipe::Random
+    };
+    generate_recipe(&mut rng, spec, recipe)
+}
+
+pub fn generate_with_recipe(seed: u32, spec: GenSpec, recipe: Recipe) -> Scenario {
+    let mut rng = GenRng::new(seed);
+    generate_recipe(&mut rng, spec, recipe)
 }
 
 fn remap_idx(i: usize, dropped: usize) -> Option<usize> {
@@ -507,6 +1054,8 @@ pub(crate) fn drop_node(scenario: &Scenario, idx: usize) -> Scenario {
                 dest,
                 hop_limit: e.hop_limit,
                 next_hop,
+                want_ack: e.want_ack,
+                inject: e.inject,
                 payload: e.payload.clone(),
             })
         })
@@ -757,6 +1306,34 @@ where
                 }
             }
         }
+        let n_events = cur.load.events.len();
+        for i in 0..n_events {
+            let Some(ev) = cur.load.events.get(i).cloned() else {
+                continue;
+            };
+            let tries = [
+                TrafficEvent {
+                    next_hop: None,
+                    ..ev.clone()
+                },
+                TrafficEvent {
+                    want_ack: false,
+                    ..ev.clone()
+                },
+                TrafficEvent { inject: None, ..ev },
+            ];
+            for next_ev in tries {
+                let mut cand = cur.clone();
+                if let Some(slot) = cand.load.events.get_mut(i) {
+                    *slot = next_ev;
+                }
+                if cand != cur && keep(&cand, seed) {
+                    cur = cand;
+                    progressed = true;
+                    break;
+                }
+            }
+        }
         if !progressed {
             break;
         }
@@ -781,8 +1358,9 @@ pub fn shrink(scenario: Scenario, runtime_seed: u32) -> (Scenario, u32) {
     if want.is_empty() {
         return (scenario, runtime_seed);
     }
+    let keep_class = HarshClass::detect(&scenario).shrink_keep();
     shrink_with(scenario, runtime_seed, |s, seed| {
-        still_violates(s, seed, &want)
+        still_violates(s, seed, &want) && keep_class.holds(s)
     })
 }
 
@@ -826,14 +1404,7 @@ mod tests {
             ],
             load: LoadSchedule {
                 duration_ms: 5000,
-                events: vec![TrafficEvent {
-                    at_ms: 0,
-                    from: 1,
-                    dest: Some(2),
-                    hop_limit: 3,
-                    next_hop: None,
-                    payload: "dm".into(),
-                }],
+                events: vec![text_event(0, 1, Some(2), 3, "dm")],
             },
         };
         let got = drop_node(&sc, 1);
@@ -869,14 +1440,7 @@ mod tests {
             ],
             load: LoadSchedule {
                 duration_ms: 60_000,
-                events: vec![TrafficEvent {
-                    at_ms: 0,
-                    from: 0,
-                    dest: None,
-                    hop_limit: 3,
-                    next_hop: None,
-                    payload: "flood".into(),
-                }],
+                events: vec![text_event(0, 0, None, 3, "flood")],
             },
         };
         let (got, seed) = shrink_with(sc, 99, |s, _| {
@@ -908,5 +1472,189 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(round, a);
         assert_ne!(a, c);
+    }
+
+    fn recipe_class(recipe: Recipe) -> (HarshClass, bool) {
+        let spec = if recipe == Recipe::Star {
+            GenSpec::sweep()
+        } else {
+            GenSpec::pr()
+        };
+        let sc = generate_with_recipe(1, spec, recipe);
+        (HarshClass::detect(&sc), indices_ok(&sc))
+    }
+
+    fn indices_ok(scenario: &Scenario) -> bool {
+        let n = scenario.nodes.len();
+        let mut ids = Vec::new();
+        for node in &scenario.nodes {
+            if node.id == 0 || ids.contains(&node.id) {
+                return false;
+            }
+            ids.push(node.id);
+        }
+        let in_range = |i: usize| i < n;
+        for link in &scenario.links {
+            if link.src == link.dst || !in_range(link.src) || !in_range(link.dst) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn harsh_recipe_class_table() {
+        let cases = [
+            (
+                Recipe::Star,
+                HarshClass {
+                    star_over_cap: true,
+                    asymmetric: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::NamedNextHop,
+                HarshClass {
+                    named_next_hop: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::WantAckDm,
+                HarshClass {
+                    want_ack_1hop: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::Expire,
+                HarshClass {
+                    expire_window: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::Partition,
+                HarshClass {
+                    partition_heal: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::Asymmetric,
+                HarshClass {
+                    asymmetric: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::Adversarial,
+                HarshClass {
+                    adversarial: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::NoGpsClock,
+                HarshClass {
+                    no_gps: true,
+                    ..HarshClass::default()
+                },
+            ),
+            (
+                Recipe::Hop1Chain,
+                HarshClass {
+                    hop1_chain: true,
+                    ..HarshClass::default()
+                },
+            ),
+        ];
+        let got: Vec<(Recipe, HarshClass, bool)> = cases
+            .iter()
+            .map(|(recipe, _)| {
+                let (class, ok) = recipe_class(*recipe);
+                (*recipe, class, ok)
+            })
+            .collect();
+        let want: Vec<(Recipe, HarshClass, bool)> = cases
+            .iter()
+            .map(|(recipe, class)| (*recipe, *class, true))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn shrink_preserves_harsh_class_table() {
+        struct Case {
+            name: &'static str,
+            recipe: Recipe,
+            spec: GenSpec,
+            keep: fn(&Scenario) -> bool,
+        }
+        let cases = [
+            Case {
+                name: "star_over_cap",
+                recipe: Recipe::Star,
+                spec: GenSpec::sweep(),
+                keep: star_over_cap,
+            },
+            Case {
+                name: "named_next_hop",
+                recipe: Recipe::NamedNextHop,
+                spec: GenSpec::pr(),
+                keep: named_next_hop,
+            },
+            Case {
+                name: "want_ack_1hop",
+                recipe: Recipe::WantAckDm,
+                spec: GenSpec::pr(),
+                keep: want_ack_1hop,
+            },
+            Case {
+                name: "expire_window",
+                recipe: Recipe::Expire,
+                spec: GenSpec::pr(),
+                keep: expire_window,
+            },
+            Case {
+                name: "partition_heal",
+                recipe: Recipe::Partition,
+                spec: GenSpec::pr(),
+                keep: partition_heal,
+            },
+            Case {
+                name: "adversarial",
+                recipe: Recipe::Adversarial,
+                spec: GenSpec::pr(),
+                keep: adversarial,
+            },
+        ];
+        let got: Vec<(&str, bool, bool)> = cases
+            .iter()
+            .map(|case| {
+                let sc = generate_with_recipe(1, case.spec, case.recipe);
+                let (shrunk, _) = shrink_with(sc, 1, |s, _| (case.keep)(s));
+                (case.name, (case.keep)(&shrunk), indices_ok(&shrunk))
+            })
+            .collect();
+        let want: Vec<(&str, bool, bool)> =
+            cases.iter().map(|case| (case.name, true, true)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn star_pr_is_under_cap_sweep_is_over() {
+        let pr = generate_with_recipe(1, GenSpec::pr(), Recipe::Star);
+        let sweep = generate_with_recipe(1, GenSpec::sweep(), Recipe::Star);
+        assert_eq!(
+            (
+                pr.nodes.len(),
+                star_over_cap(&pr),
+                sweep.nodes.len(),
+                star_over_cap(&sweep)
+            ),
+            (PR_MAX_NODES, false, SWEEP_MAX_NODES, true)
+        );
     }
 }

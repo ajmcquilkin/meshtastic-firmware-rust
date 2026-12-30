@@ -152,6 +152,8 @@ fn uplink_star_staggered(n_leaves: usize) -> Scenario {
             dest: None,
             hop_limit: 0,
             next_hop: None,
+            want_ack: false,
+            inject: None,
             payload: "hi".into(),
         })
         .collect();
@@ -574,6 +576,8 @@ fn flood_line() -> Scenario {
                 dest: None,
                 hop_limit: 3,
                 next_hop: None,
+                want_ack: false,
+                inject: None,
                 payload: "ping".into(),
             }],
         },
@@ -826,6 +830,8 @@ fn named_y(next_hop: usize) -> Scenario {
                 dest: None,
                 hop_limit: 3,
                 next_hop: Some(next_hop),
+                want_ack: false,
+                inject: None,
                 payload: "named".into(),
             }],
         },
