@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{
     Churn, Instant, LoadSchedule, MAX_NEIGHBORS, NodeModules, Scenario, ScenarioLink, ScenarioNode,
-    Sim, Snr, TickInvariant, Violation, max_age_ms, run_with_invariants,
+    Sim, Snr, TickInvariant, TrafficEvent, Violation, max_age_ms, run_with_invariants,
 };
 
 fn armed() -> NodeModules {
@@ -123,6 +123,59 @@ fn star(n: usize, modules: NodeModules, duration_ms: u64) -> Scenario {
             events: Vec::new(),
         },
     }
+}
+
+const UPLINK_GAP_MS: u64 = 2_000;
+
+fn uplink_star_staggered(n_leaves: usize) -> Scenario {
+    let n_nodes = n_leaves.saturating_add(1);
+    let nodes = (0..n_nodes)
+        .map(|i| {
+            node(
+                u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                NodeModules::default(),
+            )
+        })
+        .collect();
+    let mut links = Vec::new();
+    for leaf in 1..n_nodes {
+        links.push(link(leaf, 0));
+    }
+    let events = (1..=n_leaves)
+        .map(|leaf| TrafficEvent {
+            at_ms: u64::try_from(leaf)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(UPLINK_GAP_MS),
+            from: leaf,
+            dest: None,
+            hop_limit: 0,
+            payload: "hi".into(),
+        })
+        .collect();
+    let duration_ms = u64::try_from(n_nodes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(UPLINK_GAP_MS);
+    Scenario {
+        nodes,
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms,
+            events,
+        },
+    }
+}
+
+fn leaf_ids(n_leaves: usize) -> Vec<u32> {
+    (0..n_leaves)
+        .map(|i| u32::try_from(i).unwrap_or(u32::MAX).saturating_add(2))
+        .collect()
+}
+
+fn cap_kept(n_leaves: usize) -> Vec<u32> {
+    let ids = leaf_ids(n_leaves);
+    let skip = ids.len().saturating_sub(MAX_NEIGHBORS);
+    ids.into_iter().skip(skip).collect()
 }
 
 fn neighbor_nums(sim: &Sim) -> Vec<Vec<u32>> {
@@ -323,6 +376,72 @@ fn star12_respects_table_cap_without_self() {
     };
     assert_eq!(got, want);
     assert!(got.max_len <= MAX_NEIGHBORS);
+}
+
+#[test]
+fn eleven_direct_peers_cap_at_max_neighbors() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CapSnap {
+        hub_len: usize,
+        hub: Vec<u32>,
+        table_capacity: bool,
+        violations: Vec<Violation>,
+        truncated: bool,
+    }
+    struct Case {
+        name: &'static str,
+        n_leaves: usize,
+    }
+    let cases = [
+        Case {
+            name: "at_cap",
+            n_leaves: MAX_NEIGHBORS,
+        },
+        Case {
+            name: "cap_plus_one",
+            n_leaves: MAX_NEIGHBORS.saturating_add(1),
+        },
+    ];
+    let got: Vec<(&str, CapSnap)> = cases
+        .iter()
+        .map(|case| {
+            let (sim, violations) =
+                run_with_invariants(&uplink_star_staggered(case.n_leaves), 1).expect(case.name);
+            let hub = neighbor_nums(&sim).into_iter().next().unwrap_or_default();
+            let table_capacity = violations
+                .iter()
+                .any(|v| v.invariant == TickInvariant::TableCapacity);
+            (
+                case.name,
+                CapSnap {
+                    hub_len: hub.len(),
+                    hub,
+                    table_capacity,
+                    violations,
+                    truncated: sim.truncated(),
+                },
+            )
+        })
+        .collect();
+    let want: Vec<(&str, CapSnap)> = cases
+        .iter()
+        .map(|case| {
+            (
+                case.name,
+                CapSnap {
+                    hub_len: MAX_NEIGHBORS,
+                    hub: cap_kept(case.n_leaves),
+                    table_capacity: false,
+                    violations: Vec::new(),
+                    truncated: false,
+                },
+            )
+        })
+        .collect();
+    for (_, snap) in &got {
+        assert_eq!(snap.table_capacity, snap.hub_len > MAX_NEIGHBORS);
+    }
+    assert_eq!(got, want);
 }
 
 fn intervals(sim: &Sim) -> Vec<Vec<u32>> {
