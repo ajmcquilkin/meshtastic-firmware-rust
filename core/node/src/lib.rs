@@ -2192,8 +2192,8 @@ mod tests {
                 want: DeviceMetrics {
                     battery_level: mesh_data::USB_BATTERY_LEVEL,
                     voltage_mv: 0,
-                    channel_utilization_percent: 0,
-                    air_util_tx_percent: 0,
+                    channel_utilization_percent: 1,
+                    air_util_tx_percent: 1,
                     uptime_seconds: 30,
                 },
             },
@@ -2208,8 +2208,8 @@ mod tests {
                 want: DeviceMetrics {
                     battery_level: lipo_percent(3700),
                     voltage_mv: 3700,
-                    channel_utilization_percent: 0,
-                    air_util_tx_percent: 0,
+                    channel_utilization_percent: 1,
+                    air_util_tx_percent: 1,
                     uptime_seconds: 30,
                 },
             },

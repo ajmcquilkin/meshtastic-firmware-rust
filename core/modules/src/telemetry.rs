@@ -7,7 +7,7 @@ use mesh_data::{
 use mesh_router::Instant;
 use mesh_wire::Destination;
 
-use crate::broadcast::{Broadcast, BroadcastPolicy, PRIMARY_CHANNEL, PeriodicGates};
+use crate::broadcast::{Broadcast, BroadcastPolicy, BroadcastSkip, PRIMARY_CHANNEL, PeriodicGates};
 use crate::port::{PortEvent, PortGates, PortModule, PortTx};
 
 /// Stock 2.7.26 `Default.h:18` `default_telemetry_broadcast_interval_secs` CLIENT `60 * 60`.
@@ -97,21 +97,24 @@ impl PortModule for DeviceTelemetry {
                     .arm(now.saturating_add_millis(TELEMETRY_START_DELAY_MS));
                 None
             }
-            PortEvent::Tick => self
-                .broadcast
-                .allow_periodic(
-                    now,
-                    PeriodicGates {
-                        channel: gates.channel,
-                        channel_util_percent: gates.channel_util_percent,
-                        air_util_percent: gates.air_util_percent,
-                    },
-                )
-                .ok()
-                .map(|_| PortTx {
+            PortEvent::Tick => match self.broadcast.allow_periodic(
+                now,
+                PeriodicGates {
+                    channel: gates.channel,
+                    channel_util_percent: gates.channel_util_percent,
+                    air_util_percent: gates.air_util_percent,
+                },
+            ) {
+                Ok(()) => Some(PortTx {
                     dest: Destination::BROADCAST,
                     want_response: false,
                 }),
+                Err(BroadcastSkip::ChannelUtil | BroadcastSkip::AirUtil) => {
+                    self.broadcast.defer_util(now);
+                    None
+                }
+                Err(_) => None,
+            },
             PortEvent::Unknown { .. } => None,
         }
     }

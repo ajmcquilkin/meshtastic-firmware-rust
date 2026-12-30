@@ -7,7 +7,7 @@ use mesh_data::{
 use mesh_router::{Instant, Snr};
 use mesh_wire::{Destination, NodeNum};
 
-use crate::broadcast::{Broadcast, BroadcastPolicy, PRIMARY_CHANNEL, PeriodicGates};
+use crate::broadcast::{Broadcast, BroadcastPolicy, BroadcastSkip, PRIMARY_CHANNEL, PeriodicGates};
 use crate::neighbors::{NEIGHBOR_INTERVAL_SECS, NeighborEntry, NeighborHear, Neighbors};
 use crate::port::{PortEvent, PortGates, PortModule, PortTx};
 
@@ -175,19 +175,20 @@ impl PortModule for NeighborInfo {
                 None
             }
             PortEvent::Tick => {
-                if self
-                    .broadcast
-                    .allow_periodic(
-                        now,
-                        PeriodicGates {
-                            channel: gates.channel,
-                            channel_util_percent: gates.channel_util_percent,
-                            air_util_percent: gates.air_util_percent,
-                        },
-                    )
-                    .is_err()
-                {
-                    return None;
+                match self.broadcast.allow_periodic(
+                    now,
+                    PeriodicGates {
+                        channel: gates.channel,
+                        channel_util_percent: gates.channel_util_percent,
+                        air_util_percent: gates.air_util_percent,
+                    },
+                ) {
+                    Ok(()) => {}
+                    Err(BroadcastSkip::ChannelUtil | BroadcastSkip::AirUtil) => {
+                        self.broadcast.defer_util(now);
+                        return None;
+                    }
+                    Err(_) => return None,
                 }
                 self.neighbors.expire(now);
                 if self.neighbors.is_empty() {

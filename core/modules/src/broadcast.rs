@@ -142,6 +142,11 @@ impl Broadcast {
         Ok(())
     }
 
+    /// Stock `PositionModule.cpp:392` `RUNONCE_INTERVAL` after a polite util skip.
+    pub fn defer_util(&mut self, now: Instant) {
+        self.arm(now.saturating_add_millis(POSITION_RETRY_MS));
+    }
+
     pub fn allow_unicast(&self, now: Instant, gates: UnicastGates) -> Result<(), BroadcastSkip> {
         if gates.channel != self.policy.channel {
             return Err(BroadcastSkip::Channel);

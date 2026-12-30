@@ -114,7 +114,7 @@ fn directed_offline_unlink_table() {
             churn: &[],
             steps: &[Step::SendA(b"ab"), Step::SendB(b"ba"), Step::Until(10_000)],
             want_texts: &[(B, b"ab")],
-            want_tx_senders: &[(44, A), (192, B), (324, B)],
+            want_tx_senders: &[(44, A), (212, B), (648, B)],
             want_online: (true, true),
             want_links: &[(0, 1)],
         },
@@ -128,7 +128,7 @@ fn directed_offline_unlink_table() {
                 Step::Until(15_000),
             ],
             want_texts: &[(A, b"pong")],
-            want_tx_senders: &[(44, A), (5_000, B), (5_440, A), (5_704, B)],
+            want_tx_senders: &[(44, A), (5_000, B), (5_744, A), (6_429, B)],
             want_online: (true, true),
             want_links: &[(0, 1), (1, 0)],
         },
@@ -159,7 +159,7 @@ fn directed_offline_unlink_table() {
                 Step::Until(5_000),
             ],
             want_texts: &[(B, b"one"), (B, b"three")],
-            want_tx_senders: &[(44, A), (308, B), (836, A), (1_056, A), (3_088, A)],
+            want_tx_senders: &[(44, A), (612, B), (1_308, A), (3_000, A)],
             want_online: (true, true),
             want_links: &[(0, 1), (1, 0)],
         },
@@ -234,9 +234,9 @@ fn churny_asymmetric_event_log_hash_is_bit_identical() {
     assert_eq!(
         (a.hash, a.texts, a.tx_senders, a.online, a.links),
         (
-            EventLogHash::from_u64(0xfa7d_158a_d47f_2d35),
+            EventLogHash::from_u64(0xf8e3_43cd_683c_92fc),
             vec![(B, b"after-on".to_vec()), (B, b"after-link".to_vec()),],
-            vec![(44, A), (2_000, B), (3_308, A), (3_484, B), (7_000, A)],
+            vec![(44, A), (2_000, B), (3_308, A), (3_829, B), (7_000, A)],
             (true, true),
             vec![(0, 1)],
         )
