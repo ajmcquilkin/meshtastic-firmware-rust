@@ -80,6 +80,7 @@ fn kitchen_sink() -> Scenario {
                     from: 0,
                     dest: None,
                     hop_limit: 3,
+                    next_hop: None,
                     payload: "flood".into(),
                 },
                 TrafficEvent {
@@ -87,6 +88,7 @@ fn kitchen_sink() -> Scenario {
                     from: 0,
                     dest: Some(1),
                     hop_limit: 0,
+                    next_hop: None,
                     payload: "dm".into(),
                 },
             ],
@@ -124,6 +126,7 @@ fn pair() -> Scenario {
                 from: 0,
                 dest: None,
                 hop_limit: 3,
+                next_hop: None,
                 payload: "ping".into(),
             }],
         },
@@ -139,6 +142,7 @@ fn seeded_flood(seed: u32, n: usize, payload: &str, duration_ms: u64) -> Scenari
             from: 0,
             dest: None,
             hop_limit: 3,
+            next_hop: None,
             payload: payload.into(),
         }],
     };

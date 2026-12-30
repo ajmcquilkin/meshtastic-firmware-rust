@@ -356,6 +356,7 @@ fn gen_load(rng: &mut GenRng, n: usize, spec: GenSpec) -> LoadSchedule {
             from,
             dest,
             hop_limit: pick_copy(rng, &HOP_LIMITS, 3),
+            next_hop: None,
             payload: if dest.is_some() {
                 "dm".into()
             } else {
@@ -496,11 +497,16 @@ pub(crate) fn drop_node(scenario: &Scenario, idx: usize) -> Scenario {
                 None => None,
                 Some(d) => Some(remap_idx(d, idx)?),
             };
+            let next_hop = match e.next_hop {
+                None => None,
+                Some(n) => Some(remap_idx(n, idx)?),
+            };
             Some(TrafficEvent {
                 at_ms: e.at_ms,
                 from: remap_idx(e.from, idx)?,
                 dest,
                 hop_limit: e.hop_limit,
+                next_hop,
                 payload: e.payload.clone(),
             })
         })
@@ -825,6 +831,7 @@ mod tests {
                     from: 1,
                     dest: Some(2),
                     hop_limit: 3,
+                    next_hop: None,
                     payload: "dm".into(),
                 }],
             },
@@ -867,6 +874,7 @@ mod tests {
                     from: 0,
                     dest: None,
                     hop_limit: 3,
+                    next_hop: None,
                     payload: "flood".into(),
                 }],
             },

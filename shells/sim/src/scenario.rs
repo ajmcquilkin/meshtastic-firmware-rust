@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::clock::Churn;
 use crate::topology::{GeomGraph, GeomSpec};
 use crate::{
-    Destination, Hops, Instant, LocSource, NeighborInfoConfig, NodeNum, SavedPosition, SendError,
-    Sim, Snr, TelemetryConfig,
+    ChannelHash, Destination, Frame, Header, Hops, Instant, LocSource, NeighborInfoConfig, NodeNum,
+    PacketId, SavedPosition, SendError, Sim, Snr, TelemetryConfig,
 };
 
 const DEFAULT_PSK: &[u8] = &[1];
@@ -147,6 +147,8 @@ pub struct TrafficEvent {
         skip_serializing_if = "is_default_hop_limit"
     )]
     pub hop_limit: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_hop: Option<usize>,
     pub payload: String,
 }
 
@@ -365,14 +367,65 @@ impl Sim {
             if at > Instant::ZERO {
                 self.run_until(at);
             }
-            let dest = match event.dest {
-                None => Destination::BROADCAST,
-                Some(idx) => Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
-            };
-            let hop_limit = Hops::new(event.hop_limit).unwrap_or(Hops::DEFAULT);
-            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+            self.apply_traffic(event, at)?;
         }
         self.run_until(Instant::from_millis(load.duration_ms));
+        Ok(())
+    }
+
+    pub(crate) fn apply_traffic(
+        &mut self,
+        event: &TrafficEvent,
+        at: Instant,
+    ) -> Result<(), SendError> {
+        if let Some(next_idx) = event.next_hop {
+            return self.inject_named_next_hop(event, at, next_idx);
+        }
+        let dest = match event.dest {
+            None => Destination::BROADCAST,
+            Some(idx) => Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
+        };
+        let hop_limit = Hops::new(event.hop_limit).unwrap_or(Hops::DEFAULT);
+        self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+        Ok(())
+    }
+
+    fn inject_named_next_hop(
+        &mut self,
+        event: &TrafficEvent,
+        at: Instant,
+        next_idx: usize,
+    ) -> Result<(), SendError> {
+        let origin = self.node(event.from).ok_or(SendError::Dest)?.num();
+        let named = self.node(next_idx).ok_or(SendError::Dest)?.num();
+        let hop_limit = Hops::new(event.hop_limit).unwrap_or(Hops::DEFAULT);
+        let id = PacketId::new(u32::try_from(event.at_ms.saturating_add(1)).unwrap_or(1))
+            .unwrap_or(PacketId::ONE);
+        let frame = Frame::new(
+            &Header {
+                to: Destination::BROADCAST,
+                from: origin,
+                id: Some(id),
+                hop_limit,
+                hop_start: hop_limit,
+                want_ack: false,
+                via_mqtt: false,
+                channel: ChannelHash::new(8),
+                next_hop: Some(named.relay_byte()),
+                relay_node: None,
+            },
+            event.payload.as_bytes(),
+        )
+        .map_err(|_| SendError::PayloadTooLong)?;
+        let peers: Vec<(usize, Snr)> = self
+            .neighbors(event.from)
+            .iter()
+            .map(|link| (link.peer, link.snr))
+            .collect();
+        for (peer, snr) in peers {
+            self.note_rf_rx(peer, event.from, at);
+            self.inject_rx(peer, at, frame.as_bytes(), snr);
+        }
         Ok(())
     }
 }

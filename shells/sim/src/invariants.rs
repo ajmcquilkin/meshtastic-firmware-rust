@@ -21,6 +21,7 @@ pub enum TickInvariant {
     Truncated,
     HopLimit,
     RelayNode,
+    NextHop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,11 @@ pub enum ViolationDetail {
         got: u8,
         want: u8,
     },
+    NextHop {
+        packet_id: u32,
+        got: u8,
+        want: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +98,8 @@ fn detail_peer(detail: ViolationDetail) -> u32 {
         | ViolationDetail::TxAir { .. }
         | ViolationDetail::EventCap { .. } => 0,
         ViolationDetail::HopLimit { packet_id, .. }
-        | ViolationDetail::RelayNode { packet_id, .. } => packet_id,
+        | ViolationDetail::RelayNode { packet_id, .. }
+        | ViolationDetail::NextHop { packet_id, .. } => packet_id,
     }
 }
 
@@ -305,6 +312,36 @@ fn relay_node_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
     out
 }
 
+fn next_hop_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for tx in txs {
+        if tx.at > now {
+            continue;
+        }
+        let Some(nh) = tx.header.next_hop else {
+            continue;
+        };
+        if tx.sender == tx.header.from {
+            continue;
+        }
+        let want = tx.sender.relay_byte();
+        if nh == want {
+            continue;
+        }
+        out.push(Violation {
+            at_ms: tx.at.as_millis(),
+            node: tx.sender.get(),
+            invariant: TickInvariant::NextHop,
+            detail: ViolationDetail::NextHop {
+                packet_id: PacketId::to_wire(tx.header.id),
+                got: nh.get(),
+                want: want.get(),
+            },
+        });
+    }
+    out
+}
+
 impl Sim {
     pub fn check_invariants(&self, now: Instant) -> Vec<Violation> {
         self.check_invariants_inner(now, true)
@@ -314,6 +351,7 @@ impl Sim {
         let nums: Vec<NodeNum> = self.nodes.iter().map(|n| n.num()).collect();
         let mut out = hop_limit_violations(&self.txs, now);
         out.extend(relay_node_violations(&self.txs, now));
+        out.extend(next_hop_violations(&self.txs, now));
         if self.truncated {
             out.push(Violation {
                 at_ms: now.as_millis(),
@@ -381,12 +419,7 @@ impl Sim {
             if at > Instant::ZERO {
                 merge_unique(&mut violations, self.run_until_with_invariants(at));
             }
-            let dest = match event.dest {
-                None => crate::Destination::BROADCAST,
-                Some(idx) => crate::Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
-            };
-            let hop_limit = crate::Hops::new(event.hop_limit).unwrap_or(crate::Hops::DEFAULT);
-            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+            self.apply_traffic(event, at)?;
         }
         merge_unique(
             &mut violations,
@@ -878,6 +911,107 @@ mod tests {
                 (
                     case.name,
                     relay_node_violations(&case.txs, Instant::from_millis(case.now_ms)),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| (case.name, case.want.clone()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    fn logged_next_hop_tx(
+        at_ms: u64,
+        sender: u32,
+        origin: u32,
+        id: u32,
+        next_hop: Option<u8>,
+    ) -> LoggedTx {
+        let mut tx = logged_tx(at_ms, sender, origin, id, 2, 3);
+        tx.header.next_hop = next_hop.and_then(RelayByte::from_wire);
+        tx
+    }
+
+    fn next_hop_violation(at_ms: u64, node: u32, packet_id: u32, got: u8, want: u8) -> Violation {
+        Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::NextHop,
+            detail: ViolationDetail::NextHop {
+                packet_id,
+                got,
+                want,
+            },
+        }
+    }
+
+    #[test]
+    fn next_hop_table() {
+        struct Case {
+            name: &'static str,
+            now_ms: u64,
+            txs: Vec<LoggedTx>,
+            want: Vec<Violation>,
+        }
+        let named = n(2).relay_byte().get();
+        let bystander = n(3).relay_byte().get();
+        let cases = [
+            Case {
+                name: "origin_may_name",
+                now_ms: 1,
+                txs: vec![logged_next_hop_tx(0, 1, 1, 7, Some(named))],
+                want: Vec::new(),
+            },
+            Case {
+                name: "named_rewrites_to_flood",
+                now_ms: 20,
+                txs: vec![
+                    logged_next_hop_tx(0, 1, 1, 7, Some(named)),
+                    logged_next_hop_tx(10, 2, 1, 7, None),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "named_keeps_self",
+                now_ms: 20,
+                txs: vec![
+                    logged_next_hop_tx(0, 1, 1, 7, Some(named)),
+                    logged_next_hop_tx(10, 2, 1, 7, Some(named)),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "bystander_keeps_named",
+                now_ms: 20,
+                txs: vec![
+                    logged_next_hop_tx(0, 1, 1, 7, Some(named)),
+                    logged_next_hop_tx(10, 3, 1, 7, Some(named)),
+                ],
+                want: vec![next_hop_violation(10, 3, 7, named, bystander)],
+            },
+            Case {
+                name: "flood_relays_unset",
+                now_ms: 20,
+                txs: vec![
+                    logged_next_hop_tx(0, 1, 1, 7, None),
+                    logged_next_hop_tx(10, 3, 1, 7, None),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "future_tx_ignored",
+                now_ms: 5,
+                txs: vec![logged_next_hop_tx(10, 3, 1, 7, Some(named))],
+                want: Vec::new(),
+            },
+        ];
+        let got: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.name,
+                    next_hop_violations(&case.txs, Instant::from_millis(case.now_ms)),
                 )
             })
             .collect();

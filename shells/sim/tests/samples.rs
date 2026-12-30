@@ -125,6 +125,18 @@ fn flood(at_ms: u64, from: usize, payload: &str) -> TrafficEvent {
         from,
         dest: None,
         hop_limit: 3,
+        next_hop: None,
+        payload: payload.into(),
+    }
+}
+
+fn named(at_ms: u64, from: usize, next_hop: usize, payload: &str) -> TrafficEvent {
+    TrafficEvent {
+        at_ms,
+        from,
+        dest: None,
+        hop_limit: 3,
+        next_hop: Some(next_hop),
         payload: payload.into(),
     }
 }
@@ -329,7 +341,34 @@ fn nodeinfo_frequent() -> Scenario {
     }
 }
 
-fn samples() -> [(&'static str, Scenario); 8] {
+fn named_next_hop() -> Scenario {
+    let mut links = Vec::new();
+    links.extend(bidir(0, 1, 8));
+    links.extend(bidir(0, 2, 8));
+    Scenario {
+        nodes: vec![
+            node(1, NodeModules::default(), 0, 0),
+            node(2, NodeModules::default(), 10, 0),
+            node(3, NodeModules::default(), 20, 0),
+        ],
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 10_000,
+            events: vec![named(0, 0, 1, "named")],
+        },
+    }
+}
+
+fn named_y(next_hop: Option<usize>) -> Scenario {
+    let mut scenario = named_next_hop();
+    if let Some(event) = scenario.load.events.first_mut() {
+        event.next_hop = next_hop;
+    }
+    scenario
+}
+
+fn samples() -> [(&'static str, Scenario); 9] {
     [
         ("line.json", line()),
         ("dense.json", dense()),
@@ -339,6 +378,7 @@ fn samples() -> [(&'static str, Scenario); 8] {
         ("ni25.json", ni25()),
         ("ni50.json", ni50()),
         ("nodeinfo-frequent.json", nodeinfo_frequent()),
+        ("named-next-hop.json", named_next_hop()),
     ]
 }
 
@@ -391,6 +431,7 @@ struct MeshSnap {
     no_self: bool,
     within_cap: bool,
     neighbors: Option<Vec<Vec<u32>>>,
+    next_hop_relays: Vec<u32>,
 }
 
 fn pin_expire_neighbors(name: &str) -> bool {
@@ -399,6 +440,34 @@ fn pin_expire_neighbors(name: &str) -> bool {
 
 fn want_expire_neighbors(name: &str) -> Option<Vec<Vec<u32>>> {
     pin_expire_neighbors(name).then_some(vec![vec![], vec![1]])
+}
+
+fn origin_relays(sim: &Sim, origin: u32) -> Vec<u32> {
+    let mut senders: Vec<u32> = sim
+        .txs
+        .iter()
+        .filter(|t| t.header.from.get() == origin && t.sender.get() != origin)
+        .map(|t| t.sender.get())
+        .collect();
+    senders.sort_unstable();
+    senders.dedup();
+    senders
+}
+
+fn next_hop_relays(sim: &Sim, scenario: &Scenario) -> Vec<u32> {
+    let mut senders = Vec::new();
+    for event in &scenario.load.events {
+        let Some(_) = event.next_hop else {
+            continue;
+        };
+        let Some(origin) = scenario.nodes.get(event.from).map(|n| n.id) else {
+            continue;
+        };
+        senders.extend(origin_relays(sim, origin));
+    }
+    senders.sort_unstable();
+    senders.dedup();
+    senders
 }
 
 fn mesh_snap(name: &'static str, seed: u32, scenario: &Scenario) -> Option<MeshSnap> {
@@ -411,7 +480,16 @@ fn mesh_snap(name: &'static str, seed: u32, scenario: &Scenario) -> Option<MeshS
         no_self: no_self(&neighbors),
         within_cap: within_cap(&neighbors),
         neighbors: pin_expire_neighbors(name).then_some(neighbors),
+        next_hop_relays: next_hop_relays(&sim, scenario),
     })
+}
+
+fn want_relays(name: &str) -> Vec<u32> {
+    if name == "named-next-hop.json" {
+        vec![2]
+    } else {
+        Vec::new()
+    }
 }
 
 fn want_snap(name: &'static str, seed: u32) -> MeshSnap {
@@ -422,7 +500,65 @@ fn want_snap(name: &'static str, seed: u32) -> MeshSnap {
         no_self: true,
         within_cap: true,
         neighbors: want_expire_neighbors(name),
+        next_hop_relays: want_relays(name),
     }
+}
+
+#[test]
+fn named_next_hop_only_named_relays() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snap {
+        name: &'static str,
+        relays: Vec<u32>,
+        kinds: Vec<TickInvariant>,
+    }
+    struct Case {
+        name: &'static str,
+        next_hop: Option<usize>,
+        want: Snap,
+    }
+    let cases = [
+        Case {
+            name: "flood",
+            next_hop: None,
+            want: Snap {
+                name: "flood",
+                relays: vec![2, 3],
+                kinds: Vec::new(),
+            },
+        },
+        Case {
+            name: "named_b",
+            next_hop: Some(1),
+            want: Snap {
+                name: "named_b",
+                relays: vec![2],
+                kinds: Vec::new(),
+            },
+        },
+        Case {
+            name: "named_c",
+            next_hop: Some(2),
+            want: Snap {
+                name: "named_c",
+                relays: vec![3],
+                kinds: Vec::new(),
+            },
+        },
+    ];
+    let got: Vec<Snap> = cases
+        .iter()
+        .map(|case| {
+            let (sim, violations) = run_sample(&named_y(case.next_hop), 1).expect(case.name);
+            Snap {
+                name: case.name,
+                relays: origin_relays(&sim, 1),
+                kinds: protocol_kinds(&violations),
+            }
+        })
+        .collect();
+    let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
 }
 
 #[test]

@@ -151,6 +151,7 @@ fn uplink_star_staggered(n_leaves: usize) -> Scenario {
             from: leaf,
             dest: None,
             hop_limit: 0,
+            next_hop: None,
             payload: "hi".into(),
         })
         .collect();
@@ -572,6 +573,7 @@ fn flood_line() -> Scenario {
                 from: 0,
                 dest: None,
                 hop_limit: 3,
+                next_hop: None,
                 payload: "ping".into(),
             }],
         },
@@ -796,6 +798,123 @@ fn relay_node_wire_table() {
                 name: case.name,
                 kinds: protocol_kinds(&check),
                 stamps,
+                violations: check,
+            }
+        })
+        .collect();
+    let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
+}
+
+fn named_y(next_hop: usize) -> Scenario {
+    let mut links = Vec::new();
+    links.extend(bidir(0, 1));
+    links.extend(bidir(0, 2));
+    Scenario {
+        nodes: vec![
+            node(1, NodeModules::default()),
+            node(2, NodeModules::default()),
+            node(3, NodeModules::default()),
+        ],
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 10_000,
+            events: vec![TrafficEvent {
+                at_ms: 0,
+                from: 0,
+                dest: None,
+                hop_limit: 3,
+                next_hop: Some(next_hop),
+                payload: "named".into(),
+            }],
+        },
+    }
+}
+
+fn inject_next_hop_tx(sender: u32, origin: u32, id: u32, next_hop: Option<u8>) -> LoggedTx {
+    let mut tx = inject_tx(sender, origin, id, 2, 3);
+    tx.header.next_hop = next_hop.and_then(RelayByte::from_wire);
+    tx
+}
+
+#[test]
+fn next_hop_wire_table() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snap {
+        name: &'static str,
+        kinds: Vec<TickInvariant>,
+        relays: Vec<u32>,
+        violations: Vec<Violation>,
+    }
+    struct Case {
+        name: &'static str,
+        inject: Option<u8>,
+        want: Snap,
+    }
+    let named = n(2).relay_byte().get();
+    let cases = [
+        Case {
+            name: "named_b_only",
+            inject: None,
+            want: Snap {
+                name: "named_b_only",
+                kinds: Vec::new(),
+                relays: vec![2],
+                violations: Vec::new(),
+            },
+        },
+        Case {
+            name: "bystander_keeps_named",
+            inject: Some(named),
+            want: Snap {
+                name: "bystander_keeps_named",
+                kinds: vec![TickInvariant::NextHop],
+                relays: vec![2, 3],
+                violations: vec![Violation {
+                    at_ms: 1,
+                    node: 3,
+                    invariant: TickInvariant::NextHop,
+                    detail: ViolationDetail::NextHop {
+                        packet_id: 9,
+                        got: named,
+                        want: 3,
+                    },
+                }],
+            },
+        },
+    ];
+    let got: Vec<Snap> = cases
+        .iter()
+        .map(|case| {
+            let (mut sim, violations) = run_with_invariants(&named_y(1), 1).expect(case.name);
+            if let Some(next_hop) = case.inject {
+                sim.txs.push(inject_next_hop_tx(3, 1, 9, Some(next_hop)));
+            }
+            let mut relays: Vec<u32> = sim
+                .txs
+                .iter()
+                .filter(|t| t.header.from == n(1) && t.sender != n(1))
+                .map(|t| t.sender.get())
+                .collect();
+            relays.sort_unstable();
+            relays.dedup();
+            let check: Vec<Violation> = if case.inject.is_some() {
+                sim.check_invariants(Instant::from_millis(1))
+                    .into_iter()
+                    .filter(|v| v.invariant == TickInvariant::NextHop)
+                    .collect()
+            } else {
+                violations
+                    .iter()
+                    .filter(|v| v.invariant == TickInvariant::NextHop)
+                    .cloned()
+                    .collect()
+            };
+            Snap {
+                name: case.name,
+                kinds: protocol_kinds(&check),
+                relays,
                 violations: check,
             }
         })
