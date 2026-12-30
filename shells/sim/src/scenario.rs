@@ -403,14 +403,17 @@ impl Sim {
             Some(idx) => Destination::from(self.node(idx).ok_or(SendError::Dest)?.num()),
         };
         let hop_limit = Hops::new(event.hop_limit).unwrap_or(Hops::DEFAULT);
-        if event.want_ack {
+        let result = if event.want_ack {
             let mut msg = Outgoing::text(dest, hop_limit, event.payload.as_bytes());
             msg.want_ack = true;
-            self.send(event.from, at, &msg)?;
+            self.send(event.from, at, &msg)
         } else {
-            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())?;
+            self.send_text(event.from, at, dest, hop_limit, event.payload.as_bytes())
+        };
+        match result {
+            Ok(_) | Err(SendError::Airtime | SendError::QueueFull) => Ok(()),
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
     fn inject_adversarial(
