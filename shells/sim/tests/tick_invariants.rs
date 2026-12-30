@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_sim::{
-    Churn, Instant, LoadSchedule, MAX_NEIGHBORS, NodeModules, Scenario, ScenarioLink, ScenarioNode,
-    Sim, Snr, TickInvariant, TrafficEvent, Violation, max_age_ms, run_with_invariants,
+    ChannelHash, Churn, Destination, Header, Hops, Instant, LoadSchedule, LoggedTx, MAX_NEIGHBORS,
+    NodeModules, NodeNum, PacketId, Scenario, ScenarioLink, ScenarioNode, Sim, Snr, TickInvariant,
+    TrafficEvent, Violation, ViolationDetail, max_age_ms, protocol_kinds, run_with_invariants,
 };
 
 fn armed() -> NodeModules {
@@ -549,6 +550,150 @@ fn junk_inject_rx_is_not_a_ghost() {
     sim.inject_rx(0, Instant::from_millis(1), &[], Snr::from_db(8));
     let got = sim.check_invariants(Instant::from_millis(1));
     assert_eq!(got, Vec::<Violation>::new());
+}
+
+fn flood_line() -> Scenario {
+    let mut links = Vec::new();
+    links.extend(bidir(0, 1));
+    links.extend(bidir(1, 2));
+    let hop = NodeModules {
+        hop_limit: Some(3),
+        ..NodeModules::default()
+    };
+    Scenario {
+        nodes: vec![node(1, hop), node(2, hop), node(3, hop)],
+        links,
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 20_000,
+            events: vec![TrafficEvent {
+                at_ms: 0,
+                from: 0,
+                dest: None,
+                hop_limit: 3,
+                payload: "ping".into(),
+            }],
+        },
+    }
+}
+
+fn n(v: u32) -> NodeNum {
+    NodeNum::new(v).unwrap_or(NodeNum::ONE)
+}
+
+fn inject_tx(sender: u32, origin: u32, id: u32, hop_limit: u8, hop_start: u8) -> LoggedTx {
+    LoggedTx {
+        at: Instant::from_millis(1),
+        sender: n(sender),
+        header: Header {
+            to: Destination::BROADCAST,
+            from: n(origin),
+            id: PacketId::new(id),
+            hop_limit: Hops::from_bits(hop_limit),
+            hop_start: Hops::from_bits(hop_start),
+            want_ack: false,
+            via_mqtt: false,
+            channel: ChannelHash::new(8),
+            next_hop: None,
+            relay_node: None,
+        },
+        hop_limit,
+        hop_start,
+        airtime_ms: 1,
+        portnum: None,
+    }
+}
+
+#[test]
+fn hop_limit_wire_table() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snap {
+        name: &'static str,
+        kinds: Vec<TickInvariant>,
+        hop_increased: bool,
+        hops: Vec<(u32, u8, u8)>,
+        violations: Vec<Violation>,
+    }
+    struct Case {
+        name: &'static str,
+        inject: Option<(u8, u8)>,
+        want: Snap,
+    }
+    let chain_hops = vec![(1, 3, 3), (2, 2, 3), (3, 1, 3)];
+    let cases = [
+        Case {
+            name: "multi_hop_decrement",
+            inject: None,
+            want: Snap {
+                name: "multi_hop_decrement",
+                kinds: Vec::new(),
+                hop_increased: false,
+                hops: chain_hops.clone(),
+                violations: Vec::new(),
+            },
+        },
+        Case {
+            name: "over_start",
+            inject: Some((4, 3)),
+            want: Snap {
+                name: "over_start",
+                kinds: vec![TickInvariant::HopLimit],
+                hop_increased: true,
+                hops: {
+                    let mut hops = chain_hops;
+                    hops.push((2, 4, 3));
+                    hops
+                },
+                violations: vec![Violation {
+                    at_ms: 1,
+                    node: 2,
+                    invariant: TickInvariant::HopLimit,
+                    detail: ViolationDetail::HopLimit {
+                        packet_id: 9,
+                        hop_limit: 4,
+                        hop_start: 3,
+                        prev_limit: None,
+                    },
+                }],
+            },
+        },
+    ];
+    let got: Vec<Snap> = cases
+        .iter()
+        .map(|case| {
+            let (mut sim, violations) = run_with_invariants(&flood_line(), 1).expect(case.name);
+            if let Some((hop_limit, hop_start)) = case.inject {
+                sim.txs.push(inject_tx(2, 1, 9, hop_limit, hop_start));
+            }
+            let hops: Vec<(u32, u8, u8)> = sim
+                .txs
+                .iter()
+                .filter(|t| t.header.from == n(1))
+                .map(|t| (t.sender.get(), t.hop_limit, t.hop_start))
+                .collect();
+            let check: Vec<Violation> = if case.inject.is_some() {
+                sim.check_invariants(Instant::from_millis(1))
+                    .into_iter()
+                    .filter(|v| v.invariant == TickInvariant::HopLimit)
+                    .collect()
+            } else {
+                violations
+                    .iter()
+                    .filter(|v| v.invariant == TickInvariant::HopLimit)
+                    .cloned()
+                    .collect()
+            };
+            Snap {
+                name: case.name,
+                kinds: protocol_kinds(&check),
+                hop_increased: sim.hop_limit_increased(),
+                hops,
+                violations: check,
+            }
+        })
+        .collect();
+    let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
 }
 
 #[test]
