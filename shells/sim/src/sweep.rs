@@ -89,6 +89,7 @@ pub struct CurvePoint {
     pub airtime_ms: u64,
     pub p95_ms: Option<u64>,
     pub beyond: u64,
+    pub miss_silent: u64,
     pub dups: u64,
     pub tx_max: u64,
     pub tx_bound: u64,
@@ -133,6 +134,7 @@ impl CurvePoint {
             airtime_ms: agg.airtime_ms,
             p95_ms: agg.latency_p95_ms,
             beyond: agg.beyond,
+            miss_silent: agg.miss_silent,
             dups: agg.dups,
             tx_max: agg.tx_max,
             tx_bound,
@@ -151,6 +153,7 @@ impl CurvePoint {
             airtime_ms: 0,
             p95_ms: None,
             beyond: 0,
+            miss_silent: 0,
             dups: 0,
             tx_max: 0,
             tx_bound,
@@ -175,6 +178,7 @@ pub struct AggMetrics {
     pub hop_deliv: u64,
     pub miss_coll: u64,
     pub miss_loss: u64,
+    pub miss_silent: u64,
     pub beyond: u64,
     pub tx_total: u64,
     pub tx_max: u64,
@@ -201,7 +205,7 @@ impl AggMetrics {
     }
 
     pub fn markdown_header() -> &'static str {
-        "| config | n | seed | loss% | hop_deliv | hop_ball | hop‰ | miss_coll | miss_loss | tx | air_ms | tx_max | p50_ms | p95_ms | dups | beyond | storms | util‰ | node_util_max‰ | polite | duty | blocked | trunc |"
+        "| config | n | seed | loss% | hop_deliv | hop_ball | hop‰ | miss_coll | miss_loss | miss_silent | tx | air_ms | tx_max | p50_ms | p95_ms | dups | beyond | storms | util‰ | node_util_max‰ | polite | duty | blocked | trunc |"
     }
 
     pub fn markdown_row(&self, config: &str, n: usize, seed: u32, loss: u8) -> String {
@@ -212,7 +216,7 @@ impl AggMetrics {
             }
         }
         format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             config,
             n,
             seed,
@@ -222,6 +226,7 @@ impl AggMetrics {
             self.hop_permille(),
             self.miss_coll,
             self.miss_loss,
+            self.miss_silent,
             self.tx_total,
             self.airtime_ms,
             self.tx_max,
@@ -252,6 +257,7 @@ impl AggMetrics {
             hop_deliv: u64::from(metrics.hop_delivery_numer),
             miss_coll: u64::try_from(metrics.miss_collision).unwrap_or(u64::MAX),
             miss_loss: u64::try_from(metrics.miss_loss).unwrap_or(u64::MAX),
+            miss_silent: u64::try_from(metrics.miss_silent).unwrap_or(u64::MAX),
             beyond: u64::try_from(metrics.beyond_hop_delivered).unwrap_or(u64::MAX),
             tx_total: metrics.flood_tx_total,
             tx_max: metrics.flood_tx_max(),
@@ -377,6 +383,7 @@ pub fn aggregate_curve_points(points: &[CurvePoint]) -> Option<CurvePoint> {
         airtime_ms: mean_u64(&airs).unwrap_or(0),
         p95_ms: mean_u64(&p95s),
         beyond: points.iter().map(|p| p.beyond).max().unwrap_or(0),
+        miss_silent: points.iter().map(|p| p.miss_silent).max().unwrap_or(0),
         dups: points.iter().map(|p| p.dups).max().unwrap_or(0),
         tx_max: points.iter().map(|p| p.tx_max).max().unwrap_or(0),
         tx_bound: first.tx_bound,
@@ -492,6 +499,7 @@ fn aggregate(
     let mut hop_deliv = 0u64;
     let mut miss_coll = 0u64;
     let mut miss_loss = 0u64;
+    let mut miss_silent = 0u64;
     let mut beyond = 0u64;
     let mut tx_total = 0u64;
     let mut tx_max = 0u64;
@@ -503,6 +511,7 @@ fn aggregate(
         hop_deliv = hop_deliv.saturating_add(u64::from(m.hop_delivery_numer));
         miss_coll = miss_coll.saturating_add(u64::try_from(m.miss_collision).unwrap_or(0));
         miss_loss = miss_loss.saturating_add(u64::try_from(m.miss_loss).unwrap_or(0));
+        miss_silent = miss_silent.saturating_add(u64::try_from(m.miss_silent).unwrap_or(0));
         beyond = beyond.saturating_add(u64::try_from(m.beyond_hop_delivered).unwrap_or(0));
         tx_total = tx_total.saturating_add(m.flood_tx_total);
         tx_max = tx_max.max(m.flood_tx_max());
@@ -544,6 +553,7 @@ fn aggregate(
         hop_deliv,
         miss_coll,
         miss_loss,
+        miss_silent,
         beyond,
         tx_total,
         tx_max,
@@ -630,6 +640,7 @@ pub struct CompareFp {
     pub hop_ball: u64,
     pub miss_coll: u64,
     pub miss_loss: u64,
+    pub miss_silent: u64,
     pub tx_total: u64,
     pub airtime_ms: u64,
     pub p50: Option<u64>,
@@ -647,6 +658,7 @@ impl AggMetrics {
             hop_ball: self.hop_ball,
             miss_coll: self.miss_coll,
             miss_loss: self.miss_loss,
+            miss_silent: self.miss_silent,
             tx_total: self.tx_total,
             airtime_ms: self.airtime_ms,
             p50: self.latency_p50_ms,
@@ -997,6 +1009,7 @@ mod tests {
                 airtime_ms: 0,
                 p95_ms: None,
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1075,6 +1088,7 @@ mod tests {
                 airtime_ms: 100,
                 p95_ms: Some(5),
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1142,6 +1156,7 @@ mod tests {
         struct Case {
             name: &'static str,
             beyond: u64,
+            miss_silent: u64,
             dups: u64,
             truncated: bool,
             tx_max: u64,
@@ -1152,6 +1167,7 @@ mod tests {
             Case {
                 name: "clean",
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 truncated: false,
                 tx_max: 1,
@@ -1166,6 +1182,7 @@ mod tests {
             Case {
                 name: "retry_ok",
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 truncated: false,
                 tx_max: 2,
@@ -1180,6 +1197,7 @@ mod tests {
             Case {
                 name: "storm_dups",
                 beyond: 0,
+                miss_silent: 0,
                 dups: 3,
                 truncated: false,
                 tx_max: 1,
@@ -1194,6 +1212,7 @@ mod tests {
             Case {
                 name: "beyond",
                 beyond: 1,
+                miss_silent: 0,
                 dups: 0,
                 truncated: false,
                 tx_max: 1,
@@ -1208,6 +1227,7 @@ mod tests {
             Case {
                 name: "hop_upgrade_after_tx",
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 truncated: false,
                 tx_max: 2,
@@ -1222,6 +1242,7 @@ mod tests {
             Case {
                 name: "unbounded_tx",
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 truncated: false,
                 tx_max: 4,
@@ -1242,6 +1263,7 @@ mod tests {
                 airtime_ms: 0,
                 p95_ms: None,
                 beyond: case.beyond,
+                miss_silent: case.miss_silent,
                 dups: case.dups,
                 tx_max: case.tx_max,
                 tx_bound: case.tx_bound,
@@ -1495,6 +1517,7 @@ mod tests {
                 airtime_ms: air,
                 p95_ms: p95,
                 beyond,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1534,6 +1557,7 @@ mod tests {
                     airtime_ms: 200,
                     p95_ms: Some(20),
                     beyond: 1,
+                    miss_silent: 0,
                     dups: 0,
                     tx_max: 1,
                     tx_bound: 1,
@@ -1564,6 +1588,7 @@ mod tests {
                 airtime_ms: 0,
                 p95_ms: None,
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1579,6 +1604,7 @@ mod tests {
                 airtime_ms: 0,
                 p95_ms: None,
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1594,6 +1620,7 @@ mod tests {
                 airtime_ms: 0,
                 p95_ms: None,
                 beyond: 0,
+                miss_silent: 0,
                 dups: 0,
                 tx_max: 1,
                 tx_bound: 1,
@@ -1750,6 +1777,7 @@ mod tests {
             hop_ball: 10,
             miss_coll: 0,
             miss_loss: 0,
+            miss_silent: 0,
             tx_total: 1,
             airtime_ms: 1,
             p50: Some(1),
@@ -1769,6 +1797,7 @@ mod tests {
             airtime_ms: 0,
             p95_ms: None,
             beyond: 0,
+            miss_silent: 0,
             dups: 0,
             tx_max: 1,
             tx_bound: 1,
