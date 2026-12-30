@@ -525,18 +525,11 @@ fn want_relays(name: &str) -> Vec<u32> {
     }
 }
 
-fn want_kinds(name: &str, seed: u32) -> Vec<TickInvariant> {
-    match (name, seed) {
-        ("ni25.json", 7 | 99 | 256) => vec![TickInvariant::AirtimeBudget],
-        _ => Vec::new(),
-    }
-}
-
 fn want_snap(name: &'static str, seed: u32) -> MeshSnap {
     MeshSnap {
         name,
         seed,
-        kinds: want_kinds(name, seed),
+        kinds: Vec::new(),
         no_self: true,
         within_cap: true,
         neighbors: want_expire_neighbors(name),

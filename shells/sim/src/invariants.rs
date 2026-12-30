@@ -122,12 +122,30 @@ pub(crate) fn merge_unique(dst: &mut Vec<Violation>, extra: Vec<Violation>) {
     }
 }
 
+/// Stock 2.7.26 `FloodingRouter.cpp:22` relays and `airtime.cpp:134` US
+/// `isTxAllowedAirUtil` are ungated. `AIRTIME_LIMIT_PERCENT` is `Node::send`.
+fn is_gated_originate(tx: &LoggedTx) -> bool {
+    if tx.sender != tx.header.from {
+        return false;
+    }
+    !matches!(
+        tx.portnum,
+        Some(
+            PortNum::NODEINFO_APP
+                | PortNum::POSITION_APP
+                | PortNum::TELEMETRY_APP
+                | PortNum::NEIGHBORINFO_APP
+                | PortNum::ROUTING_APP
+        )
+    )
+}
+
 pub(crate) fn tx_used_ms(txs: &[LoggedTx], sender: NodeNum, now: Instant) -> u64 {
     let now_ms = now.as_millis();
     let start = now_ms.saturating_sub(UTIL_WINDOW_MS);
     let mut used = 0u64;
     for tx in txs {
-        if tx.sender != sender {
+        if tx.sender != sender || !is_gated_originate(tx) {
             continue;
         }
         let tx_start = tx.at.as_millis();
@@ -755,6 +773,134 @@ mod tests {
             .map(|(used, _)| (*used, tx_percent(*used)))
             .collect();
         assert_eq!(got, cases);
+    }
+
+    fn used_tx(
+        at_ms: u64,
+        sender: u32,
+        origin: u32,
+        airtime_ms: u32,
+        portnum: Option<PortNum>,
+    ) -> LoggedTx {
+        LoggedTx {
+            at: Instant::from_millis(at_ms),
+            sender: n(sender),
+            header: Header {
+                to: Destination::BROADCAST,
+                from: n(origin),
+                id: PacketId::new(1),
+                hop_limit: Hops::from_bits(3),
+                hop_start: Hops::from_bits(3),
+                want_ack: false,
+                via_mqtt: false,
+                channel: ChannelHash::new(8),
+                next_hop: None,
+                relay_node: None,
+            },
+            hop_limit: 3,
+            hop_start: 3,
+            airtime_ms,
+            portnum,
+        }
+    }
+
+    #[test]
+    fn gated_tx_used_ms_table() {
+        struct Case {
+            name: &'static str,
+            txs: Vec<LoggedTx>,
+            sender: u32,
+            now_ms: u64,
+            want: u64,
+        }
+        let now_ms = UTIL_WINDOW_MS;
+        let cases = [
+            Case {
+                name: "text_originate_counts",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::TEXT_MESSAGE_APP))],
+                sender: 1,
+                now_ms,
+                want: 1_000,
+            },
+            Case {
+                name: "unknown_port_originate_counts",
+                txs: vec![used_tx(0, 1, 1, 1_000, None)],
+                sender: 1,
+                now_ms,
+                want: 1_000,
+            },
+            Case {
+                name: "nodeinfo_originate_skipped",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::NODEINFO_APP))],
+                sender: 1,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "neighborinfo_originate_skipped",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::NEIGHBORINFO_APP))],
+                sender: 1,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "telemetry_originate_skipped",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::TELEMETRY_APP))],
+                sender: 1,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "position_originate_skipped",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::POSITION_APP))],
+                sender: 1,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "routing_ack_originate_skipped",
+                txs: vec![used_tx(0, 1, 1, 1_000, Some(PortNum::ROUTING_APP))],
+                sender: 1,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "text_relay_skipped",
+                txs: vec![used_tx(0, 2, 1, 1_000, Some(PortNum::TEXT_MESSAGE_APP))],
+                sender: 2,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "nodeinfo_relay_skipped",
+                txs: vec![used_tx(0, 2, 1, 1_000, Some(PortNum::NODEINFO_APP))],
+                sender: 2,
+                now_ms,
+                want: 0,
+            },
+            Case {
+                name: "mix_counts_gated_text_only",
+                txs: vec![
+                    used_tx(0, 1, 1, 500, Some(PortNum::TEXT_MESSAGE_APP)),
+                    used_tx(10, 1, 1, 700, Some(PortNum::NODEINFO_APP)),
+                    used_tx(20, 1, 3, 900, Some(PortNum::TEXT_MESSAGE_APP)),
+                ],
+                sender: 1,
+                now_ms,
+                want: 500,
+            },
+        ];
+        let got: Vec<(&str, u64)> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.name,
+                    tx_used_ms(&case.txs, n(case.sender), Instant::from_millis(case.now_ms)),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, u64)> = cases.iter().map(|case| (case.name, case.want)).collect();
+        assert_eq!(got, want);
     }
 
     fn logged_tx(
