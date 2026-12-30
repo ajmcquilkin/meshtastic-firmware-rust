@@ -556,3 +556,34 @@ Stock isTxAllowedAirUtil is always true when myRegion->dutyCycle is 100
 (US). We omit the periodic air-util gate (BroadcastPolicy::TELEMETRY
 periodic_air_util_percent = None). Polite 25% channel util still applies.
 """
+
+[[divergences]]
+name = "channel_util_32_packet_ring"
+baseline = "2.7.26"
+baseline_file = "src/airtime.cpp"
+baseline_line = 41
+develop_file = "src/airtime.cpp"
+develop_line = 57
+rationale = """
+Stock channelUtilization is 6 bins of 10 s that accumulate every
+logAirtime (TX, RX, RX_ALL) and percent is sum / 60000 * 100. Router
+air[] is a 32-sample packet FIFO over UTIL_WINDOW_MS (60 s). One sample
+per hear/TX, overwrite not accumulate. LongFast airtime_ms(255) = 748,
+so 32 max frames = 23936 ms = 39% and the integer 40% gate cannot trip
+on real frames. Stock 6x10s bins have no packet cap.
+"""
+
+[[divergences]]
+name = "originate_40_on_client_send"
+baseline = "2.7.26"
+baseline_file = "src/modules/NodeInfoModule.cpp"
+baseline_line = 142
+develop_file = "src/modules/NodeInfoModule.cpp"
+develop_line = 154
+rationale = """
+Stock isTxAllowedChannelUtil(false) (40%) is NodeInfo allocReply only.
+Phone sendToMesh / relays are ungated. Node::send uses
+channel_util_percent >= AIRTIME_LIMIT_PERCENT (40); port-module
+originates pass limit_airtime=false. NodeInfo periodic has
+periodic_channel_util_percent = None.
+"""
