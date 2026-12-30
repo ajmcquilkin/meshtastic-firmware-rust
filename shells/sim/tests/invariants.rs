@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use mesh_data::decode_routing;
 use mesh_sim::{
-    ACK_RETRIES, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, NodeNum, Outgoing,
-    PacketId, PortNum, RoutingError, ScaleSpec, Sim, Snr, geometric_topology, hop_distances,
-    receive_hop_budget,
+    ACK_RETRIES, Churn, Data, Destination, GeomGraph, GeomSpec, Hops, Instant, Metrics, NodeNum,
+    Outgoing, PacketId, PortNum, RoutingError, ScaleSpec, Sim, Snr, geometric_topology,
+    hop_distances, receive_hop_budget,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,16 +87,15 @@ fn hop_ball_of(spec: ScaleSpec) -> usize {
         .count()
 }
 
-fn first_hop_ball(spec: ScaleSpec) -> Option<usize> {
+fn first_one_hop(spec: ScaleSpec) -> Option<usize> {
     let graph = GeomGraph::generate(spec.geom);
     let dist = hop_distances(&graph.adjacency(), spec.source);
-    let hops = receive_hop_budget(spec.hop_limit);
     dist.iter().enumerate().find_map(|(i, d)| {
         if i == spec.source {
             return None;
         }
-        match d {
-            Some(x) if *x >= 1 && *x <= hops => Some(i),
+        match *d {
+            Some(1) => Some(i),
             _ => None,
         }
     })
@@ -241,6 +240,89 @@ fn chain3_flood(hop: u8) -> ChainFlood {
     }
 }
 
+fn expected_dm_outcome(
+    loss_percent: u8,
+    dest_hops: Option<u32>,
+    dest_online: bool,
+    actual: AckEnd,
+) -> AckEnd {
+    if loss_percent == 0 && dest_hops == Some(1) && dest_online {
+        AckEnd::Ack
+    } else {
+        match actual {
+            AckEnd::Ack | AckEnd::MaxRetransmit => actual,
+            AckEnd::Other => AckEnd::MaxRetransmit,
+        }
+    }
+}
+
+fn dm_text(dest: Destination, hop_limit: Hops) -> Outgoing<'static> {
+    Outgoing {
+        dest,
+        hop_limit,
+        want_ack: true,
+        channel: 0,
+        id: None,
+        data: Data {
+            portnum: PortNum::TEXT_MESSAGE_APP,
+            payload: b"dm",
+            bitfield: Some(2),
+            ..Data::default()
+        },
+    }
+}
+
+fn routing_end(sim: &Sim, origin: NodeNum, dest: NodeNum, id: PacketId) -> AckEnd {
+    let mut outcome = AckEnd::Other;
+    for d in &sim.deliveries {
+        if d.node != origin {
+            continue;
+        }
+        let Ok(data) = Data::decode(&d.plaintext) else {
+            continue;
+        };
+        if data.portnum != PortNum::ROUTING_APP || data.request_id != id.get() {
+            continue;
+        }
+        match decode_routing(data.payload) {
+            Ok(RoutingError::None) if d.header.from == dest || d.header.from == origin => {
+                outcome = AckEnd::Ack;
+            }
+            Ok(RoutingError::MaxRetransmit) if outcome != AckEnd::Ack => {
+                outcome = AckEnd::MaxRetransmit;
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+fn dm_actual(sim: &Sim, origin: NodeNum, dest: NodeNum, id: PacketId, until: Instant) -> DmCheck {
+    DmCheck {
+        outcome: routing_end(sim, origin, dest, id),
+        origin_txs: sim
+            .flood_txs(origin, id)
+            .filter(|t| t.sender == origin)
+            .count(),
+        drained: sim.queues_drained(until),
+    }
+}
+
+fn dm_want(
+    actual: DmCheck,
+    loss_percent: u8,
+    dest_hops: Option<u32>,
+    dest_online: bool,
+) -> DmCheck {
+    DmCheck {
+        outcome: expected_dm_outcome(loss_percent, dest_hops, dest_online, actual.outcome),
+        origin_txs: actual
+            .origin_txs
+            .clamp(1, usize::from(ACK_RETRIES).saturating_add(1)),
+        drained: true,
+    }
+}
+
 fn dm_fail() -> (DmCheck, DmCheck) {
     (
         DmCheck {
@@ -257,7 +339,7 @@ fn dm_fail() -> (DmCheck, DmCheck) {
 }
 
 fn dm_pair(spec: ScaleSpec) -> (DmCheck, DmCheck) {
-    let Some(dest) = first_hop_ball(spec) else {
+    let Some(dest) = first_one_hop(spec) else {
         return dm_fail();
     };
     let mut sim = geometric_topology(spec.geom);
@@ -265,61 +347,56 @@ fn dm_pair(spec: ScaleSpec) -> (DmCheck, DmCheck) {
     let Some(dest_num) = sim.node(dest).map(|n| n.num()) else {
         return dm_fail();
     };
-    let msg = Outgoing {
-        dest: Destination::from(dest_num),
-        hop_limit: spec.hop_limit,
-        want_ack: true,
-        channel: 0,
-        id: None,
-        data: Data {
-            portnum: PortNum::TEXT_MESSAGE_APP,
-            payload: b"dm",
-            bitfield: Some(2),
-            ..Data::default()
-        },
-    };
+    let dest_online = sim.is_online(dest);
     let until = Instant::from_millis(spec.until_ms);
-    let Ok(id) = sim.send(spec.source, Instant::ZERO, &msg) else {
+    let Ok(id) = sim.send(
+        spec.source,
+        Instant::ZERO,
+        &dm_text(Destination::from(dest_num), spec.hop_limit),
+    ) else {
         return dm_fail();
     };
     sim.run_until(until);
     let Some(origin) = sim.node(spec.source).map(|n| n.num()) else {
         return dm_fail();
     };
-    let origin_txs = sim
-        .flood_txs(origin, id)
-        .filter(|t| t.sender == origin)
-        .count();
-    let routing = sim.deliveries.iter().find_map(|d| {
-        if d.node != origin {
-            return None;
-        }
-        let data = Data::decode(&d.plaintext).ok()?;
-        if data.portnum != PortNum::ROUTING_APP || data.request_id != id.get() {
-            return None;
-        }
-        decode_routing(data.payload).ok()
-    });
-    let actual = DmCheck {
-        outcome: match routing {
-            Some(RoutingError::None) => AckEnd::Ack,
-            Some(RoutingError::MaxRetransmit) => AckEnd::MaxRetransmit,
-            _ => AckEnd::Other,
-        },
-        origin_txs,
-        drained: sim.queues_drained(until),
+    let actual = dm_actual(&sim, origin, dest_num, id, until);
+    (
+        actual,
+        dm_want(actual, spec.geom.loss_percent, Some(1), dest_online),
+    )
+}
+
+fn dm_two_node(loss: u8, linked: bool, dest_online: bool) -> (DmCheck, DmCheck) {
+    let mut sim = Sim::new(0xD1A1);
+    let ia = sim.add_node(n(0x0A), 1, &[1]).unwrap_or(0);
+    let ib = sim.add_node(n(0x0B), 2, &[1]).unwrap_or(0);
+    if linked {
+        sim.link(ia, ib, Snr::from_db(8), loss, 0);
+    }
+    if !dest_online {
+        sim.schedule(Instant::ZERO, Churn::Offline(ib));
+        sim.run_until(Instant::ZERO);
+    }
+    let Some(dest_num) = sim.node(ib).map(|node| node.num()) else {
+        return dm_fail();
     };
-    let expected = DmCheck {
-        outcome: match actual.outcome {
-            AckEnd::Ack | AckEnd::MaxRetransmit => actual.outcome,
-            AckEnd::Other => AckEnd::Ack,
-        },
-        origin_txs: actual
-            .origin_txs
-            .clamp(1, usize::from(ACK_RETRIES).saturating_add(1)),
-        drained: true,
+    let dest_hops = linked.then_some(1);
+    let dest_up = sim.is_online(ib);
+    let until = Instant::from_millis(60_000);
+    let Ok(id) = sim.send(
+        ia,
+        Instant::ZERO,
+        &dm_text(Destination::from(dest_num), Hops::ZERO),
+    ) else {
+        return dm_fail();
     };
-    (actual, expected)
+    sim.run_until(until);
+    let Some(origin) = sim.node(ia).map(|node| node.num()) else {
+        return dm_fail();
+    };
+    let actual = dm_actual(&sim, origin, dest_num, id, until);
+    (actual, dm_want(actual, loss, dest_hops, dest_up))
 }
 
 #[test]
@@ -421,6 +498,172 @@ fn chain3_hop_limit_table() {
 }
 
 #[test]
+fn expected_dm_outcome_table() {
+    struct Case {
+        name: &'static str,
+        loss: u8,
+        hops: Option<u32>,
+        online: bool,
+        actual: AckEnd,
+        want: AckEnd,
+    }
+    let cases = [
+        Case {
+            name: "lossless_1hop_ack",
+            loss: 0,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::Ack,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "lossless_1hop_max_is_ack",
+            loss: 0,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::MaxRetransmit,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "lossless_1hop_other_is_ack",
+            loss: 0,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::Other,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "lossy_1hop_ack",
+            loss: 10,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::Ack,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "lossy_1hop_max",
+            loss: 10,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::MaxRetransmit,
+            want: AckEnd::MaxRetransmit,
+        },
+        Case {
+            name: "lossy_1hop_other_is_max",
+            loss: 10,
+            hops: Some(1),
+            online: true,
+            actual: AckEnd::Other,
+            want: AckEnd::MaxRetransmit,
+        },
+        Case {
+            name: "offline_max",
+            loss: 0,
+            hops: Some(1),
+            online: false,
+            actual: AckEnd::MaxRetransmit,
+            want: AckEnd::MaxRetransmit,
+        },
+        Case {
+            name: "offline_ack_allowed",
+            loss: 0,
+            hops: Some(1),
+            online: false,
+            actual: AckEnd::Ack,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "hidden_max",
+            loss: 0,
+            hops: None,
+            online: true,
+            actual: AckEnd::MaxRetransmit,
+            want: AckEnd::MaxRetransmit,
+        },
+        Case {
+            name: "hidden_ack_allowed",
+            loss: 0,
+            hops: None,
+            online: true,
+            actual: AckEnd::Ack,
+            want: AckEnd::Ack,
+        },
+        Case {
+            name: "multihop_lossless_max_allowed",
+            loss: 0,
+            hops: Some(2),
+            online: true,
+            actual: AckEnd::MaxRetransmit,
+            want: AckEnd::MaxRetransmit,
+        },
+    ];
+    for case in cases {
+        assert_eq!(
+            expected_dm_outcome(case.loss, case.hops, case.online, case.actual),
+            case.want,
+            "{}",
+            case.name
+        );
+    }
+}
+
+fn assert_dm_direct() {
+    struct Case {
+        name: &'static str,
+        loss: u8,
+        linked: bool,
+        dest_online: bool,
+        want: DmCheck,
+    }
+    let retry_txs = usize::from(ACK_RETRIES).saturating_add(1);
+    let cases = [
+        Case {
+            name: "lossless_1hop_online",
+            loss: 0,
+            linked: true,
+            dest_online: true,
+            want: DmCheck {
+                outcome: AckEnd::Ack,
+                origin_txs: 1,
+                drained: true,
+            },
+        },
+        Case {
+            name: "hidden_unlinked",
+            loss: 0,
+            linked: false,
+            dest_online: true,
+            want: DmCheck {
+                outcome: AckEnd::MaxRetransmit,
+                origin_txs: retry_txs,
+                drained: true,
+            },
+        },
+        Case {
+            name: "offline_dest",
+            loss: 0,
+            linked: true,
+            dest_online: false,
+            want: DmCheck {
+                outcome: AckEnd::MaxRetransmit,
+                origin_txs: retry_txs,
+                drained: true,
+            },
+        },
+    ];
+    for case in cases {
+        let (actual, expected) = dm_two_node(case.loss, case.linked, case.dest_online);
+        assert_eq!(actual, expected, "{}", case.name);
+        assert_eq!(actual, case.want, "{}", case.name);
+    }
+}
+
+#[test]
+fn dm_ack_required_table() {
+    assert_dm_direct();
+}
+
+#[test]
 fn dm_want_ack_fast_table() {
     for &(name, n, seed, loss, delay) in FAST {
         let (actual, expected) = dm_pair(spec_for(n, seed, loss, delay));
@@ -431,6 +674,7 @@ fn dm_want_ack_fast_table() {
 #[test]
 #[ignore = "large-N invariant matrix; run cargo test -p mesh-sim -- --ignored"]
 fn flood_and_dm_invariants_large_table() {
+    assert_dm_direct();
     for &n in LARGE {
         for &seed in SEEDS {
             for &(loss, delay) in IMPAIRMENTS {
