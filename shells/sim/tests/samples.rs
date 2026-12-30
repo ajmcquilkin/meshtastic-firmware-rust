@@ -3,13 +3,16 @@ use std::fs;
 use std::path::PathBuf;
 
 use mesh_sim::{
-    BREAK_SEEDS_FULL, COMPARE_SEEDS, ChurnEvent, ChurnOp, GeomSpec, LoadSchedule, MAX_NEIGHBORS,
-    NodeModules, Scenario, ScenarioLink, ScenarioNode, SendError, Sim, TickInvariant, TrafficEvent,
-    Xy, max_age_ms, protocol_kinds,
+    BREAK_SEEDS_FULL, COMPARE_SEEDS, ChurnEvent, ChurnOp, GeomSpec, Instant, LoadSchedule,
+    MAX_NEIGHBORS, NodeModules, Scenario, ScenarioLink, ScenarioNode, SendError, Sim,
+    TickInvariant, TrafficEvent, Xy, max_age_ms, protocol_kinds,
 };
 
 const SAMPLE_DIR: &str = "tests/scenarios";
 const PR_NI50_SEEDS: [u32; 1] = [1];
+const AIRTIME_SAMPLE: &str = "airtime-load.json";
+const AIRTIME_SEED_LEN: usize = 10_000;
+const AIRTIME_PAYLOAD: &str = "airtime-load-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
 fn sample_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -129,6 +132,46 @@ fn flood(at_ms: u64, from: usize, payload: &str) -> TrafficEvent {
         want_ack: false,
         inject: None,
         payload: payload.into(),
+    }
+}
+
+fn dm(at_ms: u64, from: usize, dest: usize, payload: &str) -> TrafficEvent {
+    TrafficEvent {
+        at_ms,
+        from,
+        dest: Some(dest),
+        hop_limit: 3,
+        next_hop: None,
+        want_ack: false,
+        inject: None,
+        payload: payload.into(),
+    }
+}
+
+fn airtime_events() -> Vec<TrafficEvent> {
+    let mut events = Vec::new();
+    let mut t = 0u64;
+    let mut i = 0u32;
+    while t < 60_000 {
+        events.push(flood(t, 0, AIRTIME_PAYLOAD));
+        if i % 2 == 1 {
+            events.push(dm(t.saturating_add(500), 0, 1, AIRTIME_PAYLOAD));
+        }
+        t = t.saturating_add(1_000);
+        i = i.saturating_add(1);
+    }
+    events
+}
+
+fn airtime_load() -> Scenario {
+    Scenario {
+        nodes: nodes(8, armed(), 5),
+        links: complete_links(8, 8),
+        churn: Vec::new(),
+        load: LoadSchedule {
+            duration_ms: 60_000,
+            events: airtime_events(),
+        },
     }
 }
 
@@ -372,7 +415,7 @@ fn named_y(next_hop: Option<usize>) -> Scenario {
     scenario
 }
 
-fn samples() -> [(&'static str, Scenario); 9] {
+fn samples() -> [(&'static str, Scenario); 10] {
     [
         ("line.json", line()),
         ("dense.json", dense()),
@@ -383,6 +426,7 @@ fn samples() -> [(&'static str, Scenario); 9] {
         ("ni50.json", ni50()),
         ("nodeinfo-frequent.json", nodeinfo_frequent()),
         ("named-next-hop.json", named_next_hop()),
+        (AIRTIME_SAMPLE, airtime_load()),
     ]
 }
 
@@ -394,11 +438,21 @@ fn pr_seeds(name: &str) -> &'static [u32] {
     }
 }
 
+fn seed_airtime_load(sim: &mut Sim) {
+    for i in 0..sim.node_count() {
+        sim.note_airtime(i, Instant::ZERO, AIRTIME_SEED_LEN);
+    }
+}
+
 fn run_sample(
+    name: &str,
     scenario: &Scenario,
     runtime_seed: u32,
 ) -> Result<(Sim, Vec<mesh_sim::Violation>), SendError> {
     let mut sim = Sim::from_scenario(scenario, runtime_seed);
+    if name == AIRTIME_SAMPLE {
+        seed_airtime_load(&mut sim);
+    }
     let violations = sim.apply_load_with_invariants(&scenario.load)?;
     Ok((sim, violations))
 }
@@ -475,7 +529,7 @@ fn next_hop_relays(sim: &Sim, scenario: &Scenario) -> Vec<u32> {
 }
 
 fn mesh_snap(name: &'static str, seed: u32, scenario: &Scenario) -> Option<MeshSnap> {
-    let (sim, violations) = run_sample(scenario, seed).ok()?;
+    let (sim, violations) = run_sample(name, scenario, seed).ok()?;
     let neighbors = neighbor_nums(&sim);
     Some(MeshSnap {
         name,
@@ -553,7 +607,8 @@ fn named_next_hop_only_named_relays() {
     let got: Vec<Snap> = cases
         .iter()
         .map(|case| {
-            let (sim, violations) = run_sample(&named_y(case.next_hop), 1).expect(case.name);
+            let (sim, violations) =
+                run_sample(case.name, &named_y(case.next_hop), 1).expect(case.name);
             Snap {
                 name: case.name,
                 relays: origin_relays(&sim, 1),
@@ -562,6 +617,20 @@ fn named_next_hop_only_named_relays() {
         })
         .collect();
     let want: Vec<Snap> = cases.iter().map(|case| case.want.clone()).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn airtime_load_stays_under_budget() {
+    let scenario = airtime_load();
+    let got: Vec<MeshSnap> = COMPARE_SEEDS
+        .iter()
+        .map(|seed| mesh_snap(AIRTIME_SAMPLE, *seed, &scenario).unwrap())
+        .collect();
+    let want: Vec<MeshSnap> = COMPARE_SEEDS
+        .iter()
+        .map(|seed| want_snap(AIRTIME_SAMPLE, *seed))
+        .collect();
     assert_eq!(got, want);
 }
 
