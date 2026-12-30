@@ -121,6 +121,34 @@ stock_line = 141
 kind = "relay-rules"
 
 [[scenarios]]
+name = "flood_relay_ungated_airtime"
+stock_version = "2.7.26"
+stock_file = "src/mesh/FloodingRouter.cpp"
+stock_line = 22
+kind = "relay-rules"
+
+[[scenarios]]
+name = "us_is_tx_allowed_air_util_noop"
+stock_version = "2.7.26"
+stock_file = "src/airtime.cpp"
+stock_line = 134
+kind = "router-timing"
+
+[[scenarios]]
+name = "us_router_duty_cycle_skip"
+stock_version = "2.7.26"
+stock_file = "src/mesh/Router.cpp"
+stock_line = 304
+kind = "router-timing"
+
+[[scenarios]]
+name = "nodeinfo_periodic_air_util_only"
+stock_version = "2.7.26"
+stock_file = "src/modules/NodeInfoModule.cpp"
+stock_line = 221
+kind = "relay-rules"
+
+[[scenarios]]
 name = "unknown_nodeinfo_unicast_to_sender"
 stock_version = "2.7.26"
 stock_file = "src/mesh/MeshService.cpp"
