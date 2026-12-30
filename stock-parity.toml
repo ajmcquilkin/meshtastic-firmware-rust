@@ -566,11 +566,12 @@ develop_file = "src/airtime.cpp"
 develop_line = 57
 rationale = """
 Stock channelUtilization is 6 bins of 10 s that accumulate every
-logAirtime (TX, RX, RX_ALL) and percent is sum / 60000 * 100. Router
-air[] is a 32-sample packet FIFO over UTIL_WINDOW_MS (60 s). One sample
-per hear/TX, overwrite not accumulate. LongFast airtime_ms(255) = 748,
-so 32 max frames = 23936 ms = 39% and the integer 40% gate cannot trip
-on real frames. Stock 6x10s bins have no packet cap.
+logAirtime (TX, RX, RX_ALL); percent is sum / 60000 * 100. Router
+air[] is a 32-sample packet FIFO over UTIL_WINDOW_MS (60 s): one
+sample per hear/TX, overwrite not accumulate. Semtech ToA for a
+255 B LongFast frame is ~2156 ms, so 32 samples can exceed 40% of
+the 60 s window; the ring is not why the gate was unreachable.
+Dense small-packet load still under-counts vs stock (last 32 only).
 """
 
 [[divergences]]
