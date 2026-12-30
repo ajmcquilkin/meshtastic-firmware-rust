@@ -250,9 +250,7 @@ impl Sim {
     }
 
     pub fn hop_limit_increased(&self) -> bool {
-        self.txs
-            .iter()
-            .any(|t| t.header.hop_limit.as_u8() > t.header.hop_start.as_u8())
+        self.txs.iter().any(|t| t.hop_limit > t.hop_start)
             || self
                 .deliveries
                 .iter()
@@ -699,7 +697,7 @@ impl Sim {
                     Pending::Tx {
                         bytes: frame.as_bytes().to_vec(),
                         air: modem.airtime_ms(frame.len()),
-                        header: frame.header().ok(),
+                        header: Header::decode(frame.as_bytes()).ok(),
                         sender,
                     },
                     None,
@@ -753,10 +751,14 @@ impl Sim {
                         .nodes
                         .get_mut(i)
                         .and_then(|node| decode_portnum(node, &bytes));
+                    let (hop_limit, hop_start) = client::hops_from_flags(&bytes)
+                        .unwrap_or((header.hop_limit.as_u8(), header.hop_start.as_u8()));
                     self.txs.push(LoggedTx {
                         at: now,
                         sender,
                         header,
+                        hop_limit,
+                        hop_start,
                         airtime_ms: air,
                         portnum,
                     });
@@ -873,12 +875,14 @@ impl Sim {
 }
 
 fn frame_id_hop(bytes: &[u8]) -> (u32, u8) {
-    match Frame::parse(bytes)
-        .ok()
-        .and_then(|frame| frame.header().ok())
-    {
-        Some(header) => (PacketId::to_wire(header.id), header.hop_limit.as_u8()),
-        None => (0, 0xFF),
+    match Header::decode(bytes) {
+        Ok(header) => (PacketId::to_wire(header.id), header.hop_limit.as_u8()),
+        Err(_) => (
+            0,
+            client::hops_from_flags(bytes)
+                .map(|(limit, _)| limit)
+                .unwrap_or(0xFF),
+        ),
     }
 }
 

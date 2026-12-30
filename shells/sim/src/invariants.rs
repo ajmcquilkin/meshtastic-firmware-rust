@@ -3,7 +3,7 @@ use mesh_node::{
     AIRTIME_LIMIT_PERCENT, Instant, MAX_NEIGHBORS, NeighborEntry, Neighbors, max_age_ms,
 };
 use mesh_router::UTIL_WINDOW_MS;
-use mesh_wire::NodeNum;
+use mesh_wire::{NodeNum, PacketId};
 use serde::{Deserialize, Serialize};
 
 use crate::client::LoggedTx;
@@ -19,6 +19,7 @@ pub enum TickInvariant {
     SelfNeighbor,
     AirtimeBudget,
     Truncated,
+    HopLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,12 @@ pub enum ViolationDetail {
     EventCap {
         events: u64,
     },
+    HopLimit {
+        packet_id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        prev_limit: Option<u8>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +84,7 @@ fn detail_peer(detail: ViolationDetail) -> u32 {
         ViolationDetail::Len { .. }
         | ViolationDetail::TxAir { .. }
         | ViolationDetail::EventCap { .. } => 0,
+        ViolationDetail::HopLimit { packet_id, .. } => packet_id,
     }
 }
 
@@ -226,6 +234,41 @@ fn check_node(view: NodeView<'_>) -> Vec<Violation> {
     out
 }
 
+fn hop_limit_violations(txs: &[LoggedTx], now: Instant) -> Vec<Violation> {
+    let mut out = Vec::new();
+    let mut origin_limit: Vec<(u32, u8)> = Vec::new();
+    for tx in txs {
+        if tx.at > now {
+            continue;
+        }
+        let packet_id = PacketId::to_wire(tx.header.id);
+        let prev = origin_limit
+            .iter()
+            .find(|(id, _)| *id == packet_id)
+            .map(|(_, limit)| *limit);
+        let over_start = tx.hop_limit > tx.hop_start;
+        let increased = packet_id != 0 && prev.is_some_and(|p| tx.hop_limit > p);
+        if over_start || increased {
+            out.push(Violation {
+                at_ms: tx.at.as_millis(),
+                node: tx.sender.get(),
+                invariant: TickInvariant::HopLimit,
+                detail: ViolationDetail::HopLimit {
+                    packet_id,
+                    hop_limit: tx.hop_limit,
+                    hop_start: tx.hop_start,
+                    prev_limit: prev,
+                },
+            });
+        }
+        if packet_id == 0 || prev.is_some() {
+            continue;
+        }
+        origin_limit.push((packet_id, tx.hop_limit));
+    }
+    out
+}
+
 impl Sim {
     pub fn check_invariants(&self, now: Instant) -> Vec<Violation> {
         self.check_invariants_inner(now, true)
@@ -233,7 +276,7 @@ impl Sim {
 
     pub(crate) fn check_invariants_inner(&self, now: Instant, check_stale: bool) -> Vec<Violation> {
         let nums: Vec<NodeNum> = self.nodes.iter().map(|n| n.num()).collect();
-        let mut out = Vec::new();
+        let mut out = hop_limit_violations(&self.txs, now);
         if self.truncated {
             out.push(Violation {
                 at_ms: now.as_millis(),
@@ -320,7 +363,7 @@ impl Sim {
 mod tests {
     use super::*;
     use mesh_node::{NEIGHBOR_MAX_AGE_MS, NeighborHear, Snr};
-    use mesh_wire::Hops;
+    use mesh_wire::{ChannelHash, Destination, Header, Hops, PacketId};
 
     fn n(v: u32) -> NodeNum {
         NodeNum::new(v).expect("node")
@@ -567,5 +610,132 @@ mod tests {
             .map(|(used, _)| (*used, tx_percent(*used)))
             .collect();
         assert_eq!(got, cases);
+    }
+
+    fn logged_tx(
+        at_ms: u64,
+        sender: u32,
+        origin: u32,
+        id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+    ) -> LoggedTx {
+        LoggedTx {
+            at: Instant::from_millis(at_ms),
+            sender: n(sender),
+            header: Header {
+                to: Destination::BROADCAST,
+                from: n(origin),
+                id: PacketId::new(id),
+                hop_limit: Hops::from_bits(hop_limit),
+                hop_start: Hops::from_bits(hop_start),
+                want_ack: false,
+                via_mqtt: false,
+                channel: ChannelHash::new(8),
+                next_hop: None,
+                relay_node: None,
+            },
+            hop_limit,
+            hop_start,
+            airtime_ms: 1,
+            portnum: None,
+        }
+    }
+
+    fn hop_violation(
+        at_ms: u64,
+        node: u32,
+        packet_id: u32,
+        hop_limit: u8,
+        hop_start: u8,
+        prev_limit: Option<u8>,
+    ) -> Violation {
+        Violation {
+            at_ms,
+            node,
+            invariant: TickInvariant::HopLimit,
+            detail: ViolationDetail::HopLimit {
+                packet_id,
+                hop_limit,
+                hop_start,
+                prev_limit,
+            },
+        }
+    }
+
+    #[test]
+    fn hop_limit_table() {
+        struct Case {
+            name: &'static str,
+            now_ms: u64,
+            txs: Vec<LoggedTx>,
+            want: Vec<Violation>,
+        }
+        let cases = [
+            Case {
+                name: "origin_equal",
+                now_ms: 1,
+                txs: vec![logged_tx(0, 1, 1, 7, 3, 3)],
+                want: Vec::new(),
+            },
+            Case {
+                name: "multi_hop_decrement",
+                now_ms: 30,
+                txs: vec![
+                    logged_tx(0, 1, 1, 7, 3, 3),
+                    logged_tx(10, 2, 1, 7, 2, 3),
+                    logged_tx(20, 3, 1, 7, 1, 3),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "over_start",
+                now_ms: 1,
+                txs: vec![logged_tx(0, 1, 1, 7, 4, 3)],
+                want: vec![hop_violation(0, 1, 7, 4, 3, None)],
+            },
+            Case {
+                name: "relay_increases",
+                now_ms: 20,
+                txs: vec![logged_tx(0, 1, 1, 7, 3, 3), logged_tx(10, 2, 1, 7, 4, 3)],
+                want: vec![hop_violation(10, 2, 7, 4, 3, Some(3))],
+            },
+            Case {
+                name: "increase_under_start",
+                now_ms: 20,
+                txs: vec![logged_tx(0, 1, 1, 7, 3, 7), logged_tx(10, 2, 1, 7, 4, 7)],
+                want: vec![hop_violation(10, 2, 7, 4, 7, Some(3))],
+            },
+            Case {
+                name: "origin_retry_not_increase",
+                now_ms: 30,
+                txs: vec![
+                    logged_tx(0, 1, 1, 7, 3, 3),
+                    logged_tx(10, 2, 1, 7, 2, 3),
+                    logged_tx(20, 1, 1, 7, 3, 3),
+                ],
+                want: Vec::new(),
+            },
+            Case {
+                name: "future_tx_ignored",
+                now_ms: 5,
+                txs: vec![logged_tx(10, 1, 1, 7, 4, 3)],
+                want: Vec::new(),
+            },
+        ];
+        let got: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.name,
+                    hop_limit_violations(&case.txs, Instant::from_millis(case.now_ms)),
+                )
+            })
+            .collect();
+        let want: Vec<(&str, Vec<Violation>)> = cases
+            .iter()
+            .map(|case| (case.name, case.want.clone()))
+            .collect();
+        assert_eq!(got, want);
     }
 }

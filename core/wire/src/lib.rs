@@ -213,6 +213,11 @@ pub struct Header {
 }
 
 impl Header {
+    /// Packed fields as on the wire. Unlike [`Frame::header`], `hop_limit > hop_start` is `Ok`.
+    pub fn decode(raw: &[u8]) -> Result<Self, WireError> {
+        decode_header(raw)
+    }
+
     /// Clears `next_hop` and `relay_node` when `hop_start` is 0.
     pub const fn normalized(mut self) -> Result<Self, WireError> {
         if self.hop_start.as_u8() < self.hop_limit.as_u8() {
@@ -344,7 +349,7 @@ impl Frame {
     }
 
     pub fn header(&self) -> Result<Header, WireError> {
-        decode_header(self.as_bytes())?.normalized()
+        Header::decode(self.as_bytes())?.normalized()
     }
 
     pub fn len(&self) -> usize {
@@ -742,6 +747,72 @@ mod tests {
         raw[8..12].copy_from_slice(&1u32.to_le_bytes());
         raw[12] = 3 | (2 << 5);
         assert_eq!(Frame::parse(&raw), Err(WireError::Hops));
+    }
+
+    #[test]
+    fn decode_keeps_hops_that_normalized_rejects() {
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            hop_limit: u8,
+            hop_start: u8,
+            want_normalized: Result<(), WireError>,
+        }
+        let cases = [
+            Case {
+                name: "equal",
+                hop_limit: 3,
+                hop_start: 3,
+                want_normalized: Ok(()),
+            },
+            Case {
+                name: "decremented",
+                hop_limit: 2,
+                hop_start: 3,
+                want_normalized: Ok(()),
+            },
+            Case {
+                name: "zero",
+                hop_limit: 0,
+                hop_start: 0,
+                want_normalized: Ok(()),
+            },
+            Case {
+                name: "over_start",
+                hop_limit: 3,
+                hop_start: 2,
+                want_normalized: Err(WireError::Hops),
+            },
+            Case {
+                name: "increment",
+                hop_limit: 4,
+                hop_start: 3,
+                want_normalized: Err(WireError::Hops),
+            },
+        ];
+        let got = cases.map(|case| {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            raw[4..8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+            raw[12] = case.hop_limit | (case.hop_start << 5);
+            let decoded = Header::decode(&raw).expect("decode");
+            (
+                case.name,
+                (decoded.hop_limit.as_u8(), decoded.hop_start.as_u8()),
+                decoded.normalized().map(|_| ()),
+                Frame::parse(&raw).map(|_| ()),
+            )
+        });
+        let want = cases.map(|case| {
+            (
+                case.name,
+                (case.hop_limit, case.hop_start),
+                case.want_normalized,
+                case.want_normalized,
+            )
+        });
+        assert_eq!(got, want);
     }
 
     #[test]
