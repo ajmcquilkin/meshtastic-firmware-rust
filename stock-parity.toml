@@ -93,6 +93,13 @@ stock_line = 139
 kind = "relay-rules"
 
 [[scenarios]]
+name = "client_dupe_cancel_hides_unreached_leaves"
+stock_version = "2.7.26"
+stock_file = "src/mesh/FloodingRouter.cpp"
+stock_line = 139
+kind = "relay-rules"
+
+[[scenarios]]
 name = "named_next_hop_skips_dupe_cancel"
 stock_version = "2.7.26"
 stock_file = "src/mesh/NextHopRouter.cpp"

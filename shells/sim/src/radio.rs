@@ -22,6 +22,7 @@ struct Air {
 pub enum DropReason {
     Collision,
     Loss,
+    NoOffer,
     Silent,
 }
 
